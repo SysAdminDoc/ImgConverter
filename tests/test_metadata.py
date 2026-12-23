@@ -3,6 +3,7 @@
 Every test takes the ``exiftool`` fixture, which runs it twice: once with the
 real program and once as if it weren't installed.
 """
+import dataclasses
 import functools
 import io
 import json
@@ -506,7 +507,7 @@ def test_exiftool_copy_reads_any_file_name(tmp_path, needs_exiftool, name):
     src = build_jpeg(folder / name)
     result = convert_file(src, folder / "out", opts=ConvertOptions(fmt="jpeg", dpi=(300, 300)))
     assert result.success, result.error
-    assert any("exiftool tag-copy ok" in warning for warning in result.warnings), result.warnings
+    assert not any("exiftool" in warning.lower() for warning in result.warnings), result.warnings
     assert read_tags([result.dst])[result.dst.name]["IPTC:City"] == CITY
 
 
@@ -614,3 +615,39 @@ def test_old_thumbnail_is_not_carried_over(tmp_path, exiftool):
     assert thumb.getvalue()[-200:] not in result.dst.read_bytes()
     with Image.open(result.dst) as image:
         assert image.getexif()[0x8298] == COPYRIGHT
+
+
+def nikon_note(place: bytes) -> bytes:
+    """A Nikon maker note: its own TIFF header and one LocationInfo entry."""
+    value = b"\1" + place[:3].ljust(3, b"\0") + b"\0" + place[3:].ljust(70, b"\0")
+    directory = struct.pack("<HHHII", 1, 0x39, 7, len(value), 26) + bytes(4)
+    return b"Nikon\0\x02\x10\0\0" + b"II*\0" + struct.pack("<I", 8) + directory + value
+
+
+@pytest.mark.parametrize("make, note, kept", [
+    ("samsung", b"\x07\0" + b"\x30\0" + b"Old Harbor Cafe", False),
+    ("NIKON CORPORATION", nikon_note(b"PLOld Harbor Cafe"), False),
+    ("NIKON CORPORATION", nikon_note(b""), True),
+    ("Canon", b"lens data", True),
+], ids=["samsung", "nikon place", "nikon no place", "canon"])
+def test_gps_stripping_covers_place_names_in_maker_notes(tmp_path, make, note, kept):
+    exif = Image.Exif()
+    exif[0x010F] = make
+    exif.get_ifd(0x8769)[0x927C] = note
+    src = tmp_path / "photo.jpg"
+    picture().save(src, exif=exif)
+    for number, options in enumerate((ConvertOptions(fmt="jpeg", dpi=(300, 300)),
+                                      ConvertOptions(fmt="jpeg", recompress_lossless=True))):
+        options = dataclasses.replace(options, strip_fields=frozenset({"gps"}))
+        result = convert_file(src, tmp_path / f"out{number}", opts=options)
+        assert result.success, result.error
+        data = result.dst.read_bytes()
+        assert b"Harbor" not in data
+        assert (note[:9] in data) is kept
+
+
+def test_stray_bytes_behind_the_photoshop_block_keep_the_caption():
+    records = iptc_record(120, CAPTION) + iptc_record(90, CITY)
+    block = photoshop_resource(0x0404, records)
+    clean = imgconverter._strip_photoshop_block(block + b"stray", frozenset({"gps"}))
+    assert CAPTION.encode() in clean and CITY.encode() not in clean and b"stray" not in clean

@@ -475,16 +475,22 @@ def test_a_motion_photo_is_kept_when_its_video_is_not(tmp_path, rgb_image, samsu
 
 
 def _fake_optimizer(monkeypatch):
-    """Rewrite a JPEG the way real tools do: same pixels in another size, nothing behind them."""
+    """Rewrite a JPEG the way real tools do: same pixels, a bit smaller, nothing behind them."""
     def run(command, *, timeout, cwd):
         from types import SimpleNamespace
         path = Path(cwd) / command[-1]
         data = path.read_bytes()
-        # jpegoptim leaves out the index of the extra pictures (APP2) as well.
-        kept = b"".join(data[start:end] for marker, start, end in imgconverter._jpeg_segments(data)
-                        if marker not in (0xE2, 0xFE))
-        # "Restart interval: none" changes the size and nothing else.
-        path.write_bytes(data[:2] + bytes.fromhex("ffdd00040000") + kept)
+        kept, tables = [], b""
+        for marker, start, end in imgconverter._jpeg_segments(data):
+            if marker == 0xC4:
+                tables += data[start + 4:end]
+                continue
+            if marker == 0xDA:  # one segment for all code tables saves their headers
+                kept.append(b"\xff\xc4" + struct.pack(">H", len(tables) + 2) + tables)
+            # jpegoptim leaves out the index of the extra pictures (APP2) as well.
+            if marker not in (0xE2, 0xFE):
+                kept.append(data[start:end])
+        path.write_bytes(data[:2] + b"".join(kept))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(imgconverter, "JPEGOPTIM_PATH", "jpegoptim")
@@ -801,3 +807,115 @@ def test_real_recycle_bin_round_trip(tmp_path, monkeypatch):
     assert imgconverter._restore_from_trash(trashed, src)
     assert src.read_text(encoding="utf-8") == "restore me"
     assert not trashed.exists()
+
+
+# What other programs do at a bad moment
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows makes us wait for a lock")
+def test_an_edit_saved_while_we_wait_for_a_lock_survives(tmp_path, monkeypatch, rgb_image):
+    """The other program has the photo open, saves it, and only then lets go."""
+    src = tmp_path / "photo.jpg"
+    rgb_image.save(src, quality=90)
+    draft = tmp_path / "draft.tmp"
+    rgb_image.rotate(180).save(draft, "JPEG", quality=90)
+    edited, real = draft.read_bytes(), os.replace
+
+    def replace(old, new):
+        if Path(new) == src and draft.exists():
+            real(draft, src)
+            raise PermissionError(13, "in use", str(new), 32)
+        real(old, new)
+
+    monkeypatch.setattr(os, "replace", replace)
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="jpeg", in_place=True, sepia=True))
+    assert result.success, result.error
+    assert src.read_bytes() == edited
+    assert result.src_kept_reason == imgconverter.SOURCE_CHANGED
+    assert result.dst == tmp_path / "photo_1.jpg"
+
+
+def test_an_edit_saved_right_before_the_original_is_recycled_comes_back(
+        tmp_path, monkeypatch, rgb_image):
+    src = tmp_path / "photo.jpg"
+    rgb_image.save(src, quality=90)
+    real = imgconverter._move_to_trash
+    edited = b"\xff\xd8 saved in the last moment"
+
+    def recycle(path):
+        path.write_bytes(edited)
+        return real(path)
+
+    monkeypatch.setattr(imgconverter, "_move_to_trash", recycle)
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="webp", in_place=True))
+    assert result.success, result.error
+    assert src.read_bytes() == edited
+    assert not result.src_deleted and result.src_kept_reason == imgconverter.SOURCE_CHANGED
+
+
+# Lossless recompress
+
+def test_recompress_handles_a_jpeg_without_an_end_marker(tmp_path, rgb_image, optimizer):
+    src = tmp_path / "photo.jpg"
+    rgb_image.save(src, quality=90)
+    with Image.open(src) as image:
+        before = image.convert("RGB").tobytes()
+    assert src.read_bytes()[-2:] == b"\xff\xd9"
+    src.write_bytes(src.read_bytes()[:-2] + bytes(16))
+    result = convert_file(src, tmp_path, opts=ConvertOptions(
+        fmt="jpeg", in_place=True, recompress_lossless=True))
+    if imgconverter.JPEGOPTIM_PATH:
+        assert result.success, result.error
+        assert result.src_replaced
+    else:  # jpegtran gives up on padding, so the photo has to stay as it is
+        assert result.skipped and result.src_kept_reason
+    with Image.open(src) as image:
+        assert image.convert("RGB").tobytes() == before
+
+
+def test_recompress_leaves_a_photo_alone_that_cannot_get_smaller(tmp_path, monkeypatch, rgb_image):
+    from types import SimpleNamespace
+    src = tmp_path / "photo.jpg"
+    rgb_image.save(src, quality=90)
+    before = src.stat()
+    monkeypatch.setattr(imgconverter, "JPEGOPTIM_PATH", "jpegoptim")
+    monkeypatch.setattr(imgconverter, "_run_tool", lambda *args, **more: SimpleNamespace(
+        returncode=0, stdout="", stderr=""))
+    options = ConvertOptions(fmt="jpeg", in_place=True, recompress_lossless=True)
+    result = convert_file(src, tmp_path, opts=options)
+    assert result.skipped and not result.success and not result.src_replaced
+    assert src.stat().st_mtime_ns == before.st_mtime_ns
+    assert [path.name for path in tmp_path.glob("*.jpg*")] == ["photo.jpg"]
+    # Into another folder, a copy is still what was asked for.
+    assert convert_file(src, tmp_path / "out", opts=ConvertOptions(
+        fmt="jpeg", recompress_lossless=True)).success
+
+
+# HDR layers
+
+@pytest.mark.parametrize("mark", [
+    b'<x:xmpmeta xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"/>',
+    b'<x:xmpmeta xmlns:HDRGainMap="http://ns.apple.com/HDRGainMap/1.0/"/>',
+], ids=["google", "apple"])
+def test_a_lost_hdr_layer_is_reported(tmp_path, rgb_image, optimizer, mark):
+    src = tmp_path / "hdr.jpg"
+    layer = Image.new("RGB", (75, 50), "gray")
+    layer.encoderinfo = {"xmp": mark}
+    rgb_image.save(src, "MPO", save_all=True, append_images=[layer], quality=90)
+
+    def says_so(result):
+        assert result.success, result.error
+        return any("HDR layer was left out" in warning for warning in result.warnings)
+
+    assert says_so(convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt="webp")))
+    assert not says_so(convert_file(src, tmp_path / "same", opts=ConvertOptions(
+        fmt="jpeg", recompress_lossless=True)))
+    plain = tmp_path / "plain.jpg"
+    rgb_image.save(plain, quality=90)
+    assert not says_so(convert_file(plain, tmp_path / "out", opts=ConvertOptions(fmt="webp")))
+
+
+def test_an_iphone_hdr_layer_is_found(tmp_path):
+    photo = Image.new("RGB", (8, 8))
+    assert not imgconverter._has_hdr_layer(photo, tmp_path / "x.heic")
+    photo.info["aux"] = {"urn:com:apple:photo:2020:aux:hdrgainmap": [51]}
+    assert imgconverter._has_hdr_layer(photo, tmp_path / "x.heic")

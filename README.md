@@ -436,7 +436,7 @@ Source Directory          ImgConverter                 Output
 
 ## Known Limitations
 
-- **HDR gain maps** in HEIC files are lost during conversion (no JPEG/PNG equivalent). Keep originals for HDR workflows.
+- **HDR layers** (gain maps) are left out of converted photos, and the log says so. The photo looks normal, but an HDR screen won't brighten its highlights. A HEIC converted into another folder keeps a copy of the original as `.gainmap.heic`. Lossless recompress keeps the layer.
 - **Apple Live Photo** motion data and depth maps cannot be preserved in any static format.
 - **Camera RAW metadata** — rawpy performs a full demosaic; EXIF is not carried through. Use ExifTool as a post-pass if needed.
 - **QOI** has no metadata support by design — nothing to preserve.

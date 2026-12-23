@@ -421,3 +421,69 @@ def test_cancel_stops_between_files_with_several_frames(qtbot, tmp_path, monkeyp
         worker.start()
     worker.wait()
     assert len(finished.args[0]) == 1
+
+
+def test_a_pasted_picture_does_not_decide_the_next_session(
+        window, qtbot, tmp_path, clipboard, monkeypatch):
+    monkeypatch.setattr(imgconverter, "_pictures_dir", lambda: tmp_path / "Pictures")
+    clipboard.mime.setImageData(QImage(40, 30, QImage.Format.Format_RGB32))
+    window._paste_clipboard()
+    assert window.dst_edit.text() == str(tmp_path / "Pictures")
+    window._save_state()
+
+    again = imgconverter.MainWindow()
+    qtbot.addWidget(again)
+    assert (again.src_edit.text(), again.dst_edit.text()) == ("", "")
+    again.src_edit.setText(str(tmp_path / "two"))
+    assert again.dst_edit.text() == str(tmp_path / "two" / "converted")
+
+
+def in_place_batch(window, qtbot, folder, *names):
+    files = photos(folder, *names)
+    drop(window, files)
+    window.inplace_chk.setChecked(True)
+    before = pictures(folder)
+    convert(window, qtbot)
+    return files, before
+
+
+def test_a_finished_in_place_list_stays_finished(window, qtbot, tmp_path, fake_trash):
+    folder = tmp_path / "photos"
+    in_place_batch(window, qtbot, folder, "a.png", "b.png")
+    assert not window.convert_btn.isEnabled()
+    window._dedup_worker = None
+    window._on_dedup_finished([], "", False)  # what "Find similar" does at its end
+    assert not window.convert_btn.isEnabled()
+    after = pictures(folder)
+    window._convert()
+    assert not window._work_running() and pictures(folder) == after
+
+
+def test_a_refused_start_keeps_the_offer_to_undo(window, qtbot, tmp_path, fake_trash):
+    folder = tmp_path / "photos"
+    _files, before = in_place_batch(window, qtbot, folder, "a.png")
+    drop(window, photos(tmp_path / "more", "c.png"))
+    window.inplace_chk.setChecked(False)
+    window.dst_edit.setText(str(tmp_path / "more"))
+    window._convert()  # refused: that's the source folder
+    assert not window._work_running()
+    window._notices["undo"].action_btn.click()
+    finish(window, qtbot)
+    assert pictures(folder) == before
+
+
+def test_undo_can_be_tried_again(window, qtbot, tmp_path, fake_trash, monkeypatch):
+    folder = tmp_path / "photos"
+    _files, before = in_place_batch(window, qtbot, folder, "a.png", "b.png")
+    real = imgconverter._restore_from_trash
+    monkeypatch.setattr(imgconverter, "_restore_from_trash",
+                        lambda trashed, original: original.name != "a.png" and real(trashed, original))
+    window._notices["undo"].action_btn.click()
+    finish(window, qtbot)
+    assert (folder / "b.png").exists() and not (folder / "a.png").exists()
+    assert not window.convert_btn.isEnabled()
+    monkeypatch.setattr(imgconverter, "_restore_from_trash", real)
+    window._notices["undo"].action_btn.click()
+    finish(window, qtbot)
+    assert pictures(folder) == before
+    assert "undo" not in window._notices

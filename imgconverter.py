@@ -1699,6 +1699,19 @@ def _jpeg_segments(data: bytes):
         position = end
 
 
+def _end_jpeg(data: bytes) -> bytes:
+    """Add the end marker some programs leave out. The pixels are all there."""
+    try:
+        for _segment in _jpeg_segments(data):
+            pass
+    except ValueError:
+        # Zeros at the end may be padding or picture, so they stay.
+        data += b"\xff\xd9"
+        for _segment in _jpeg_segments(data):
+            pass
+    return data
+
+
 def _mpf_index(data: bytes) -> tuple[int, str, list[int]] | None:
     """Find the index of a JPEG with extra pictures behind the first one.
 
@@ -1768,7 +1781,7 @@ def _recompress_jpeg_lossless(
     work_path = _new_temp_output(dst.parent, dst.suffix)
     optimized = None
     try:
-        original = src.read_bytes()
+        original = _end_jpeg(src.read_bytes())
         if groups:
             original = _strip_jpeg_segments(original, groups)
         work_path.write_bytes(original)
@@ -1839,7 +1852,7 @@ DEVICE_EXIF_TAGS = {
     0xC7A1,  # CameraLabel (DNG)
 }
 # These write place names from their built-in map into the maker notes.
-MAKER_NOTES_WITH_PLACES = ("panasonic", "leica", "ricoh")
+MAKER_NOTES_WITH_PLACES = ("panasonic", "leica", "ricoh", "samsung")
 # Whole metadata blocks that TIFF files keep as tags: XMP, IPTC, Photoshop, ICC.
 EMBEDDED_BLOCK_TAGS = {0x02BC, 0x83BB, 0x8649, 0x8773}
 # Tags that describe how a TIFF stores its pixels, meaningless in another file.
@@ -1878,6 +1891,41 @@ XMP_ORIENTATION = re.compile(
 KEPT_IMAGE_INFO = ("transparency", "background", "duration", "loop", "default_image")
 
 
+def _nikon_note_has_place(data: bytes) -> bool:
+    """True when a Nikon maker note holds a country or place name."""
+    start = data.find(b"Nikon\0\x02")
+    if start < 0:
+        return False
+    base = start + 10
+    order = {b"II": "<", b"MM": ">"}.get(data[base:base + 2])
+    if order is None:
+        return False
+    try:
+        (first,) = struct.unpack_from(order + "I", data, base + 4)
+        (count,) = struct.unpack_from(order + "H", data, base + first)
+        for index in range(count):
+            tag, _kind, length, value = struct.unpack_from(
+                order + "HHII", data, base + first + 2 + 12 * index)
+            if tag == 0x39:  # text encoding, country code, level, name
+                place = data[base + value:base + value + length]
+                return bool((place[1:4] + place[5:]).strip(b"\0 "))
+    except struct.error:
+        pass
+    return False
+
+
+def _maker_note_has_place(src: Path) -> bool:
+    try:
+        with Image.open(src) as img:
+            make = str(img.getexif().get(0x010F, "")).strip().lower()
+        if make.startswith(MAKER_NOTES_WITH_PLACES):
+            return True
+    except Exception:
+        pass  # a camera RAW file, for one
+    with open(src, "rb") as fp:
+        return _nikon_note_has_place(fp.read(16 << 20))
+
+
 def _strip_exif_fields(exif_bytes: bytes, groups: frozenset[str]) -> bytes | None:
     """Remove selected tag groups, or return None when parsing fails."""
     if not exif_bytes or not groups or "all" in groups:
@@ -1888,7 +1936,8 @@ def _strip_exif_fields(exif_bytes: bytes, groups: frozenset[str]) -> bytes | Non
         unwanted = set(EMBEDDED_BLOCK_TAGS)
         if "gps" in groups:
             unwanted.add(0x8825)
-            if str(exif.get(0x010F, "")).strip().lower().startswith(MAKER_NOTES_WITH_PLACES):
+            if (str(exif.get(0x010F, "")).strip().lower().startswith(MAKER_NOTES_WITH_PLACES)
+                    or _nikon_note_has_place(exif_bytes)):
                 unwanted.add(0x927C)
         if "device" in groups:
             unwanted |= DEVICE_EXIF_TAGS
@@ -2020,30 +2069,33 @@ def _strip_photoshop_block(data: bytes, groups: frozenset[str]) -> bytes:
     """Remove the named groups from the resources Photoshop keeps in a file.
 
     Captions and copyright stay. Second copies of the EXIF, the XMP and the
-    preview go, because they'd still hold everything.
+    preview go, because they'd still hold everything. Nothing is kept from the
+    first damaged entry on.
     """
     unwanted = set(PHOTOSHOP_COPIES)
     if "device" in groups:
         unwanted.add(0x0421)  # names of the programs that wrote the file
     kept = []
     position = 0
-    while data[position:].strip(b"\0"):
-        if position + 7 > len(data) or data[position:position + 4] not in PHOTOSHOP_SIGNATURES:
-            raise ValueError("damaged Photoshop block")
+    while data[position:position + 4] in PHOTOSHOP_SIGNATURES and position + 7 <= len(data):
         (number,) = struct.unpack_from(">H", data, position + 4)
         name_end = position + 7 + data[position + 6]
         name_end += (name_end - position) % 2
         if name_end + 4 > len(data):
-            raise ValueError("damaged Photoshop block")
+            break
         (length,) = struct.unpack_from(">I", data, name_end)
         start = name_end + 4
         end = start + length
         if end > len(data):
-            raise ValueError("damaged Photoshop block")
+            break
         if number == 0x0404:
-            records = _strip_iptc_records(data[start:end], groups)
-            kept.append(data[position:name_end] + struct.pack(">I", len(records))
-                        + records + b"\0" * (len(records) % 2))
+            try:
+                records = _strip_iptc_records(data[start:end], groups)
+            except ValueError:
+                records = b""
+            if records:
+                kept.append(data[position:name_end] + struct.pack(">I", len(records))
+                            + records + b"\0" * (len(records) % 2))
         elif number not in unwanted:
             kept.append(data[position:end] + b"\0" * (length % 2))
         position = end + length % 2
@@ -2100,11 +2152,8 @@ def _strip_jpeg_segments(data: bytes, groups: frozenset[str]) -> bytes:
         elif not (0xE0 <= marker <= 0xEF or marker == 0xFE):
             picture.append(whole)
     if photoshop:
-        try:
-            # A long block continues in the next segment.
-            block = _strip_photoshop_block(b"".join(photoshop), groups)
-        except ValueError:
-            block = b""
+        # A long block continues in the next segment.
+        block = _strip_photoshop_block(b"".join(photoshop), groups)
         room = 65533 - len(photoshop_header)
         head += [segment(0xED, photoshop_header + block[at:at + room])
                  for at in range(0, len(block), room)]
@@ -2334,7 +2383,7 @@ EXIFTOOL_STRIP = {
         "--GPS:all", "--*GPS*", "--*Latitude*", "--*Longitude*", "--*Altitude*",
         "--IPTC:City", "--IPTC:Sub-location", "--IPTC:Province-State",
         "--IPTC:Country-Primary*", "--IPTC:ContentLocation*",
-        "--MakerNotePanasonic*", "--MakerNoteLeica*", "--MakerNoteRicoh*",
+        "--MakerNotePanasonic*", "--MakerNoteLeica*", "--MakerNoteRicoh*", "--MakerNoteSamsung*",
     ),
     "device": (
         "--MakerNotes:all", "--MakerNote*", "--Make", "--Model", "--Software", "--HostComputer",
@@ -2384,6 +2433,8 @@ def _run_exiftool_copy(
                 arguments += ["-tagsFromFile", readable, "-all:all", *EXIFTOOL_NEVER_COPY]
                 for group in sorted(groups):
                     arguments += EXIFTOOL_STRIP.get(group, ())
+                if "gps" in groups and _maker_note_has_place(src):
+                    arguments += ["--MakerNotes:all", "--MakerNote*"]
                 if groups:
                     # The encoder wrote the cleaned XMP. The source still has it all.
                     arguments.append("--XMP:all")
@@ -4147,22 +4198,31 @@ def _replace_source(
 
     def forget_trashed() -> None:
         """Nothing happened to the source, so its extra copy isn't needed."""
-        if trashed is not None:
+        if trashed is not None and src.exists():
             _drop_second_name(trashed, src, mode)
             _drop_trash_record(trashed)
 
-    if source_before is not None and _file_fingerprint(src) != source_before:
-        # Saved in another program while the copy was on its way to the bin.
-        forget_trashed()
-        return SOURCE_CHANGED
+    edited = False
+
+    def swap() -> None:
+        # Checked on every try. Another program may save the photo while the
+        # copy goes to the bin, or while we wait for that program to let go.
+        nonlocal edited
+        edited = source_before is not None and _file_fingerprint(src) != source_before
+        if not edited:
+            os.replace(temp, wanted)
+
     try:
         if os.name == "nt" and not mode & stat.S_IWRITE:
             os.chmod(src, stat.S_IWRITE)  # Windows won't replace a read-only file
-        _retry_while_locked(lambda: os.replace(temp, wanted))
+        _retry_while_locked(swap)
     except BaseException:
         os.chmod(src, mode)
         forget_trashed()
         raise
+    if edited:
+        forget_trashed()
+        return SOURCE_CHANGED
     if trashed is not None and os.name == "nt" and not mode & stat.S_IWRITE:
         os.chmod(trashed, mode)
     result.src_trash_path = trashed
@@ -4235,7 +4295,11 @@ def _settle_source(
         keep_reason = SOURCE_CHANGED
     if not keep_reason:
         moved, trashed = _move_to_trash(src)
-        if moved:
+        if moved and trashed is not None and source_before is not None \
+                and _file_fingerprint(trashed) != source_before \
+                and _restore_from_trash(trashed, src):
+            keep_reason = SOURCE_CHANGED  # saved in another program in the last moment
+        elif moved:
             result.src_deleted = True
             result.src_trash_path = trashed
             _journal_transition(
@@ -4244,7 +4308,7 @@ def _settle_source(
                 result=result, source_delete="deleted",
             )
             return
-        keep_reason = f"it couldn't be moved to the {TRASH_NAME}"
+        keep_reason = keep_reason or f"it couldn't be moved to the {TRASH_NAME}"
     _keep_source(result, keep_reason)
     committed("retained")
 
@@ -5155,6 +5219,23 @@ MOTION_PHOTO_XMP = re.compile(rb"""(MotionPhoto|MicroVideo)\s*(=\s*["']1["']|>\s
 MOTION_PHOTO_VIDEO = re.compile(rb"ftyp(isom|iso\d|mp4\d|avc1|qt  |MSNV|3gp\d)")
 
 
+def _has_hdr_layer(img: Image.Image, src: Path) -> bool:
+    """True for a photo with a gain map, which HDR screens use to brighten highlights."""
+    if any("hdrgainmap" in str(kind).lower() for kind in img.info.get("aux") or ()):
+        return True
+    if img.format not in ("JPEG", "MPO"):
+        return False
+    try:
+        return HDR_LAYER_MARK.search(src.read_bytes()) is not None
+    except OSError:
+        return False
+
+
+# How Google and Adobe, Apple, and the ISO standard mark the map in a JPEG.
+HDR_LAYER_MARK = re.compile(
+    rb"ns\.adobe\.com/hdr-gain-map/1\.0/|HDRGainMap|urn:iso:std:iso:ts:21496:-1\0")
+
+
 def _pictures_left_out(img: Image.Image, src: Path) -> str:
     """Say what a single-picture output leaves out of a freshly opened file."""
     pictures = _picture_count(img)
@@ -5949,12 +6030,12 @@ def _write_companion(path: Path, write, result: "ConvertResult", done: str) -> N
 def _run_sidecar_hooks(
     src: Path, out_path: Path, meta: dict,
     result: "ConvertResult", emit_xmp_sidecar: bool, in_place: bool,
-    stripping: bool = False,
+    stripping: bool = False, hdr_layer: bool = False,
 ):
     """Post-save sidecar generation: XMP, Live Photo .MOV, depth, HDR gain-map.
 
     ``stripping`` leaves out copies of files that still hold what the user
-    asked to remove.
+    asked to remove. ``hdr_layer`` says that the output lost its gain map.
     """
     if emit_xmp_sidecar and meta.get("xmp"):
         xmp_path = out_path.with_suffix(out_path.suffix + ".xmp")
@@ -6016,34 +6097,38 @@ def _run_sidecar_hooks(
                 except Exception as e:
                     result.warnings.append(f"depth: extract failed ({e})")
 
-    if (HAS_EXIFTOOL and src.suffix.lower() in HEIC_EXTS and not in_place):
+    archived = False
+    if src.suffix.lower() in HEIC_EXTS and not in_place and not stripping:
         try:
-            probe = _run_exiftool(
-                ["-j", "-GainMapHeadroom", "-HDRGainMap", "-HDRImage", "-HasHDR",
-                 os.path.abspath(src)],
-                timeout=10,
-            )
-            if probe.returncode == 0 and probe.stdout:
-                meta_probe = json.loads(probe.stdout)
-                if meta_probe and any(
-                    meta_probe[0].get(k) for k in
-                    ("GainMapHeadroom", "HDRGainMap", "HasHDR", "HDRImage")
-                ):
-                    if stripping:
-                        result.warnings.append(
-                            "hdr-gainmap: the HDR layer was dropped, because a copy "
-                            "of the original would still have its metadata"
-                        )
-                        return
-                    gainmap_sidecar = out_path.with_suffix(".gainmap.heic")
-                    _write_companion(
-                        gainmap_sidecar, lambda path: shutil.copy2(src, path), result,
-                        f"hdr-gainmap: ISO 21496-1 detected; archived "
-                        f"original as {gainmap_sidecar.name} (libheif "
-                        f"cannot yet transcode gain maps)",
-                    )
+            if hdr_layer or _exiftool_finds_hdr(src):
+                hdr_layer = True
+                gainmap_sidecar = out_path.with_suffix(".gainmap.heic")
+                _write_companion(
+                    gainmap_sidecar, lambda path: shutil.copy2(src, path), result,
+                    f"hdr-gainmap: kept the original as {gainmap_sidecar.name}, "
+                    "because the output has no HDR layer",
+                )
+                archived = True
         except Exception as e:
-            result.warnings.append(f"hdr-gainmap: detection failed ({e})")
+            result.warnings.append(f"hdr-gainmap: copy failed ({e})")
+    if hdr_layer and not archived:
+        result.warnings.append(
+            "hdr-gainmap: the HDR layer was left out. The photo looks normal, "
+            "but HDR screens won't brighten its highlights"
+        )
+
+
+def _exiftool_finds_hdr(src: Path) -> bool:
+    if not HAS_EXIFTOOL:
+        return False
+    names = ("GainMapHeadroom", "HDRGainMap", "HDRImage", "HasHDR")
+    probe = _run_exiftool(
+        ["-j", *(f"-{name}" for name in names), os.path.abspath(src)], timeout=10,
+    )
+    if probe.returncode != 0 or not probe.stdout:
+        return False
+    found = json.loads(probe.stdout)
+    return bool(found) and any(found[0].get(name) for name in names)
 
 
 def _convert_file_vips(
@@ -6296,6 +6381,7 @@ def convert_file(
         )
         result.dimensions_in = tuple(map(int, img.size))
         left_out = _pictures_left_out(img, src)
+        hdr_layer = _has_hdr_layer(img, src)
 
         if preserve_metadata:
             meta = _ingest_adjacent_sidecars(src, meta, result)
@@ -6581,6 +6667,19 @@ def convert_file(
                 encoded, tool = _recompress_jpeg_lossless(
                     src, temp_path, not preserve_metadata, strip_fields,
                 )
+                if (encoded and same_output_as_source and preserve_metadata and not strip_fields
+                        and not meta.get("google_photos_sidecar")
+                        and temp_path.stat().st_size >= result.size_before):
+                    _discard_temp_output(temp_path)
+                    temp_path = None
+                    result.skipped = True
+                    result.warnings.append("recompress: already as small as it gets")
+                    result.elapsed = time.perf_counter() - t0
+                    _journal_transition(
+                        opts, src, "skipped", result=result,
+                        source_delete="retained", clear_temp=True,
+                    )
+                    return result
                 if encoded:
                     expected_size = result.dimensions_in
                     if preserve_metadata and not strip_fields:
@@ -6767,8 +6866,6 @@ def convert_file(
                     src, temp_path, strip_fields, copy=copy_tags, dpi=dpi, changes=changes,
                 )
                 if tagged:
-                    if copy_tags:
-                        result.warnings.append(f"metadata: exiftool tag-copy ok ({msg})")
                     result.warnings += notes
                 else:
                     result.warnings.append(
@@ -6874,6 +6971,7 @@ def convert_file(
         _run_sidecar_hooks(
             src, out_path, meta, result, emit_xmp_sidecar, in_place,
             stripping=bool(strip_fields),
+            hdr_layer=hdr_layer and not (encoded and preserve_metadata and not strip_fields),
         )
 
         result.elapsed = time.perf_counter() - t0
@@ -10710,6 +10808,8 @@ class MainWindow(QMainWindow):
         self._undo_worker: _UndoWorker | None = None
         self._old_loaders: list[_ThumbnailLoader] = []
         self._suggested_output = ""
+        self._used_up_scan = None  # the list an in-place batch made out of date
+        self._undoing = []
         self._results: list[ConvertResult] = []
         self._result_dst_by_src: dict[str, Path] = {}  # keyed by str(src_path)
         self._convert_start_time: float = 0.0
@@ -14073,6 +14173,15 @@ class MainWindow(QMainWindow):
             ))
         _refresh_widget_style(button)
 
+    def _can_convert(self) -> bool:
+        """True while the reviewed list still matches what's on the disk.
+
+        After an in-place batch it doesn't. A second run would miss the files
+        that moved and compress the replaced ones again.
+        """
+        scan = self._scan_result
+        return scan is not None and bool(scan.files) and scan is not self._used_up_scan
+
     def _work_running(self) -> bool:
         return any(
             worker is not None and worker.isRunning()
@@ -14239,8 +14348,7 @@ class MainWindow(QMainWindow):
         self.run_controls_container.setVisible(False)
         self._set_conversion_busy(False)
         self.scan_btn.setEnabled(True)
-        has_scan = self._scan_result is not None and bool(self._scan_result.files)
-        self.convert_btn.setEnabled(has_scan)
+        self.convert_btn.setEnabled(self._can_convert())
         self.progress_bar.setMaximum(100)
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(False)
@@ -14984,9 +15092,8 @@ class MainWindow(QMainWindow):
     def _convert(self):
         if self._work_running():
             return
-        if not self._scan_result or not self._scan_result.files:
+        if not self._can_convert():
             return
-        self._hide_notice("undo")
 
         in_place = self.inplace_chk.isChecked()
 
@@ -15157,6 +15264,7 @@ class MainWindow(QMainWindow):
             border_width=edit_values["border_width"],
             border_color=edit_values["border_color"],
         )
+        self._hide_notice("undo")
         self._worker = ConvertWorker(
             files=self._scan_result.files,
             output_dir=Path(dst),
@@ -15271,12 +15379,11 @@ class MainWindow(QMainWindow):
         self._fold_open_pause_span()
         _restore_process_priority()
         cancelled = bool(self._worker and self._worker._stop_event.is_set())
-        has_scan = self._scan_result is not None and bool(self._scan_result.files)
         in_place = [r for r in results if r.src_deleted or r.src_replaced or r.src_kept_reason]
         self.scan_btn.setEnabled(True)
-        # After an in-place batch the list is out of date. A second run would
-        # miss the files that moved and compress the replaced ones again.
-        self.convert_btn.setEnabled(has_scan and not in_place)
+        if in_place:
+            self._used_up_scan = self._scan_result
+        self.convert_btn.setEnabled(self._can_convert())
         if in_place:
             self.convert_btn.setToolTip(self.tr("Scan the source again to convert more"))
         self.stop_btn.setEnabled(False)
@@ -15441,6 +15548,7 @@ class MainWindow(QMainWindow):
         if self._work_running():
             return
         self._hide_notice("undo")
+        self._undoing = results
         self._undo_worker = _UndoWorker(results)
         self._undo_worker.progress.connect(self._on_undo_progress)
         self._undo_worker.undone.connect(self._on_undone)
@@ -15463,14 +15571,31 @@ class MainWindow(QMainWindow):
     def _on_undone(self, back: list, problems: list):
         self._set_conversion_busy(False)
         self.scan_btn.setEnabled(True)
-        has_scan = self._scan_result is not None and bool(self._scan_result.files)
-        self.convert_btn.setEnabled(has_scan)
+        self.convert_btn.setEnabled(self._can_convert())
         self.progress_bar.setVisible(False)
         for result in back:
             self._result_dst_by_src.pop(str(result.src), None)
             if self._last_ok_dst in result.written:
                 self._last_ok_dst = None
         self.open_output_btn.setEnabled(self._last_ok_dst is not None)
+        if len(back) == len(self._undoing):
+            self._used_up_scan = None
+            self.convert_btn.setEnabled(self._can_convert())
+        done = {id(result) for result in back}
+        left = [
+            result for result in self._undoing
+            if id(result) not in done and result.src_trash_path and result.src_trash_path.exists()
+        ]
+        if left:
+            self._show_notice(
+                "undo",
+                self.tr(
+                    "{} original isn't back yet." if len(left) == 1
+                    else "{} originals aren't back yet."
+                ).format(len(left)),
+                self.tr("Try again"),
+                lambda: self._undo_batch(left),
+            )
         self._log(f"[UNDO] {len(back)} in-place conversions undone")
         for problem in problems:
             self._log(f"[WARN] {problem}")
@@ -15543,8 +15668,12 @@ class MainWindow(QMainWindow):
         if not self._settings_schema_supported:
             return
         self.settings.setValue("settings_version", SETTINGS_SCHEMA)
-        self.settings.setValue("src", self.src_edit.text())
-        self.settings.setValue("dst", self.dst_edit.text())
+        # A pasted picture waits in a folder of this app. Don't start there next time.
+        pasted = Path(self.src_edit.text().strip() or ".") == USER_CACHE_DIR / "clipboard"
+        self.settings.setValue("src", "" if pasted else self.src_edit.text())
+        # Only a folder the user picked is worth keeping. The other follows the source.
+        suggested = self.dst_edit.text().strip() == self._suggested_output
+        self.settings.setValue("dst", "" if suggested else self.dst_edit.text())
         self.settings.setValue("fmt", self.fmt_combo.currentIndex())
         self.settings.setValue("quality", self.quality_slider.value())
         self.settings.setValue("workers", self.workers_spin.value())
@@ -16362,9 +16491,10 @@ _TYPED_FLAG_BEATS = {
     "proof": ("in_place", "watch"),
     "dry_run": ("watch",),
     "watch": ("dry_run", "report", "use_cache", "resume", "frames"),
-    "quality": (*_QUALITY_TARGETS, "lossless"),
+    "quality": (*_QUALITY_TARGETS, "lossless", "recompress"),
+    "recompress": _QUALITY_TARGETS,
     "social": ("canvas",),
-    **{target: (*_QUALITY_TARGETS, "lossless") for target in _QUALITY_TARGETS},
+    **{target: (*_QUALITY_TARGETS, "lossless", "recompress") for target in _QUALITY_TARGETS},
 }
 
 
@@ -17046,8 +17176,12 @@ def _cli_recipe_hash(args, output_dir: Path, resize_mode: str, resize_value: int
         key: value for key, value in vars(args).items()
         if key not in control_only and not key.startswith("_")
     }
+    # The same folder can be typed in many ways.
+    recipe.pop("output", None)
+    if recipe.get("input"):
+        recipe["input"] = os.path.normcase(str(Path(recipe["input"]).resolve(strict=False)))
     recipe.update({
-        "resolved_output": str(output_dir),
+        "resolved_output": os.path.normcase(str(output_dir.resolve(strict=False))),
         "resize_mode": resize_mode,
         "resize_value": resize_value,
     })
@@ -17269,8 +17403,9 @@ class _WatchRecords:
 
     def remember(self, src: Path, before: tuple[int, int] | None, result: "ConvertResult") -> None:
         """Record a finished source, as it was before the conversion."""
-        if self._in_place and result.success and result.dst is not None:
-            self.adopt(result.dst)
+        if self._in_place and result.success:
+            for path in dict.fromkeys([*result.written, *([result.dst] if result.dst else [])]):
+                self.adopt(path)
         if not (result.src_deleted or result.src_replaced):
             self._set(src, before, own=False)
 
@@ -17279,16 +17414,23 @@ class _WatchRecords:
         for name in self._files.keys() - {self._name(path) for path in found}:
             self.forget(self._folder / os.fsdecode(name))
 
+    def forget_outputs(self) -> None:
+        """The folder is a new one, so names in it say nothing about earlier outputs."""
+        for name in [name for name, row in self._files.items() if row[3]]:
+            self._drop(name)
+
     def forget(self, path: Path) -> None:
         try:
             path.lstat()
             return
         except FileNotFoundError:
-            if not path.parent.is_dir():  # the drive or share is away
+            if not self._folder.is_dir():  # the drive or share is away
                 return
         except OSError:
             return
-        name = self._name(path)
+        self._drop(self._name(path))
+
+    def _drop(self, name: bytes) -> None:
         if self._files.pop(name, None) is not None:
             try:
                 self._save("DELETE FROM files WHERE watch = ? AND name = ?", (self._watch, name))
@@ -17366,7 +17508,7 @@ class _FolderWatch:
         self._told: dict[Path, tuple[int, int]] = {}
         self._pending: set[Path] = set()
         self._lock = threading.Lock()
-        self._folder_id = self._identity()
+        self._folder_id = self._last_folder_id = self._identity()
         self._observer = None
         self._observer_started = -math.inf
         self._polling_only = False
@@ -17424,7 +17566,9 @@ class _FolderWatch:
             print("[watch] file events keep stopping. Listing the folder every round instead")
         else:
             print("[watch] file events stopped. Starting them again")
-        self._folder_id = now
+        if now != self._last_folder_id:
+            self.records.forget_outputs()
+        self._folder_id = self._last_folder_id = now
         self._failed.clear()
         self._start_events()
         return True

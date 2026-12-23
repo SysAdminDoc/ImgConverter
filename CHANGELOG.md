@@ -62,7 +62,7 @@ All notable changes to ImgConverter will be documented in this file.
 - The libvips backend refuses an uncompressed TIFF that's cut off. It used to fill the missing part with black.
 - Compressed TIFF output works for photos from most cameras. It used to fail with "Error setting from dictionary". TIFF output also keeps the XMP block, which holds copyright, ratings and keywords, with or without ExifTool.
 - Lossless recompress with GPS or device removal keeps the IPTC caption and copyright. It only takes out the place names or the program name.
-- GPS removal also covers a few more places: GeoRSS points, DJI rangefinder targets, shot locations, and the place names Panasonic, Leica and Ricoh cameras write into their maker notes. Device removal covers camera firmware, camera labels, flash models and the names of editing programs.
+- GPS removal also covers a few more places: GeoRSS points, DJI rangefinder targets, shot locations, and the place names Panasonic, Leica, Ricoh, Samsung and Nikon cameras write into their maker notes. Device removal covers camera firmware, camera labels, flash models and the names of editing programs.
 - Removing metadata converts photos with a linear color profile to normal sRGB, even when the profile's name starts with "sRGB". They used to come out far too dark.
 - Google Photos dates fill in only what's missing. An existing digitized date stays, a date of all zeros counts as missing, and photos from before 1970 work.
 - A read-only original that couldn't go to the Recycle Bin stays read-only.
@@ -70,6 +70,10 @@ All notable changes to ImgConverter will be documented in this file.
 - The right-click menu in Explorer works with the packaged app. It passed a script path the app couldn't use, so nothing was converted. If a conversion from that menu fails, a message now says why.
 - The packaged app opens camera RAW and JPEG XL files and can find similar images. Earlier downloads left those parts out.
 - `--register-shell` uses the preset you give it with `--preset`.
+- When a photo has an HDR layer and the output doesn't, the log says so.
+- An in-place lossless recompress that can't make a photo smaller leaves it alone.
+- An edit you save in another program while an in-place batch replaces that photo is kept. The batch used to wait until the other program let go, then replaced the edited photo.
+- The log no longer marks a normal metadata copy as a warning for every photo.
 
 ## [v3.9.3] — 2026-08-12
 

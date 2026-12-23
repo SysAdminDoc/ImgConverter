@@ -558,3 +558,74 @@ def test_resume_after_a_kill_between_publishing_and_noting_it(tmp_path, monkeypa
     before = sorted((path.name, size_of(path)) for path in folder.iterdir())
     cli(*argv, "--resume")
     assert sorted((path.name, size_of(path)) for path in folder.iterdir()) == before
+
+
+# The same folder, seen differently
+
+def test_folder_typed_in_another_way_makes_no_duplicates(tmp_path, watch):
+    photo(tmp_path / "in" / "a.bmp")
+    watch(tmp_path / "in")
+    again = [tmp_path / "in" / "x" / ".."]
+    if os.name == "nt":
+        again.append(type(tmp_path)(str(tmp_path / "in").upper()))
+    for folder in again:
+        parser = _build_parser()
+        args = parser.parse_args(["--input", str(folder), "--watch", "--watch-interval", "1", "--no-exiftool"])
+        first = parser.parse_args(["--input", str(tmp_path / "in"), "--watch", "--no-exiftool"])
+        assert (imgconverter._cli_recipe_hash(args, folder.parent / "out", "none", 0)
+                == imgconverter._cli_recipe_hash(first, tmp_path / "out", "none", 0)) or ".." in str(folder)
+        watch(folder)
+    assert [path.name for path in (tmp_path / "out").iterdir()] == ["a.jpg"]
+
+
+def test_new_photos_in_a_recreated_subfolder_are_converted(tmp_path, watch, capsys):
+    folder = tmp_path / "in"
+    card = folder / "DCIM"
+    photo(card / "a.jpg")
+
+    def new_card():
+        photo(card / "a.jpg", size=(200, 100), color=(0, 90, 200))
+
+    watch(folder, *HALF, "--recursive", steps=[
+        None, None, None, lambda: shutil.rmtree(card), None, new_card], rounds=5)
+    assert size_of(card / "a.jpg") == (100, 50)
+    assert "SKIP" not in capsys.readouterr().out
+
+
+def test_new_photos_in_a_replaced_folder_are_converted(tmp_path, watch, capsys):
+    folder = tmp_path / "in"
+    photo(folder / "a.jpg")
+
+    def replace_folder():
+        folder.rename(tmp_path / "old")
+        photo(folder / "a.jpg", size=(200, 100), color=(0, 90, 200))
+
+    watch(folder, *HALF, steps=[None, None, None, replace_folder], rounds=5)
+    assert size_of(folder / "a.jpg") == (100, 50)
+    assert "SKIP" not in capsys.readouterr().out
+
+
+def test_companion_files_are_not_converted_in_place(tmp_path, watch, monkeypatch):
+    """A depth map saved beside a converted portrait belongs to the app, too."""
+    folder = tmp_path / "in"
+    photo(folder / "a.bmp")
+
+    def write_depth(src, out_path, meta, result, *_args, **_more):
+        imgconverter._write_companion(
+            out_path.with_suffix(".depth.png"),
+            lambda path: Image.new("L", (40, 30)).save(path, "PNG"), result, "depth: saved")
+
+    monkeypatch.setattr(imgconverter, "_run_sidecar_hooks", write_depth)
+    watch(folder, "--in-place", "--format", "jpeg", rounds=8)
+    assert sorted(path.name for path in folder.iterdir()) == ["a.depth.png", "a.jpg"]
+
+
+@pytest.mark.parametrize("typed, preset, wins", [
+    (["--quality", "50"], {"recompress": True}, "quality"),
+    (["--recompress"], {"target_kb": 200}, "recompress"),
+])
+def test_quality_and_lossless_recompress_replace_each_other(typed, preset, wins):
+    args = _build_parser().parse_args(typed)
+    imgconverter._apply_preset_to_args(args, preset)
+    assert bool(args.recompress) is (wins == "recompress")
+    assert not args.target_kb
