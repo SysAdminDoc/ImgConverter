@@ -3,6 +3,7 @@
 Every test takes the ``exiftool`` fixture, which runs it twice: once with the
 real program and once as if it weren't installed.
 """
+import functools
 import io
 import json
 import struct
@@ -30,6 +31,16 @@ XMP = f"""<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
  xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"
  xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
  xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
+ xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
+ xmlns:georss="http://www.georss.org/georss"
+ xmlns:dji="http://www.dji.com/drone-dji/1.0/"
+ xmlns:GPano="http://ns.google.com/photos/1.0/panorama/"
+ xmlns:MicrosoftPhoto="http://ns.microsoft.com/photo/1.0/"
+ xmlns:exifEX="http://cipa.jp/exif/1.0/"
+ xmpDM:shotLocation="{XMP_CITY}" xmpDM:cameraLabel="Secret X100" georss:point="52,13.5N"
+ dji:LRFTargetLat="52,13.5N" dji:ProductName="Secret X100" Iptc4xmpExt:Sublocation="{XMP_CITY}"
+ GPano:StitchingSoftware="{SOFTWARE}" MicrosoftPhoto:FlashManufacturer="SecretMake"
+ exifEX:ImageEditingSoftware="{SOFTWARE}"
  exif:GPSLatitude="52,13.5N" tiff:Orientation="6" tiff:Model="Secret X100"
  aux:SerialNumber="{XMP_SERIAL}" xmp:CreatorTool="{SOFTWARE}" photoshop:City="{XMP_CITY}">
 <exif:GPSLongitude>4,54.2E</exif:GPSLongitude>
@@ -76,19 +87,31 @@ def full_exif(orientation=6, date="2026:05:01 14:00:00") -> bytes:
         details[0x9003] = date
     details[0xA430], details[0xA431], details[0xA434] = OWNER, SERIAL, LENS
     details[0x927C] = b"SECRETNOTE\0" + SERIAL.encode()
+    details[0xA439], details[0xA43B] = "Secret X100 fw", SOFTWARE
+    details[0xA005] = {1: "R98", 2: b"0100"}
+    exif[0xC7A1] = "Secret X100"
     exif[0x8769] = details
     exif[0x8825] = {1: "N", 2: (52.0, 13.0, 30.0), 3: "E", 4: (4.0, 54.0, 12.0)}
     return exif.tobytes()
 
 
+def iptc_record(number: int, text: str) -> bytes:
+    return b"\x1c\x02" + bytes([number]) + struct.pack(">H", len(text)) + text.encode()
+
+
+def photoshop_resource(number: int, data: bytes, name: bytes = b"") -> bytes:
+    name = bytes([len(name)]) + name
+    name += b"\0" * (len(name) % 2)
+    return (b"8BIM" + struct.pack(">H", number) + name + struct.pack(">I", len(data)) + data
+            + b"\0" * (len(data) % 2))
+
+
 def iptc_block() -> bytes:
-    """A Photoshop segment with a caption and a city."""
-    records = b"".join(
-        b"\x1c\x02" + bytes([number]) + struct.pack(">H", len(text)) + text.encode()
-        for number, text in ((120, CAPTION), (90, CITY))
-    )
-    padding = b"\0" * (len(records) % 2)
-    return b"Photoshop 3.0\0" + b"8BIM\x04\x04\0\0" + struct.pack(">I", len(records)) + records + padding
+    """A Photoshop segment with a caption, a city, a program and a preview."""
+    records = b"".join(iptc_record(number, text) for number, text in (
+        (120, CAPTION), (90, CITY), (65, SOFTWARE), (116, COPYRIGHT)))
+    return (b"Photoshop 3.0\0" + photoshop_resource(0x040C, b"preview of " + CITY.encode() + SERIAL.encode())
+            + photoshop_resource(0x0404, records, b"odd"))
 
 
 def picture(size=(120, 80)) -> Image.Image:
@@ -110,8 +133,19 @@ def build_jpeg(path, *, profile=None, orientation=6, date="2026:05:01 14:00:00")
     return path
 
 
+@functools.cache  # the header holds the time it was made
 def srgb_profile() -> bytes:
     return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+
+def linear_profile() -> bytes:
+    """Linear light, but still named "sRGB built-in" as many real ones are."""
+    data = bytearray(srgb_profile())
+    curve = data.index(b"para")
+    assert struct.unpack_from(">H", data, curve + 8)[0] == 3
+    # Y = (aX + b)^g from d on, and cX below it.
+    struct.pack_into(">5i", data, curve + 12, 65536, 65536, 0, 65536, 0)
+    return bytes(data)
 
 
 def wide_profile() -> bytes:
@@ -263,6 +297,107 @@ def test_gps_strip_keeps_everything_else(tmp_path, exiftool):
         assert COPYRIGHT.encode() in image.info["xmp"]
 
 
+@pytest.mark.parametrize("strip", ["none", "gps", "device"])
+@pytest.mark.parametrize("compression", ["none", "lzw", "deflate", "big"])
+def test_tiff_output_keeps_xmp_and_camera_details(tmp_path, monkeypatch, exiftool, compression, strip):
+    src = build_jpeg(tmp_path / "photo.jpg")
+    if compression == "big":
+        monkeypatch.setattr(imgconverter, "_requires_bigtiff", lambda _img: True)
+        compression = "none"
+    options = {} if strip == "none" else option_values(strip)
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(
+        fmt="tiff", tiff_compression=compression, **options))
+    assert result.success, result.error
+    assert not [warning for warning in result.warnings if "couldn't" in warning]
+    with Image.open(result.dst) as image:
+        assert COPYRIGHT.encode() in image.info["xmp"]
+        details = image.getexif().get_ifd(0x8769)
+        assert details[0x9003] == "2026:05:01 14:00:00"
+        assert (details.get(0xA431) == SERIAL) is (strip != "device")
+        assert image.getexif().get_ifd(0xA005)[1] == "R98"
+        turned = picture().rotate(-90, expand=True)
+        assert image.getpixel((40, 60)) == pytest.approx(turned.getpixel((40, 60)), abs=4)
+
+
+def test_a_photoshop_block_in_two_segments_is_cleaned(tmp_path):
+    groups = frozenset({"gps"})
+    records = b"".join(iptc_record(number, text) for number, text in (
+        (120, "x" * 30000), (90, CITY), (120, "y" * 30000), (120, "z" * 30000), (116, COPYRIGHT)))
+    block = photoshop_resource(0x0404, records)
+    buffer = io.BytesIO()
+    picture().save(buffer, "JPEG")
+    data = buffer.getvalue()
+    # The city sits right where the first segment ends.
+    cut = block.index(CITY.encode()) + 4
+    segments = b"".join(
+        b"\xff\xed" + struct.pack(">H", len(part) + 16) + b"Photoshop 3.0\0" + part
+        for part in (block[:cut], block[cut:cut + 60000], block[cut + 60000:]))
+    cleaned = imgconverter._strip_jpeg_segments(data[:2] + segments + data[2:], groups)
+    joined = b"".join(
+        cleaned[start + 18:end] for marker, start, end in imgconverter._jpeg_segments(cleaned) if marker == 0xED)
+    assert joined == photoshop_resource(0x0404, records.replace(iptc_record(90, CITY), b""))
+
+    broken = data[:2] + segments[:cut // 2 + 18].replace(b"8BIM", b"8BIX") + data[2:]
+    broken = bytearray(broken)
+    struct.pack_into(">H", broken, 4, cut // 2 + 16)
+    cleaned = imgconverter._strip_jpeg_segments(bytes(broken), groups)
+    assert b"8BIX" not in cleaned and Image.open(io.BytesIO(cleaned)).size == (120, 80)
+
+
+@pytest.mark.parametrize("make", ["Panasonic", "LEICA CAMERA AG", "Canon"])
+def test_place_names_in_maker_notes_go_with_the_location(tmp_path, exiftool, make):
+    note = b"Panasonic\0\0\0" + struct.pack("<H", 1)
+    note += struct.pack("<HHII", 0x6D, 7, len(CITY) + 1, 0) + bytes(4) + CITY.encode() + b"\0"
+    exif = Image.Exif()
+    exif[0x010F] = make
+    exif[0x8769] = {0x927C: note, 0x9003: "2026:05:01 14:00:00"}
+    src = tmp_path / "photo.jpg"
+    picture().save(src, exif=exif.tobytes())
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(
+        fmt="jpeg", strip_fields=frozenset({"gps"})))
+    assert result.success, result.error
+    assert (CITY.encode() in result.dst.read_bytes()) is (make == "Canon")
+
+
+@pytest.mark.parametrize("kind", ["GCamera", "GainMap"])
+def test_outputs_do_not_claim_a_video_or_hdr_layer(tmp_path, exiftool, kind):
+    claims = {
+        "GCamera": b'''xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+            GCamera:MotionPhoto="1" GCamera:MotionPhotoVersion="1" GCamera:MicroVideoOffset="99"''',
+        "GainMap": b'''xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"''',
+    }[kind]
+    src = tmp_path / "photo.jpg"
+    picture().save(src, xmp=XMP.replace(b"exif:GPSLatitude=", claims + b" exif:GPSLatitude=", 1))
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt="webp"))
+    assert result.success, result.error
+    with Image.open(result.dst) as image:
+        xmp = image.info["xmp"]
+    assert COPYRIGHT.encode() in xmp and XMP_CITY.encode() in xmp
+    assert b"MotionPhoto" not in xmp and b"MicroVideo" not in xmp and b"hdrgm:Version" not in xmp
+
+
+def test_a_linear_profile_is_converted_whatever_its_name(tmp_path, exiftool):
+    gray = Image.linear_gradient("L").convert("RGB")
+    for name, profile, expected in (("plain", srgb_profile(), 64), ("linear", linear_profile(), 137)):
+        src = tmp_path / f"{name}.png"
+        gray.save(src, icc_profile=profile)
+        result = convert_file(src, tmp_path / "out", opts=ConvertOptions(
+            fmt="png", preserve_metadata=False))
+        assert result.success, result.error
+        with Image.open(result.dst) as image:
+            assert "icc_profile" not in image.info
+            assert image.convert("RGB").getpixel((5, 64)) == pytest.approx((expected,) * 3, abs=1), name
+
+
+def test_a_profile_that_cannot_be_applied_is_reported(tmp_path, exiftool):
+    src = tmp_path / "xray.png"
+    Image.new("I;16", (40, 30), 20000).save(src, icc_profile=wide_profile())
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(
+        fmt="png", preserve_metadata=False))
+    assert result.success, result.error
+    assert any("without converting" in warning for warning in result.warnings)
+
+
 def test_unreadable_xmp_is_left_out_when_stripping(tmp_path, exiftool):
     src = tmp_path / "photo.jpg"
     picture().save(src, xmp=b"<x:xmpmeta GPSLatitude='52,13.5N'")
@@ -287,6 +422,15 @@ def test_lossless_recompress_strips_without_touching_pixels(tmp_path, monkeypatc
     assert result.success, result.error
     assert any("pixel-lossless" in warning for warning in result.warnings)
     assert leftovers(result.dst, strip) == []
+    data = result.dst.read_bytes()
+    kept = {
+        "caption": iptc_record(120, CAPTION), "copyright": iptc_record(116, COPYRIGHT),
+        "city": iptc_record(90, CITY), "program": iptc_record(65, SOFTWARE),
+    }
+    assert {name for name, record in kept.items() if record in data} == {
+        "all": set(), "gps": {"caption", "copyright", "program"},
+        "device": {"caption", "copyright", "city"},
+    }[strip]
     with Image.open(src) as before, Image.open(result.dst) as after:
         assert before.tobytes() == after.tobytes()
         # Same stored pixels, so the rotation has to survive.
@@ -400,6 +544,37 @@ def test_takeout_keeps_the_camera_time_and_fills_a_missing_one(tmp_path, needs_e
     assert tags["missing.jpg"]["ExifIFD:OffsetTimeOriginal"] == "+00:00"
     assert tags["kept.jpg"]["IFD0:ImageDescription"].replace("\r\n", "\n") == TAKEOUT["description"]
     assert tags["kept.jpg"]["GPS:GPSLatitude"] == pytest.approx(48.8584)
+
+
+def test_takeout_dates_fill_only_what_is_missing(tmp_path, needs_exiftool):
+    def tags_for(name, details, timestamp="1718712000"):
+        exif = Image.Exif()
+        exif[0x8769] = details
+        src = tmp_path / name
+        picture().save(src, exif=exif.tobytes())
+        src.with_name(f"{name}.json").write_text(json.dumps(
+            {"title": name, "photoTakenTime": {"timestamp": timestamp}}), encoding="utf-8")
+        result = convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt="jpeg", dpi=(300, 300)))
+        assert result.success, result.error
+        tags = read_tags([result.dst])[result.dst.name]
+        return tags.get("ExifIFD:DateTimeOriginal"), tags.get("ExifIFD:CreateDate")
+
+    taken, scanned = "2024:06:18 12:00:00", "2026:05:01 14:00:00"
+    assert tags_for("scanned.jpg", {0x9004: scanned}) == (taken, scanned)
+    assert tags_for("zeros.jpg", {0x9003: "0000:00:00 00:00:00"}) == (taken, taken)
+    assert tags_for("blank.jpg", {0x9003: "    :  :     :  :  "}) == (taken, taken)
+    assert tags_for("old.jpg", {}, "-86400") == ("1969:12:31 00:00:00",) * 2
+    # ExifTool ends its answers with a line that looks like this.
+    for number in range(1, 4):
+        assert tags_for(f"{{ready{number}}}.jpg", {}) == (taken, taken)
+
+
+def test_exiftool_answers_after_a_flood_of_warnings(needs_exiftool):
+    missing = [f"missing-{number}-{'x' * 60}.jpg" for number in range(1500)]
+    answer = imgconverter._run_exiftool(["-j", *missing], timeout=20)
+    assert answer.returncode == 1
+    assert answer.stderr.count("File not found") == 1500
+    assert imgconverter._run_exiftool(["-ver"], timeout=20).stdout.strip()
 
 
 @pytest.mark.parametrize("sidecar", [

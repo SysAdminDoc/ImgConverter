@@ -55,6 +55,16 @@ All notable changes to ImgConverter will be documented in this file.
 - "Find similar images" could crash the app the moment it finished. So could closing the window while a watch profile was running.
 - A new scan or drop no longer freezes the window until the last large thumbnail is done.
 - After an in-place batch, Convert stays off until you scan again. A second click used to compress the same photos again.
+- A motion photo stays in place when only its picture could be converted. Its video used to be lost without a word, and lossless recompress dropped it too. Recompress now keeps the video, the HDR layer and every extra picture in the file.
+- A cursor file with several sizes stays in place, like icons already did.
+- An edit you save while an in-place batch is replacing that photo is never overwritten.
+- The libvips backend refuses an uncompressed TIFF that's cut off. It used to fill the missing part with black.
+- Compressed TIFF output works for photos from most cameras. It used to fail with "Error setting from dictionary". TIFF output also keeps the XMP block, which holds copyright, ratings and keywords, with or without ExifTool.
+- Lossless recompress with GPS or device removal keeps the IPTC caption and copyright. It only takes out the place names or the program name.
+- GPS removal also covers a few more places: GeoRSS points, DJI rangefinder targets, shot locations, and the place names Panasonic, Leica and Ricoh cameras write into their maker notes. Device removal covers camera firmware, camera labels, flash models and the names of editing programs.
+- Removing metadata converts photos with a linear color profile to normal sRGB, even when the profile's name starts with "sRGB". They used to come out far too dark.
+- Google Photos dates fill in only what's missing. An existing digitized date stays, a date of all zeros counts as missing, and photos from before 1970 work.
+- A read-only original that couldn't go to the Recycle Bin stays read-only.
 
 ## [v3.9.3] — 2026-08-12
 

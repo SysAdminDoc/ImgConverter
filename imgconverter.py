@@ -12,6 +12,8 @@ import multiprocessing
 multiprocessing.freeze_support()
 
 import errno
+import functools
+import queue
 import re
 import secrets
 import stat
@@ -225,7 +227,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait as wait_fo
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from PIL import Image, ImageCms, ImageOps, PngImagePlugin, TiffImagePlugin
+from PIL import Image, ImageChops, ImageCms, ImageOps, PngImagePlugin, TiffImagePlugin
 import pillow_heif
 from pillow_heif import register_heif_opener
 
@@ -347,6 +349,23 @@ def _open_with_vips(src: Path):
         return pyvips.Image.new_from_memory(
             pixels.tobytes(), pixels.width, pixels.height, len(pixels.getbands()), "uchar",
         ).copy(interpretation="srgb")
+
+
+def _tiff_is_cut_off(img: Image.Image) -> bool:
+    """True when an opened TIFF file ends before its pixels do.
+
+    libvips fills what's missing from an uncompressed file with black and
+    reports nothing.
+    """
+    tags = getattr(img, "tag_v2", None)
+    if not tags:
+        return False
+    size = os.path.getsize(img.filename)
+    for starts, lengths in ((273, 279), (324, 325)):
+        pairs = zip(tags.get(starts) or (), tags.get(lengths) or ())
+        if any(start + length > size for start, length in pairs):
+            return True
+    return False
 
 
 def _vips_convert(src: Path, dst: Path, fmt: str, quality: int) -> tuple[bool, str]:
@@ -497,7 +516,9 @@ class _ExifTool:
     """
 
     def __init__(self):
-        self.answered = 0
+        # Counting starts at random, so no file name can imitate the marker
+        # that ends an answer.
+        self.answered = secrets.randbelow(10 ** 9)
         self.process = subprocess.Popen(
             [EXIFTOOL_PATH, "-stay_open", "True", "-@", "-",
              "-common_args", "-charset", "filename=UTF8"],
@@ -506,6 +527,15 @@ class _ExifTool:
             # Its working folder can't be deleted while it runs.
             cwd=os.path.dirname(EXIFTOOL_PATH) or None,
         )
+        # Read apart from the answers: ExifTool stops when either pipe is full.
+        self.errors: queue.SimpleQueue[bytes] = queue.SimpleQueue()
+        self.error_reader = threading.Thread(target=self._collect_errors, daemon=True)
+        self.error_reader.start()
+
+    def _collect_errors(self) -> None:
+        for line in iter(self.process.stderr.readline, b""):
+            self.errors.put(line)
+        self.errors.put(b"")
 
     def ask(self, arguments, timeout: float) -> subprocess.CompletedProcess:
         number = self.answered + 1
@@ -523,8 +553,8 @@ class _ExifTool:
             self.process.stdin.write(
                 "".join(_exiftool_line(line) + "\n" for line in lines).encode("utf-8", "replace"))
             self.process.stdin.flush()
-            output, _ = self._read_until(self.process.stdout, f"{{ready{number}}}")
-            errors, end = self._read_until(self.process.stderr, f"{{done{number}:")
+            output, _ = self._read_until(self.process.stdout.readline, f"{{ready{number}}}")
+            errors, end = self._read_until(self.errors.get, f"{{done{number}:")
         except OSError as exc:
             if timed_out.is_set():
                 raise subprocess.TimeoutExpired("exiftool", timeout) from exc
@@ -538,9 +568,9 @@ class _ExifTool:
         return subprocess.CompletedProcess(list(arguments), code, output, errors)
 
     @staticmethod
-    def _read_until(stream, marker: str) -> tuple[str, str]:
+    def _read_until(next_line, marker: str) -> tuple[str, str]:
         lines = []
-        for raw in iter(stream.readline, b""):
+        for raw in iter(next_line, b""):
             line = raw.decode("utf-8", "replace")
             before, found, after = line.partition(marker)
             lines.append(before if found else line)
@@ -549,7 +579,7 @@ class _ExifTool:
         raise OSError("ExifTool stopped unexpectedly")
 
     def close(self) -> None:
-        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+        for stream in (self.process.stdin, self.process.stdout):
             try:
                 stream.close()
             except OSError:
@@ -559,6 +589,10 @@ class _ExifTool:
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait()
+        # Its reader ends with the process. Closing earlier would wait for it.
+        self.error_reader.join(timeout=2)
+        if not self.error_reader.is_alive():
+            self.process.stderr.close()
 
 
 EXIFTOOL_IDLE_SECONDS = 20
@@ -1631,6 +1665,102 @@ PNGQUANT_PATH = shutil.which("pngquant")
 HAS_JPEG_RECOMPRESS = JPEGOPTIM_PATH is not None or JPEGTRAN_PATH is not None
 
 
+# After a scan: 0xFF followed by anything but a stuffed zero, a restart or fill.
+JPEG_NEXT_MARKER = re.compile(rb"\xff(?=[^\x00\xff\xd0-\xd7])")
+
+
+def _jpeg_segments(data: bytes):
+    """Yield (marker, start, end) for the first picture in a JPEG file.
+
+    A scan includes its compressed data. The last item is the end marker, so
+    anything after its end is something else: a video, a gain map, more views.
+    """
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("not a JPEG file")
+    position = 2
+    while True:
+        while data[position:position + 2] == b"\xff\xff":
+            position += 1
+        if data[position:position + 1] != b"\xff" or position + 2 > len(data):
+            raise ValueError("damaged JPEG structure")
+        marker = data[position + 1]
+        if marker == 0xD9:
+            yield marker, position, position + 2
+            return
+        if position + 4 > len(data):
+            raise ValueError("damaged JPEG structure")
+        (length,) = struct.unpack_from(">H", data, position + 2)
+        end = position + 2 + length
+        if length < 2 or end > len(data):
+            raise ValueError("damaged JPEG structure")
+        if marker == 0xDA:
+            # Compressed data runs to the next real marker.
+            following = JPEG_NEXT_MARKER.search(data, end)
+            if following is None:
+                raise ValueError("JPEG ends too early")
+            end = following.start()
+        yield marker, position, end
+        position = end
+
+
+def _mpf_index(data: bytes) -> tuple[int, str, list[int]] | None:
+    """Find the index of a JPEG with extra pictures behind the first one.
+
+    Returns where its offsets count from, its byte order, and where the entry
+    of each picture is. Size and offset are 4 and 8 bytes into an entry.
+    """
+    for marker, start, end in _jpeg_segments(data):
+        if marker != 0xE2 or data[start + 4:start + 8] != b"MPF\0":
+            continue
+        base = start + 8
+        try:
+            order = {b"II": "<", b"MM": ">"}[data[base:base + 2]]
+            (directory,) = struct.unpack_from(order + "I", data, base + 4)
+            (count,) = struct.unpack_from(order + "H", data, base + directory)
+            for index in range(count):
+                tag, _kind, length, value = struct.unpack_from(
+                    order + "HHII", data, base + directory + 2 + 12 * index)
+                if tag == 0xB002 and base + value + length <= end:
+                    return base, order, [base + value + 16 * n for n in range(length // 16)]
+        except (KeyError, struct.error):
+            pass
+        raise ValueError("the index of the extra pictures is damaged")
+    return None
+
+
+def _rejoin_jpeg(original: bytes, optimized: bytes) -> bytes:
+    """Combine the picture of ``optimized`` with everything else in ``original``.
+
+    Recompressors drop whatever follows the picture and some of what precedes
+    it. Motion photo videos and Samsung's extras are found from the end of the
+    file, so they work as they are. The index of extra pictures counts from the
+    start and has to be moved along.
+    """
+    before = list(_jpeg_segments(original))
+    after = list(_jpeg_segments(optimized))
+
+    def is_extra(marker: int) -> bool:
+        return 0xE0 <= marker <= 0xEF or marker == 0xFE
+
+    old_end = before[-1][2]
+    data = bytearray(b"\xff\xd8")
+    data += b"".join(original[start:end] for marker, start, end in before if is_extra(marker))
+    data += b"".join(optimized[start:end] for marker, start, end in after if not is_extra(marker))
+    moved = len(data) - old_end
+    data += original[old_end:]
+    if old := _mpf_index(original):
+        old_base, order, old_entries = old
+        new_base, _order, new_entries = _mpf_index(bytes(data))
+        for number, (old_entry, new_entry) in enumerate(zip(old_entries, new_entries)):
+            size, offset = struct.unpack_from(order + "II", original, old_entry + 4)
+            if number == 0:
+                size += moved
+            elif offset:
+                offset += moved + old_base - new_base
+            struct.pack_into(order + "II", data, new_entry + 4, size, offset)
+    return bytes(data)
+
+
 def _recompress_jpeg_lossless(
     src: Path, dst: Path, strip_metadata: bool,
     strip_fields: frozenset[str] = frozenset(),
@@ -1642,10 +1772,10 @@ def _recompress_jpeg_lossless(
     work_path = _new_temp_output(dst.parent, dst.suffix)
     optimized = None
     try:
+        original = src.read_bytes()
         if groups:
-            work_path.write_bytes(_strip_jpeg_segments(src.read_bytes(), groups))
-        else:
-            shutil.copyfile(src, work_path)
+            original = _strip_jpeg_segments(original, groups)
+        work_path.write_bytes(original)
 
         # Bare names plus a working folder: these tools can't read Unicode paths.
         if JPEGOPTIM_PATH:
@@ -1662,6 +1792,7 @@ def _recompress_jpeg_lossless(
             return False, f"{tool} timed out"
         if proc.returncode != 0:
             return False, (proc.stderr or f"{tool} failed").strip()
+        finished.write_bytes(_rejoin_jpeg(original, finished.read_bytes()))
         os.replace(finished, dst)
         return True, tool
     except (OSError, ValueError) as e:
@@ -1702,10 +1833,17 @@ DEVICE_EXIF_TAGS = {
     0xA433,  # LensMake
     0xA434,  # LensModel
     0xA435,  # LensSerialNumber
+    0xA439,  # CameraFirmware
+    0xA43A,  # RAWDevelopingSoftware
+    0xA43B,  # ImageEditingSoftware
+    0xA43C,  # MetadataEditingSoftware
     0xC614,  # UniqueCameraModel (DNG)
     0xC615,  # LocalizedCameraModel (DNG)
     0xC62F,  # CameraSerialNumber (DNG)
+    0xC7A1,  # CameraLabel (DNG)
 }
+# These write place names from their built-in map into the maker notes.
+MAKER_NOTES_WITH_PLACES = ("panasonic", "leica", "ricoh")
 # Whole metadata blocks that TIFF files keep as tags: XMP, IPTC, Photoshop, ICC.
 EMBEDDED_BLOCK_TAGS = {0x02BC, 0x83BB, 0x8649, 0x8773}
 # Tags that describe how a TIFF stores its pixels, meaningless in another file.
@@ -1718,13 +1856,25 @@ TIFF_LAYOUT_TAGS = {
 # XMP property names, whatever their namespace prefix.
 XMP_STRIP = {
     "gps": re.compile(
-        r"gps|latitude|longt?itude|altitude"
-        r"|^(city|state|country|countrycode|location|locationcreated|locationshown)$", re.I),
+        r"gps|latitude|longt?itude|altitude|^lrftarget"
+        r"|^(city|state|provincestate|country|countrycode|countryname|worldregion|sublocation"
+        r"|location|locationcreated|locationshown|locationname|locationid|shotlocation)$", re.I),
     "device": re.compile(
-        r"serialnumber|firmware|^lens|^(software|softwareagent|creatortool|hostcomputer)$"
-        r"|^(unique|localized)?(camera|drone)?(make|model|modelname|ownername)$", re.I),
+        r"serialnumber|firmware|^lens|software$|^(softwareagent|creatortool|hostcomputer)$"
+        r"|^(unique|localized)?(camera|drone|device|flash)?"
+        r"(make|manufacturer|model|modelname|ownername)$"
+        r"|^(cameralabel|cameraprofile|productname)$", re.I),
+    # What the file held besides the picture. An output only has the picture.
+    "container": re.compile(r"^(motionphoto|microvideo)", re.I),
 }
-WGS84_NAMESPACE = "http://www.w3.org/2003/01/geo/wgs84_pos#"
+XMP_STRIP_NAMESPACES = {
+    "gps": {"http://www.w3.org/2003/01/geo/wgs84_pos#", "http://www.georss.org/georss"},
+    "container": {
+        "http://ns.google.com/photos/1.0/container/", "http://ns.adobe.com/hdr-gain-map/1.0/",
+    },
+}
+XMP_CONTAINER = re.compile(
+    rb"MotionPhoto|MicroVideo|ns\.google\.com/photos/1\.0/container/|hdr-gain-map/1\.0/")
 XMP_ORIENTATION = re.compile(
     rb"""\s+tiff:Orientation\s*=\s*("[^"]*"|'[^']*')|<tiff:Orientation>[^<]*</tiff:Orientation>""")
 # What an encoder may still read from the image itself. Pillow falls back to
@@ -1742,6 +1892,8 @@ def _strip_exif_fields(exif_bytes: bytes, groups: frozenset[str]) -> bytes | Non
         unwanted = set(EMBEDDED_BLOCK_TAGS)
         if "gps" in groups:
             unwanted.add(0x8825)
+            if str(exif.get(0x010F, "")).strip().lower().startswith(MAKER_NOTES_WITH_PLACES):
+                unwanted.add(0x927C)
         if "device" in groups:
             unwanted |= DEVICE_EXIF_TAGS
         # Remove the GPS pointer before anything reads that block: Pillow writes
@@ -1817,6 +1969,7 @@ def _strip_xmp_fields(xmp: bytes, groups: frozenset[str]) -> bytes | None:
     from xml.dom import minidom
 
     rules = [XMP_STRIP[group] for group in groups if group in XMP_STRIP]
+    namespaces = set().union(*(XMP_STRIP_NAMESPACES.get(group, ()) for group in groups))
     if b"<!DOCTYPE" in xmp or b"<!ENTITY" in xmp:
         return None
     try:
@@ -1825,7 +1978,7 @@ def _strip_xmp_fields(xmp: bytes, groups: frozenset[str]) -> bytes | None:
         return None
 
     def unwanted(node) -> bool:
-        if "gps" in groups and node.namespaceURI == WGS84_NAMESPACE:
+        if node.namespaceURI in namespaces:
             return True
         return any(rule.search(node.localName or "") for rule in rules)
 
@@ -1849,6 +2002,58 @@ def _strip_xmp_fields(xmp: bytes, groups: frozenset[str]) -> bytes | None:
     ).encode("utf-8")
 
 
+def _strip_iptc_records(data: bytes, groups: frozenset[str]) -> bytes:
+    """Remove the named groups from an IPTC block. Raises ValueError when it's damaged."""
+    unwanted = set().union(*(IPTC_STRIP.get(group, ()) for group in groups))
+    kept = []
+    position = 0
+    while data[position:].strip(b"\0"):
+        if data[position] != 0x1C or position + 5 > len(data):
+            raise ValueError("damaged IPTC block")
+        record, number, length = struct.unpack_from(">BBH", data, position + 1)
+        end = position + 5 + length
+        if length & 0x8000 or end > len(data):
+            raise ValueError("damaged IPTC block")
+        if (record, number) not in unwanted:
+            kept.append(data[position:end])
+        position = end
+    return b"".join(kept)
+
+
+def _strip_photoshop_block(data: bytes, groups: frozenset[str]) -> bytes:
+    """Remove the named groups from the resources Photoshop keeps in a file.
+
+    Captions and copyright stay. Second copies of the EXIF, the XMP and the
+    preview go, because they'd still hold everything.
+    """
+    unwanted = set(PHOTOSHOP_COPIES)
+    if "device" in groups:
+        unwanted.add(0x0421)  # names of the programs that wrote the file
+    kept = []
+    position = 0
+    while data[position:].strip(b"\0"):
+        if position + 7 > len(data) or data[position:position + 4] not in PHOTOSHOP_SIGNATURES:
+            raise ValueError("damaged Photoshop block")
+        (number,) = struct.unpack_from(">H", data, position + 4)
+        name_end = position + 7 + data[position + 6]
+        name_end += (name_end - position) % 2
+        if name_end + 4 > len(data):
+            raise ValueError("damaged Photoshop block")
+        (length,) = struct.unpack_from(">I", data, name_end)
+        start = name_end + 4
+        end = start + length
+        if end > len(data):
+            raise ValueError("damaged Photoshop block")
+        if number == 0x0404:
+            records = _strip_iptc_records(data[start:end], groups)
+            kept.append(data[position:name_end] + struct.pack(">I", len(records))
+                        + records + b"\0" * (len(records) % 2))
+        elif number not in unwanted:
+            kept.append(data[position:end] + b"\0" * (length % 2))
+        position = end + length % 2
+    return b"".join(kept)
+
+
 def _strip_jpeg_segments(data: bytes, groups: frozenset[str]) -> bytes:
     """Remove metadata from a JPEG without decoding it.
 
@@ -1856,41 +2061,21 @@ def _strip_jpeg_segments(data: bytes, groups: frozenset[str]) -> bytes:
     color profile, since colors would shift without it. Anything after the
     picture (motion photo video, extra images) goes too.
     """
-    if data[:2] != b"\xff\xd8":
-        raise ValueError("not a JPEG file")
     strip_all = "all" in groups
     exif_header, xmp_header = b"Exif\0\0", b"http://ns.adobe.com/xap/1.0/\0"
+    photoshop_header = b"Photoshop 3.0\0"
     head: list[bytes] = []
     picture: list[bytes] = []
+    photoshop: list[bytes] = []
     orientation = 1
 
     def segment(marker: int, body: bytes) -> bytes:
         return b"\xff" + bytes([marker]) + struct.pack(">H", len(body) + 2) + body
 
-    position = 2
-    while True:
-        while data[position:position + 2] == b"\xff\xff":
-            position += 1
-        if data[position:position + 1] != b"\xff" or position + 2 > len(data):
-            raise ValueError("damaged JPEG structure")
-        marker = data[position + 1]
+    for marker, start, end in _jpeg_segments(data):
+        whole, body = data[start:end], data[start + 4:end]
         if marker == 0xD9:
             break
-        (length,) = struct.unpack_from(">H", data, position + 2)
-        end = position + 2 + length
-        if length < 2 or end > len(data):
-            raise ValueError("damaged JPEG structure")
-        body = data[position + 4:end]
-        if marker == 0xDA:
-            # Compressed data runs to the next real marker.
-            following = JPEG_NEXT_MARKER.search(data, end)
-            if following is None:
-                raise ValueError("JPEG ends too early")
-            picture.append(data[position:following.start()])
-            position = following.start()
-            continue
-        whole = data[position:end]
-        position = end
         if marker == 0xE1 and body.startswith(exif_header):
             exif = Image.Exif()
             try:
@@ -1903,7 +2088,7 @@ def _strip_jpeg_segments(data: bytes, groups: frozenset[str]) -> bytes:
                 head.append(segment(0xE1, cleaned))
                 orientation = 1
         elif marker == 0xE1 and body.startswith(xmp_header) and not strip_all:
-            cleaned = _strip_xmp_fields(body[len(xmp_header):], groups)
+            cleaned = _strip_xmp_fields(body[len(xmp_header):], groups | {"container"})
             if cleaned and len(cleaned) + len(xmp_header) < 65534:
                 head.append(segment(0xE1, xmp_header + cleaned))
         elif marker == 0xE0 and body.startswith(b"JFIF\0") and len(body) >= 14:
@@ -1912,15 +2097,21 @@ def _strip_jpeg_segments(data: bytes, groups: frozenset[str]) -> bytes:
             head.append(whole)
         elif marker == 0xEE and body.startswith(b"Adobe"):
             head.append(whole)
-        elif marker == 0xED and not strip_all:
-            # Photoshop block: captions and copyright, but also place names and
-            # sometimes a second copy of the EXIF and XMP.
-            if not JPEG_PHOTOSHOP_PRIVATE.search(body):
-                head.append(whole)
+        elif marker == 0xED and body.startswith(photoshop_header) and not strip_all:
+            photoshop.append(body[len(photoshop_header):])
         elif marker == 0xFE and not strip_all:
             head.append(whole)
         elif not (0xE0 <= marker <= 0xEF or marker == 0xFE):
             picture.append(whole)
+    if photoshop:
+        try:
+            # A long block continues in the next segment.
+            block = _strip_photoshop_block(b"".join(photoshop), groups)
+        except ValueError:
+            block = b""
+        room = 65533 - len(photoshop_header)
+        head += [segment(0xED, photoshop_header + block[at:at + room])
+                 for at in range(0, len(block), room)]
     if 2 <= orientation <= 8:
         head.insert(0, segment(0xE1, exif_header + b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03"
                                b"\0\0\0\x01" + struct.pack(">HH", orientation, 0) + bytes(4)))
@@ -1929,11 +2120,14 @@ def _strip_jpeg_segments(data: bytes, groups: frozenset[str]) -> bytes:
     return b"\xff\xd8" + b"".join(head) + b"".join(picture) + b"\xff\xd9"
 
 
-# After a scan: 0xFF followed by anything but a stuffed zero, a restart or fill.
-JPEG_NEXT_MARKER = re.compile(rb"\xff(?=[^\x00\xff\xd0-\xd7])")
-# IPTC place names, or embedded thumbnail, EXIF and XMP copies.
-JPEG_PHOTOSHOP_PRIVATE = re.compile(
-    rb"\x1c\x02[\x1a\x1b\x5a\x5c\x5f\x64\x65]|8BIM\x04[\x09\x0c\x22\x24]", re.S)
+# IPTC (record, dataset) pairs: place names, and the program that made the file.
+IPTC_STRIP = {
+    "gps": {(2, 26), (2, 27), (2, 90), (2, 92), (2, 95), (2, 100), (2, 101)},
+    "device": {(2, 65), (2, 70)},
+}
+# Resources that repeat other metadata: thumbnails, EXIF, XMP, IPTC checksum.
+PHOTOSHOP_COPIES = {0x0409, 0x040C, 0x0422, 0x0423, 0x0424, 0x0425}
+PHOTOSHOP_SIGNATURES = (b"8BIM", b"MeSa", b"PHUT", b"AgHg", b"DCSR")
 
 
 def _forget_image_info(img: Image.Image) -> None:
@@ -1967,7 +2161,11 @@ def _output_metadata(
             xmp = xmp.encode("utf-8")
         # The pixels are upright, so a stored rotation would turn them again.
         xmp = XMP_ORIENTATION.sub(b"", xmp)
-        cleaned = _strip_xmp_fields(xmp, groups) if groups else xmp
+        cleaned = xmp
+        if XMP_CONTAINER.search(xmp):
+            cleaned = _strip_xmp_fields(xmp, frozenset({"container"})) or xmp
+        if groups:
+            cleaned = _strip_xmp_fields(cleaned, groups)
         if cleaned is None:
             del kept["xmp"]
             result.warnings.append("metadata: the XMP block couldn't be cleaned, so it was left out")
@@ -1989,71 +2187,83 @@ def _metadata_save_args(fmt_pil: str, meta: dict) -> dict:
     return arguments
 
 
-def _append_tiff_blocks(path: Path, blocks: dict[int, dict]) -> None:
-    """Add EXIF and GPS blocks to a finished TIFF file.
+def _append_tiff_blocks(path: Path, blocks: dict[int, dict], xmp: bytes = b"") -> None:
+    """Add EXIF and GPS blocks and an XMP packet to a finished TIFF file.
 
     They go to the end, followed by a new copy of the first directory that
     points at them. The header changes last, so a failure leaves a valid file.
     """
     with open(path, "r+b") as fp:
-        header = fp.read(8)
+        header = fp.read(16)
         order = {b"II": "<", b"MM": ">"}[header[:2]]
-        magic, directory = struct.unpack(f"{order}HL", header[2:])
-        if magic != 42:
-            raise ValueError("not a classic TIFF file")
-        fp.seek(directory)
-        (count,) = struct.unpack(f"{order}H", fp.read(2))
+        # BigTIFF, for files over 4 GB, is the same thing with wider numbers.
+        big = struct.unpack_from(f"{order}H", header, 2)[0] == 43
+        counter, wide, size = ("Q", "Q", 20) if big else ("H", "L", 12)
+        pointer = 8 if big else 4
+        fp.seek(struct.unpack_from(order + wide, header, pointer)[0])
+        (count,) = struct.unpack(order + counter, fp.read(struct.calcsize(order + counter)))
         entries = {}
         for _ in range(count):
-            entry = fp.read(12)
-            entries[struct.unpack(f"{order}H", entry[:2])[0]] = entry
-        next_directory = fp.read(4)
+            entry = fp.read(size)
+            entries[struct.unpack_from(f"{order}H", entry)[0]] = entry
+        next_directory = fp.read(struct.calcsize(order + wide))
 
         def end() -> int:
             if fp.seek(0, os.SEEK_END) % 2:
                 fp.write(b"\0")
             return fp.tell()
 
+        def add_entry(tag: int, kind: int, length: int, value: int) -> None:
+            entries[tag] = struct.pack(f"{order}HH{wide}{wide}", tag, kind, length, value)
+
         for tag, values in blocks.items():
-            block = TiffImagePlugin.ImageFileDirectory_v2(header, group=tag)
+            block = TiffImagePlugin.ImageFileDirectory_v2(header if big else header[:8], group=tag)
             for key, value in values.items():
                 block[key] = value
             offset = end()
             fp.write(block.tobytes(offset))
-            entries[tag] = struct.pack(f"{order}HHLL", tag, 4, 1, offset)
+            add_entry(tag, 16 if big else 4, 1, offset)
+        if xmp:
+            add_entry(0x02BC, 1, len(xmp), end())
+            fp.write(xmp)
         directory = end()
-        fp.write(struct.pack(f"{order}H", len(entries)))
+        fp.write(struct.pack(order + counter, len(entries)))
         fp.write(b"".join(entries[tag] for tag in sorted(entries)) + next_directory)
         fp.flush()
-        fp.seek(4)
-        fp.write(struct.pack(f"{order}L", directory))
+        fp.seek(pointer)
+        fp.write(struct.pack(order + wide, directory))
 
 
 def _save_image(
     img: Image.Image, path: Path, fmt_pil: str, arguments: dict, result: "ConvertResult",
 ) -> None:
-    """``img.save``, but compressed TIFF files keep their EXIF and GPS blocks.
+    """``img.save``, but TIFF files keep their XMP, EXIF and GPS blocks.
 
-    Pillow raises "Error setting from dictionary" when it has to write those
-    through libtiff, so they're added to the finished file instead.
+    For TIFF, Pillow ignores the ``xmp`` argument and writes a wrong pointer to
+    the Interop block. Compressed files can't have EXIF at all: "Error setting
+    from dictionary". So all of it is added to the finished file instead.
     """
-    blocks = {}
-    if fmt_pil == "TIFF" and arguments.get("compression") and arguments.get("exif"):
-        arguments = dict(arguments)
-        exif = Image.Exif()
-        exif.load(arguments.pop("exif"))
-        for tag in (0x8769, 0x8825):
-            if tag in exif:
-                blocks[tag] = dict(exif.get_ifd(tag))
-                del exif[tag]
-        if 0xA005 in blocks.get(0x8769, {}):
-            blocks[0x8769][0xA005] = dict(exif.get_ifd(0xA005))
-        if len(exif):
-            arguments["exif"] = exif.tobytes()
+    if fmt_pil != "TIFF":
+        img.save(str(path), fmt_pil, **arguments)
+        return
+    arguments = dict(arguments)
+    xmp = arguments.pop("xmp", b"")
+    exif = Image.Exif()
+    if stored := arguments.pop("exif", None):
+        exif.load(stored)
+    nested = [tag for tag in (0x8769, 0x8825) if tag in exif]
+    blocks = {tag: dict(exif.get_ifd(tag)) for tag in nested}
+    # The Interop block sits inside the EXIF block, so read it before that goes.
+    if 0xA005 in blocks.get(0x8769, {}):
+        blocks[0x8769][0xA005] = dict(exif.get_ifd(0xA005))
+    for tag in nested:
+        del exif[tag]
+    if len(exif):
+        arguments["exif"] = exif.tobytes()
     img.save(str(path), fmt_pil, **arguments)
-    if blocks:
+    if blocks or xmp:
         try:
-            _append_tiff_blocks(path, blocks)
+            _append_tiff_blocks(path, blocks, xmp)
         except (OSError, ValueError, KeyError, struct.error) as exc:
             result.warnings.append(f"metadata: the camera and GPS details couldn't be added ({exc})")
 
@@ -2077,14 +2287,35 @@ def _convert_profile(img: Image.Image, profile: bytes, target=None) -> Image.Ima
     return converted
 
 
+@functools.lru_cache(maxsize=32)
+def _profile_is_srgb(profile: bytes) -> bool:
+    """True when a profile means what no profile means.
+
+    Its name can't tell: linear profiles are called "sRGB ..." too.
+    """
+    if ImageCms.ImageCmsProfile(io.BytesIO(profile)).profile.xcolor_space.strip() != "RGB":
+        return False
+    steps = range(0, 256, 51)
+    colors = [(r, g, b) for r in steps for g in steps for b in steps]
+    colors += [(level, level, level) for level in range(256)]
+    chart = Image.new("RGB", (len(colors), 1))
+    chart.putdata(colors)
+    changed = ImageChops.difference(chart, _convert_profile(chart, profile))
+    return max(high for _low, high in changed.getextrema()) <= 2
+
+
 def _drop_profile(img: Image.Image, meta: dict, result: "ConvertResult") -> Image.Image:
     """Take the color profile off an image without changing how it looks."""
     profile = meta.pop("icc_profile", None)
-    if not profile or img.mode not in ("RGB", "RGBA", "P", "PA", "L", "LA", "CMYK", "LAB"):
+    if not profile:
         return img
     try:
-        description = ImageCms.getProfileDescription(ImageCms.ImageCmsProfile(io.BytesIO(profile)))
-        if description.strip().startswith("sRGB"):
+        if _profile_is_srgb(profile):
+            return img
+        if img.mode not in ("1", "RGB", "RGBA", "P", "PA", "L", "LA", "CMYK", "LAB"):
+            result.warnings.append(
+                f"the color profile was removed without converting ({img.mode} image), "
+                "so brightness may shift")
             return img
         return _convert_profile(img, profile)
     except Exception as e:
@@ -2098,18 +2329,23 @@ EXIFTOOL_NEVER_COPY = (
     "--ICC_Profile:all", "--IFD1:all", "--ThumbnailImage", "--ThumbnailTIFF",
     "--PhotoshopThumbnail", "--XMP-xmp:Thumbnails", "--PreviewImage",
     "--PreviewTIFF", "--JpgFromRaw", "--JpgFromRaw2", "--OtherImage",
+    # Descriptions of a video or HDR layer that the output doesn't have.
+    "--XMP-GCamera:MotionPhoto*", "--XMP-GCamera:MicroVideo*",
+    "--XMP-GContainer:all", "--XMP-hdrgm:all",
 )
 EXIFTOOL_STRIP = {
     "gps": (
         "--GPS:all", "--*GPS*", "--*Latitude*", "--*Longitude*", "--*Altitude*",
         "--IPTC:City", "--IPTC:Sub-location", "--IPTC:Province-State",
         "--IPTC:Country-Primary*", "--IPTC:ContentLocation*",
+        "--MakerNotePanasonic*", "--MakerNoteLeica*", "--MakerNoteRicoh*",
     ),
     "device": (
         "--MakerNotes:all", "--MakerNote*", "--Make", "--Model", "--Software", "--HostComputer",
         "--*SerialNumber*", "--Lens*", "--CameraOwnerName", "--OwnerName",
         "--CameraLabel", "--UniqueCameraModel", "--LocalizedCameraModel",
         "--XiaomiSettings", "--XiaomiModel", "--OriginatingProgram", "--ProgramVersion",
+        "--*Firmware*", "--*Software*", "--Photoshop:WriterName", "--Photoshop:ReaderName",
     ),
 }
 
@@ -3883,7 +4119,17 @@ def _second_name(src: Path) -> Path:
             return other
 
 
-def _replace_source(temp: Path, src: Path, wanted: Path, result: "ConvertResult") -> str:
+def _drop_second_name(path: Path, src: Path, mode: int) -> None:
+    """Delete an extra name of ``src``. Both names share one read-only flag."""
+    if path.exists():
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)  # Windows won't delete it otherwise
+        path.unlink(missing_ok=True)
+    os.chmod(src, mode)
+
+
+def _replace_source(
+    temp: Path, src: Path, wanted: Path, result: "ConvertResult", source_before=None,
+) -> str:
     """Put ``temp`` where its source is, with the original in the Recycle Bin.
 
     The original goes there under a second name first. Its own name therefore
@@ -3892,6 +4138,7 @@ def _replace_source(temp: Path, src: Path, wanted: Path, result: "ConvertResult"
     was kept, or an empty string.
     """
     not_recycled = f"it couldn't be moved to the {TRASH_NAME}"
+    mode = stat.S_IMODE(src.stat().st_mode)
     try:
         spare = _second_name(src)
     except OSError as exc:
@@ -3899,20 +4146,26 @@ def _replace_source(temp: Path, src: Path, wanted: Path, result: "ConvertResult"
         return not_recycled
     moved, trashed = _move_to_trash(spare)
     if not moved:
-        os.chmod(spare, stat.S_IWRITE | stat.S_IREAD)
-        spare.unlink(missing_ok=True)
+        _drop_second_name(spare, src, mode)
         return not_recycled
-    mode = stat.S_IMODE(src.stat().st_mode)
+
+    def forget_trashed() -> None:
+        """Nothing happened to the source, so its extra copy isn't needed."""
+        if trashed is not None:
+            _drop_second_name(trashed, src, mode)
+            _drop_trash_record(trashed)
+
+    if source_before is not None and _file_fingerprint(src) != source_before:
+        # Saved in another program while the copy was on its way to the bin.
+        forget_trashed()
+        return SOURCE_CHANGED
     try:
         if os.name == "nt" and not mode & stat.S_IWRITE:
             os.chmod(src, stat.S_IWRITE)  # Windows won't replace a read-only file
         _retry_while_locked(lambda: os.replace(temp, wanted))
     except BaseException:
-        # Nothing happened to the source, so its extra copy isn't needed.
         os.chmod(src, mode)
-        if trashed is not None:
-            trashed.unlink(missing_ok=True)
-            _drop_trash_record(trashed)
+        forget_trashed()
         raise
     if trashed is not None and os.name == "nt" and not mode & stat.S_IWRITE:
         os.chmod(trashed, mode)
@@ -3950,7 +4203,7 @@ def _commit_output(
     if in_place and _same_resolved_path(wanted, src):
         if not keep_reason and _file_fingerprint(src) != source_before:
             keep_reason = SOURCE_CHANGED
-        keep_reason = keep_reason or _replace_source(temp, src, wanted, result)
+        keep_reason = keep_reason or _replace_source(temp, src, wanted, result, source_before)
         if keep_reason:
             _keep_source(result, keep_reason)
         else:
@@ -4883,13 +5136,42 @@ def _picture_count(img: Image.Image) -> int:
     return max(1, total)
 
 
-def _pictures_left_out(img: Image.Image) -> str:
+def _has_motion_video(img: Image.Image, src: Path) -> bool:
+    """True for a photo with a short video behind the picture in the same file."""
+    xmp = img.info.get("xmp") or b""
+    if isinstance(xmp, str):
+        xmp = xmp.encode("utf-8", "replace")
+    try:
+        with open(src, "rb") as fp:
+            if not MOTION_PHOTO_XMP.search(xmp):
+                # Older Samsung phones only leave their own mark at the very end.
+                fp.seek(-4, os.SEEK_END)
+                if fp.read(4) != b"SEFT":
+                    return False
+            # The mark can outlive the video, so look for the video itself.
+            fp.seek(0)
+            return MOTION_PHOTO_VIDEO.search(fp.read()) is not None
+    except OSError:
+        return False
+
+
+MOTION_PHOTO_XMP = re.compile(rb"""(MotionPhoto|MicroVideo)\s*(=\s*["']1["']|>\s*1\s*<)""")
+MOTION_PHOTO_VIDEO = re.compile(rb"ftyp(isom|iso\d|mp4\d|avc1|qt  |MSNV|3gp\d)")
+
+
+def _pictures_left_out(img: Image.Image, src: Path) -> str:
     """Say what a single-picture output leaves out of a freshly opened file."""
     pictures = _picture_count(img)
     if pictures > 1:
         return f"1 of {pictures} frames written"
     sizes = len(img.info.get("sizes") or ())
-    return f"1 of {sizes} icon sizes written" if sizes > 1 else ""
+    if img.format == "CUR":
+        # Pillow only shows the largest cursor. The file's header has the count.
+        with open(src, "rb") as fp:
+            sizes = int.from_bytes(fp.read(6)[4:6], "little")
+    if sizes > 1:
+        return f"1 of {sizes} icon sizes written"
+    return "the motion photo's video was left out" if _has_motion_video(img, src) else ""
 
 
 def count_frames(src: Path) -> int:
@@ -5600,7 +5882,7 @@ def _takeout_changes(
     src: Path, dst: Path, meta: dict, result: "ConvertResult", *, keep_location: bool,
 ) -> tuple[list[str], list[str]]:
     """ExifTool arguments for a Google Photos sidecar, and what to report about them."""
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     takeout = meta.get("google_photos_sidecar") or {}
     changes: list[str] = []
@@ -5612,17 +5894,22 @@ def _takeout_changes(
             # Google stores UTC. The camera's own time is the local one people
             # expect, so it always stays.
             with _exiftool_source(src) as readable:
-                found = _run_exiftool(
-                    ["-j", "-DateTimeOriginal", readable, os.path.abspath(dst)], timeout=15,
-                )
-            if not any(entry.get("DateTimeOriginal") for entry in json.loads(found.stdout)):
-                taken = datetime.fromtimestamp(timestamp, tz=timezone.utc)
-                date_str = taken.strftime("%Y:%m:%d %H:%M:%S")
-                changes += [
-                    f"-ExifIFD:DateTimeOriginal={date_str}", f"-ExifIFD:CreateDate={date_str}",
-                    "-ExifIFD:OffsetTimeOriginal=+00:00", "-ExifIFD:OffsetTimeDigitized=+00:00",
-                ]
-                notes.append("sidecar-apply: set DateTimeOriginal from Google Photos timestamp (UTC)")
+                found = json.loads(_run_exiftool(
+                    ["-j", "-DateTimeOriginal", "-EXIF:CreateDate", readable,
+                     os.path.abspath(dst)], timeout=15,
+                ).stdout)
+            # Counted from 1970: Windows can't turn an earlier timestamp into a date.
+            taken = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=timestamp)
+            date_str = f"{taken.year:04d}:{taken:%m:%d %H:%M:%S}"
+            for tag, offset in (("DateTimeOriginal", "Original"), ("CreateDate", "Digitized")):
+                # Cameras without a set clock write zeros or blanks.
+                if not any(re.search("[1-9]", str(entry.get(tag, ""))) for entry in found):
+                    changes += [
+                        f"-ExifIFD:{tag}={date_str}", f"-ExifIFD:OffsetTime{offset}=+00:00",
+                    ]
+                    if tag == "DateTimeOriginal":
+                        notes.append(
+                            "sidecar-apply: set DateTimeOriginal from Google Photos timestamp (UTC)")
         except Exception as e:
             result.warnings.append(f"sidecar-apply: Google Photos timestamp failed ({e})")
 
@@ -5822,11 +6109,15 @@ def _convert_file_vips(
             _journal_transition(journal_opts, src, "skipped", output=out_path, result=result)
             return result
 
+        left_out, cut_off = "", False
         try:
             with Image.open(str(src)) as img:
-                left_out = _pictures_left_out(img)
+                left_out = _pictures_left_out(img, src)
+                cut_off = _tiff_is_cut_off(img)
         except Exception:
-            left_out = ""  # libvips reads a few types that Pillow can't
+            pass  # libvips reads a few types that Pillow can't
+        if cut_off:
+            raise RuntimeError("the image file is truncated")
         if left_out and in_place:
             keep_reason = left_out
         elif left_out:
@@ -6008,7 +6299,7 @@ def convert_file(
             img, policy, started_at=decode_started,
         )
         result.dimensions_in = tuple(map(int, img.size))
-        left_out = _pictures_left_out(img)
+        left_out = _pictures_left_out(img, src)
 
         if preserve_metadata:
             meta = _ingest_adjacent_sidecars(src, meta, result)
@@ -6276,11 +6567,6 @@ def convert_file(
             _journal_transition(opts, src, "skipped", output=out_path, result=result)
             return result
 
-        if left_out and in_place:
-            keep_reason = left_out
-        elif left_out:
-            result.warnings.append(f"not everything was converted: {left_out}")
-
         temp_path = _new_temp_output(out_path.parent, ext)
         _journal_transition(
             opts, src, "prepared", output=out_path, temp=temp_path, result=result,
@@ -6301,6 +6587,8 @@ def convert_file(
                 )
                 if encoded:
                     expected_size = result.dimensions_in
+                    if preserve_metadata and not strip_fields:
+                        left_out = ""  # everything behind the picture was copied too
                     result.warnings.append(f"recompress: pixel-lossless via {tool}")
                 elif in_place:
                     # The original would be gone, so never settle for a lossy copy.
@@ -6318,6 +6606,10 @@ def convert_file(
                     result.warnings.append(
                         f"recompress: {tool}; falling back to standard re-encode"
                     )
+        if left_out and in_place:
+            keep_reason = left_out
+        elif left_out:
+            result.warnings.append(f"not everything was converted: {left_out}")
 
         if not encoded:
             if not preserve_metadata:

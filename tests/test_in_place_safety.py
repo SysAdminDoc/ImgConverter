@@ -423,6 +423,171 @@ def test_an_icon_with_several_sizes_is_kept(tmp_path, rgb_image):
     assert single.success and single.src_deleted
 
 
+def test_a_cursor_with_several_sizes_is_kept(tmp_path, rgb_image):
+    """Pillow opens the largest one and doesn't mention the others."""
+    import io
+    images = []
+    for size in (16, 32, 48):
+        icon = io.BytesIO()
+        rgb_image.resize((size, size)).save(icon, "ICO", sizes=[(size, size)], bitmap_format="bmp")
+        images.append((size, icon.getvalue()[22:]))
+    for count, expected in ((3, "1 of 3 icon sizes written"), (1, "")):
+        head, body = struct.pack("<3H", 0, 2, count), b""
+        for size, data in images[:count]:
+            head += struct.pack("<4B2H2I", size, size, 0, 0, 1, 1, len(data), 6 + 16 * count + len(body))
+            body += data
+        src = tmp_path / f"arrow{count}.cur"
+        src.write_bytes(head + body)
+        result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="png", in_place=True))
+        assert result.success, result.error
+        assert result.src_kept_reason == expected
+        assert src.exists() is (count > 1)
+
+
+def _motion_photo(path: Path, image: Image.Image, *, samsung: bool = False) -> bytes:
+    """A photo with a video behind it. Returns the video."""
+    video = struct.pack(">I", 24) + b"ftypmp42" + bytes(12) + b"\xff\xd9 frames \xff\xd8" * 40
+    if samsung:
+        image.save(path, "JPEG", quality=90)
+        video = b"MotionPhoto_Data" + video + b"SEFH" + bytes(20) + b"SEFT"
+    else:
+        image.save(path, "JPEG", quality=90, xmp=b"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
+            xmlns:GCamera="http://ns.google.com/photos/1.0/camera/" GCamera:MotionPhoto="1"/>
+            </rdf:RDF></x:xmpmeta>""")
+    with path.open("ab") as fp:
+        fp.write(video)
+    return video
+
+
+@pytest.mark.parametrize("samsung", [False, True], ids=["google", "samsung"])
+def test_a_motion_photo_is_kept_when_its_video_is_not(tmp_path, rgb_image, samsung):
+    src = tmp_path / "PXL_1.MP.jpg"
+    _motion_photo(src, rgb_image, samsung=samsung)
+    before = src.read_bytes()
+    kept = convert_file(src, tmp_path, opts=ConvertOptions(fmt="webp", in_place=True))
+    assert kept.success and src.read_bytes() == before
+    assert kept.src_kept_reason == "the motion photo's video was left out"
+    # What came out has no video any more, so it converts like any other photo.
+    plain = tmp_path / "plain.jpg"
+    rgb_image.save(plain, xmp=b'<x:xmpmeta GCamera:MotionPhoto="1"/>')
+    assert convert_file(plain, tmp_path, opts=ConvertOptions(fmt="webp", in_place=True)).src_deleted
+
+
+def _fake_optimizer(monkeypatch):
+    """Rewrite a JPEG the way real tools do: same pixels in another size, nothing behind them."""
+    def run(command, *, timeout, cwd):
+        from types import SimpleNamespace
+        path = Path(cwd) / command[-1]
+        data = path.read_bytes()
+        # jpegoptim leaves out the index of the extra pictures (APP2) as well.
+        kept = b"".join(data[start:end] for marker, start, end in imgconverter._jpeg_segments(data)
+                        if marker not in (0xE2, 0xFE))
+        # "Restart interval: none" changes the size and nothing else.
+        path.write_bytes(data[:2] + bytes.fromhex("ffdd00040000") + kept)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(imgconverter, "JPEGOPTIM_PATH", "jpegoptim")
+    monkeypatch.setattr(imgconverter, "_run_tool", run)
+
+
+@pytest.fixture(params=["stand-in", "jpegoptim", "jpegtran"])
+def optimizer(request, monkeypatch):
+    if request.param == "stand-in":
+        _fake_optimizer(monkeypatch)
+        return
+    if not getattr(imgconverter, f"{request.param.upper()}_PATH"):
+        pytest.skip(f"{request.param} isn't installed")
+    if request.param == "jpegtran":
+        monkeypatch.setattr(imgconverter, "JPEGOPTIM_PATH", None)
+
+
+@pytest.mark.parametrize("samsung", [False, True], ids=["google", "samsung"])
+def test_recompress_keeps_a_motion_photo_whole(tmp_path, rgb_image, optimizer, samsung):
+    src = tmp_path / "PXL_1.MP.jpg"
+    video = _motion_photo(src, rgb_image, samsung=samsung)
+    size = src.stat().st_size
+    result = convert_file(src, tmp_path, opts=ConvertOptions(
+        fmt="jpeg", in_place=True, recompress_lossless=True))
+    assert result.success, result.error
+    assert result.src_replaced and result.dst == src
+    assert src.read_bytes().endswith(video) and src.stat().st_size != size
+
+
+def test_recompress_keeps_every_picture_of_an_mpo(tmp_path, rgb_image, optimizer):
+    src = tmp_path / "stereo.jpg"
+    second = rgb_image.rotate(180)
+    rgb_image.save(src, "MPO", save_all=True, append_images=[second], quality=90)
+    with Image.open(src) as image:
+        before = []
+        for number in range(2):
+            image.seek(number)
+            before.append(image.convert("RGB").tobytes())
+    result = convert_file(src, tmp_path, opts=ConvertOptions(
+        fmt="jpeg", in_place=True, recompress_lossless=True))
+    assert result.success, result.error
+    assert result.src_replaced
+    with Image.open(src) as image:
+        assert image.n_frames == 2
+        after = []
+        for number in range(2):
+            image.seek(number)
+            after.append(image.convert("RGB").tobytes())
+        first = image.mpinfo[0xB002][0]
+    assert after == before
+    data = src.read_bytes()
+    assert first["Size"] == next(
+        end for marker, _start, end in imgconverter._jpeg_segments(data) if marker == 0xD9)
+
+
+def test_recompress_with_stripping_keeps_a_motion_photo_source(tmp_path, rgb_image, optimizer):
+    src = tmp_path / "PXL_1.MP.jpg"
+    _motion_photo(src, rgb_image)
+    before = src.read_bytes()
+    result = convert_file(src, tmp_path, opts=ConvertOptions(
+        fmt="jpeg", in_place=True, recompress_lossless=True, strip_fields=frozenset({"gps"})))
+    assert result.success, result.error
+    assert src.read_bytes() == before and result.dst != src
+    assert b"ftyp" not in result.dst.read_bytes()
+
+
+def test_an_edit_saved_while_the_original_is_recycled_survives(tmp_path, monkeypatch, rgb_image):
+    """Editors save to a new file and move it over the old one."""
+    src = tmp_path / "photo.jpg"
+    rgb_image.save(src, quality=90)
+    edited = rgb_image.rotate(180)
+    real, moved = imgconverter._move_to_trash, []
+
+    def recycle(path):
+        answer = real(path)
+        draft = tmp_path / "draft.tmp"
+        edited.save(draft, "JPEG", quality=90)
+        os.replace(draft, src)
+        moved.append(answer[1])
+        return answer
+
+    monkeypatch.setattr(imgconverter, "_move_to_trash", recycle)
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="jpeg", in_place=True, sepia=True))
+    assert result.success, result.error
+    assert result.src_kept_reason == imgconverter.SOURCE_CHANGED
+    assert result.dst == tmp_path / "photo_1.jpg"
+    with Image.open(src) as image:
+        assert image.getpixel((150, 120))[0] > 150  # the red patch, turned around
+    assert len(moved) == 1 and not moved[0].exists()
+
+
+def test_a_kept_source_stays_read_only(tmp_path, monkeypatch, rgb_image):
+    src = tmp_path / "photo.jpg"
+    rgb_image.save(src, quality=90)
+    src.chmod(0o444)
+    monkeypatch.setattr(imgconverter, "_move_to_trash", lambda _path: (False, None))
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="jpeg", in_place=True, sepia=True))
+    assert result.success, result.error
+    assert result.src_kept_reason and not os.access(src, os.W_OK)
+    assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == ["photo.jpg", "photo_1.jpg"]
+    src.chmod(0o644)
+
+
 @pytest.mark.parametrize("name, fmt", [("photo.jpg", "jpeg"), ("photo.bmp", "jpeg")],
                          ids=["same-name", "new-name"])
 def test_source_that_cannot_be_recycled_is_kept_and_reported(
@@ -550,6 +715,22 @@ def test_libvips_refuses_a_cut_off_source(tmp_path, rgb_image):
     result = convert_file(src, tmp_path, opts=opts)
     assert not result.success
     assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["photo.jpg"]
+
+
+@pytest.mark.skipif(not imgconverter.HAS_VIPS, reason="pyvips not installed")
+def test_libvips_refuses_a_cut_off_tiff(tmp_path, rgb_image):
+    opts = ConvertOptions(fmt="png", in_place=True, preserve_metadata=False, backend="vips")
+    src = tmp_path / "scan.tif"
+    rgb_image.resize((800, 600)).save(src)
+    data = src.read_bytes()
+    whole = convert_file(src, tmp_path, opts=opts)
+    assert whole.success and whole.src_deleted, whole.error
+    whole.dst.unlink()
+    # The directory sits in front of the pixels, so the file still opens.
+    src.write_bytes(data[:len(data) // 2])
+    result = convert_file(src, tmp_path, opts=opts)
+    assert not result.success and "truncated" in result.error
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["scan.tif"]
 
 
 @pytest.mark.skipif(not imgconverter.HAS_VIPS, reason="pyvips not installed")
