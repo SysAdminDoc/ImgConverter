@@ -78,7 +78,7 @@ Run `imgconverter --install-deps` to install all required + optional Python pack
 - **12+ input formats** — JPEG, PNG, HEIC, AVIF, WebP, JXL, RAW, TIFF, BMP, JP2, QOI, ICO
 - **Cross-format conversion** — convert between any formats (JPEG to WebP, PNG to JPEG, etc.); same-format no-ops auto-skipped
 - **AVIF output** — next-gen AV1 codec via Pillow's native encoder, best compression ratio
-- **JPEG XL output** — next-gen JPEG replacement via pillow-jxl-plugin (quality + effort tuning). Browser support: Safari 17+ (default), Chrome 145+ (flag, expected default H2 2026), Firefox 152+ (Labs)
+- **JPEG XL output** through pillow-jxl-plugin. A JPEG you don't resize or edit is repacked without loss and can be turned back into the same JPEG later. Quality 100 is lossless for other sources. Browser support: Safari 17+ (default), Chrome 145+ (flag, expected default H2 2026), Firefox 152+ (Labs)
 - **CSV export** — structured conversion report with per-file status, sizes, timing, and warnings
 - **Versioned performance evidence** — JSON reports and support bundles carry a stable evidence schema with format/backend, dimensions, byte counts, elapsed time, warnings, native-codec inventory, and an explicitly optional Python allocation sample
 - **Persistent batch history** — completed GUI and CLI batches append a redacted local summary with counts, byte deltas, options, and report/support-bundle pointers
@@ -289,6 +289,7 @@ python imgconverter.py --history
 | `--watermark SPEC` | Text or PNG watermark. Spec: `TEXT\|position\|opacity` |
 | `--canvas WxH` | Pad output to canvas size with `--canvas-bg` fill |
 | `--canvas-bg COLOR` | Canvas fill: `transparent`, hex color, or named color |
+| `--background COLOR` | Color behind transparent areas in JPEG files, as `#RRGGBB` or a name (default: `white`) |
 | `--brightness N` | Brightness adjustment `-100..100` (0 = none) |
 | `--contrast N` | Contrast adjustment `-100..100` (0 = none) |
 | `--saturation N` | Saturation adjustment `-100..100` (0 = none) |
@@ -307,7 +308,7 @@ python imgconverter.py --history
 | `--social PRESET` | Pad to a social-media canvas: `instagram-post`, `instagram-story`, `facebook-cover`, `facebook-header`, `x-header`, `youtube-thumbnail`, `linkedin-banner`, `og-image`. Overridden by an explicit `--canvas` |
 | `--dpi N` | Set output DPI tag for JPEG/PNG/TIFF |
 | `--icc PROFILE` | Embed ICC profile (`sRGB` or path to `.icc` file) |
-| `--tone-map CURVE` | HDR tone mapping: `none`, `reinhard`, `hable`, `clip` |
+| `--tone-map CURVE` | Turn HDR (PQ or HLG) pictures into normal ones: `none`, `reinhard`, `hable`, `clip`. Other pictures aren't touched |
 | `--xmp-sidecar` | Emit `.xmp` sidecar alongside output |
 | `--recompress` | Lossless JPEG→JPEG via jpegoptim/jpegtran |
 | `--target-kb N` | Binary-search quality to hit target output size (KB) |
@@ -393,6 +394,7 @@ User presets live in `~/.imgconverter/presets/*.json`. Presets should include `s
   "watermark": "Demo|bottom-right|0.6",
   "canvas": "1920x1080",
   "canvas_bg": "#101010",
+  "background": "white",
   "exclude": ["cache/**", "*.tmp"],
   "max_file_size": "500MB",
   "target_kb": 200,
@@ -437,6 +439,7 @@ Source Directory          ImgConverter                 Output
 ## Known Limitations
 
 - **HDR layers** (gain maps) are left out of converted photos, and the log says so. The photo looks normal, but an HDR screen won't brighten its highlights. A HEIC converted into another folder keeps a copy of the original as `.gainmap.heic`. Lossless recompress keeps the layer.
+- **Depth.** Photos are written with 8 bits per color in every format, so 10-bit HEIC and 16-bit color sources are reduced and the log says so. 16-bit gray stays 16-bit in PNG, TIFF and JPEG XL.
 - **Apple Live Photo** motion data and depth maps cannot be preserved in any static format.
 - **Camera RAW metadata** — rawpy performs a full demosaic; EXIF is not carried through. Use ExifTool as a post-pass if needed.
 - **QOI** has no metadata support by design — nothing to preserve.

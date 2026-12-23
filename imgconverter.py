@@ -370,7 +370,9 @@ def _tiff_is_cut_off(img: Image.Image) -> bool:
     return False
 
 
-def _vips_convert(src: Path, dst: Path, fmt: str, quality: int) -> tuple[bool, str]:
+def _vips_convert(
+    src: Path, dst: Path, fmt: str, quality: int, background: str = "white",
+) -> tuple[bool, str]:
     """Fast-path conversion through libvips. Returns (ok, msg)."""
     if not HAS_VIPS:
         return False, "pyvips not installed"
@@ -380,6 +382,9 @@ def _vips_convert(src: Path, dst: Path, fmt: str, quality: int) -> tuple[bool, s
         image = _open_with_vips(src).autorot()
         if "icc-profile-data" in image.get_fields():
             image = image.icc_transform("srgb", embedded=True)
+        if fmt == "jpeg" and image.hasalpha():
+            # The JPEG saver would put see-through areas on black.
+            image = image.colourspace("srgb").flatten(background=list(_parse_color(_solid_color(background))[:3]))
         save_args = {}
         if fmt == "jpeg":
             save_args["Q"] = quality
@@ -2188,7 +2193,7 @@ def _output_metadata(
     The color profile stays: whoever drops it has to convert the pixels first.
     """
     if "all" in groups:
-        return {key: meta[key] for key in ("icc_profile", "bit_depth") if key in meta}
+        return {key: meta[key] for key in ("icc_profile", *PIXEL_FACTS) if key in meta}
     kept = dict(meta)
     if exif := kept.get("exif"):
         cleaned = _strip_exif_fields(exif, groups) if groups else exif
@@ -2313,19 +2318,234 @@ def _save_image(
             result.warnings.append(f"metadata: the camera and GPS details couldn't be added ({exc})")
 
 
+DEEP_GRAY_MODES = ("I;16", "I;16L", "I;16B", "I;16N", "I", "F")
+GRAY_MODES = ("1", "L", "LA", *DEEP_GRAY_MODES)
+# The pictures each kind of color profile can describe.
+PROFILE_MODES = {
+    "RGB": ("RGB", "RGBA", "RGBX", "P", "PA", *GRAY_MODES),
+    "GRAY": GRAY_MODES,
+    "CMYK": ("CMYK",),
+    "Lab": ("LAB",),
+}
+# What each format can store. Pillow accepts more, but then clips or drops things.
+FORMAT_MODES = {
+    "JPEG": ("L", "RGB"),
+    "PNG": ("1", "L", "LA", "P", "RGB", "RGBA", "I;16"),
+    "WEBP": ("RGB", "RGBA"),
+    "AVIF": ("L", "RGB", "RGBA"),
+    "TIFF": ("1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I", "F", "CMYK", "LAB"),
+    "JXL": ("L", "LA", "RGB", "RGBA", "I;16"),
+}
+# Things about the pixels that Pillow doesn't pass on. See _pixel_facts.
+PIXEL_FACTS = ("bit_depth", "color_code", "white_is_zero")
+
+
+def _warn(result: "ConvertResult", text: str) -> None:
+    """Add a warning once, however many pages or frames it applies to."""
+    if text not in result.warnings:
+        result.warnings.append(text)
+
+
+@functools.lru_cache(maxsize=1)
+def _srgb_profile() -> bytes:
+    return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+
+def _profile_space(profile: bytes) -> str:
+    return profile[16:20].decode("ascii", "replace").strip()
+
+
+def _primaries_profile(name: str, primaries: tuple) -> bytes:
+    """Build a color profile with sRGB's brightness curve and other primaries."""
+    def number(value: float) -> bytes:
+        return struct.pack(">i", round(value * 65536))
+
+    def text(value: str) -> bytes:
+        encoded = value.encode("utf-16-be")
+        return b"mluc" + bytes(4) + struct.pack(">II", 1, 12) + b"enUS" + struct.pack(
+            ">II", len(encoded), 28) + encoded
+
+    def color(values) -> bytes:
+        return b"XYZ " + bytes(4) + b"".join(map(number, values))
+
+    white = (0.9642, 1.0, 0.8249)
+    curve = b"para" + bytes(4) + struct.pack(">HH", 3, 0) + b"".join(
+        map(number, (2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045)))
+    tags = {b"desc": text(name), b"cprt": text("Public domain"), b"wtpt": color(white)}
+    for channel, values in zip("rgb", primaries):
+        tags[f"{channel}XYZ".encode()] = color(values)
+        tags[f"{channel}TRC".encode()] = curve
+    table, body = b"", b""
+    start = 132 + 12 * len(tags)
+    for tag, value in tags.items():
+        table += tag + struct.pack(">II", start + len(body), len(value))
+        body += value + bytes(-len(value) % 4)
+    header = (
+        bytes(8) + b"\4\x20\0\0mntrRGB XYZ " + struct.pack(">6H", 2026, 1, 1, 0, 0, 0)
+        + b"acsp" + bytes(28) + b"".join(map(number, white)) + bytes(48)
+    )
+    data = header + struct.pack(">I", len(tags)) + table + body
+    return struct.pack(">I", len(data)) + data[4:]
+
+
+# Colors that files name by an ITU-T H.273 number instead of a profile. The rows
+# are red, green and blue as D50 XYZ.
+WIDE_PRIMARIES = {
+    12: ("Display P3", (
+        (0.51512, 0.24120, -0.00105), (0.29198, 0.69225, 0.04189), (0.15710, 0.06657, 0.78407))),
+    9: ("Rec. 2020", (
+        (0.67348, 0.27904, -0.00194), (0.16566, 0.67535, 0.02998), (0.12505, 0.04561, 0.79685))),
+}
+HDR_CURVES = {16: "pq", 18: "hlg"}
+
+
+def _pixel_facts(img: Image.Image, src: Path) -> dict:
+    """What a file says about its pixels that Pillow doesn't pass on.
+
+    Call it before ``load()``, which forgets how the file stores them.
+    """
+    facts: dict = {}
+    tags = getattr(img, "tag_v2", None)
+    depth, code = img.info.get("bit_depth"), None
+    if tags is not None:
+        depth = max(tags.get(258) or (8,))
+        facts["white_is_zero"] = tags.get(262) == 0
+        # Every page has its own.
+        facts["icc_profile"] = tags.get(34675)
+    elif img.format in ("PNG", "AVIF"):
+        with open(src, "rb") as fp:
+            head = fp.read(1 << 18)
+        if img.format == "PNG":
+            depth = head[24]
+            at = head.find(b"\0\0\0\4cICP")
+            if at > 0:
+                code = head[at + 8], head[at + 9]
+        else:
+            at = head.find(b"av1C")
+            if 0 < at < len(head) - 6:
+                depth = {0x40: 10, 0x60: 12}.get(head[at + 6] & 0x60, 8)
+            at = head.find(b"colrnclx")
+            if 0 < at < len(head) - 12:
+                code = struct.unpack_from(">HH", head, at + 8)
+    elif nclx := img.info.get("nclx_profile"):
+        code = nclx["color_primaries"], nclx["transfer_characteristics"]
+    if not depth:
+        stored_as = str(img.tile[0][3]) if img.tile else img.mode
+        depth = 16 if "16" in stored_as else 32 if img.mode in ("I", "F") else 8
+    facts["bit_depth"] = depth
+    if code:
+        facts["color_code"] = tuple(map(int, code))
+        if code[0] in WIDE_PRIMARIES and code[1] in (1, 6, 13, 14, 15) and not img.info.get("icc_profile"):
+            facts["icc_profile"] = _primaries_profile(*WIDE_PRIMARIES[code[0]])
+    return facts
+
+
+_HIGH_BIT_TO_8_LUT = bytes(min(255, value >> 8) for value in range(65536))
+
+
+def _level_gray(img: Image.Image, meta: dict) -> Image.Image:
+    """Make 0 black and 65535 white in 16-bit gray.
+
+    Pillow leaves the values of 12-bit files as they are, and doesn't turn the
+    ones around that count from white to black.
+    """
+    depth, white_is_zero = meta.get("bit_depth", 16), meta.pop("white_is_zero", False)
+    if not img.mode.startswith("I;16"):
+        return img
+    if img.mode != "I;16":
+        img = img.convert("I").convert("I;16")
+    if 8 < depth < 16:
+        step = 1 << (16 - depth)
+        img = img.point(lambda value: value * step)
+    if white_is_zero:
+        img = img.point(lambda value: value * -1 + 65535)
+    return img
+
+
+def _reduce_depth(img: Image.Image, bits: int = 8) -> Image.Image:
+    """Bring deep gray to 8 or 16 bits by scaling it. Pillow would clip it."""
+    if img.mode not in DEEP_GRAY_MODES:
+        return img
+    if img.mode.startswith("I;16"):
+        whole = img.convert("I")
+        if bits == 16:
+            return img if img.mode == "I;16" else whole.convert("I;16")
+        gray = whole.point(_HIGH_BIT_TO_8_LUT, "L")
+        clear = img.info.get("transparency")
+        if isinstance(clear, int) and 0 <= clear < 65536:
+            table = bytearray(b"\xff" * 65536)
+            table[clear] = 0
+            gray.info.pop("transparency", None)
+            gray.putalpha(whole.point(bytes(table), "L"))
+        return gray
+    low, high = img.getextrema()
+    if not (math.isfinite(low) and math.isfinite(high)):
+        try:
+            import numpy as np
+        except ImportError:
+            raise RuntimeError("this image has undefined values, and reading it needs numpy") from None
+        values = np.asarray(img)
+        known = values[np.isfinite(values)]
+        low, high = (float(known.min()), float(known.max())) if known.size else (0.0, 0.0)
+        img = Image.fromarray(np.nan_to_num(values, nan=low, posinf=high, neginf=low))
+    # The usual ranges keep their brightness. Anything else is stretched to fit.
+    for white in (1, 255, 65535) if img.mode == "F" else (255, 65535):
+        if 0 <= low and high <= white:
+            low, high = 0, white
+            break
+    scale = (255 if bits == 8 else 65535) / ((high - low) or 1)
+    offset = 0.5 - low * scale
+    scaled = img.convert("F").point(lambda value: value * scale + offset)
+    return scaled.convert("L") if bits == 8 else scaled.convert("I").convert("I;16")
+
+
+def _plain_channels(img: Image.Image) -> Image.Image:
+    """Turn palette and black-and-white pixels into real colors."""
+    if img.mode == "1":
+        return img.convert("L")
+    if img.mode == "PA" or (img.mode == "P" and "transparency" in img.info):
+        return img.convert("RGBA")
+    return img.convert("RGB") if img.mode == "P" else img
+
+
+def _check_profile(img: Image.Image, meta: dict, result: "ConvertResult") -> None:
+    """Leave out a color profile that describes another kind of picture."""
+    profile = meta.get("icc_profile")
+    if not profile:
+        return
+    space = _profile_space(profile)
+    try:
+        ImageCms.ImageCmsProfile(io.BytesIO(profile))
+    except Exception:
+        del meta["icc_profile"]
+        _warn(result, "the color profile is damaged, so it was left out")
+        return
+    if img.mode not in PROFILE_MODES.get(space, ()):
+        del meta["icc_profile"]
+        _warn(result, f"the color profile was left out, because it's for {space or 'unknown'} "
+                      f"colors and the picture is {img.mode}")
+
+
 def _convert_profile(img: Image.Image, profile: bytes, target=None) -> Image.Image:
     """Convert to ``target`` (sRGB by default), keeping transparency and gray."""
     source = ImageCms.ImageCmsProfile(io.BytesIO(profile))
     space = source.profile.xcolor_space.strip()
-    alpha = img.convert("RGBA").getchannel("A") if has_transparency(img) else None
     mode = {"RGB": "RGB", "GRAY": "L", "CMYK": "CMYK", "Lab": "LAB"}.get(space)
     if mode is None:
         raise ValueError(f"unsupported color profile type {space}")
+    gray = img.mode in GRAY_MODES
+    alpha = img.convert("RGBA").getchannel("A") if has_transparency(img) else None
+    if mode == "L" and img.mode == "I;16":
+        mode = "I;16"  # all 16 bits count: a linear profile needs them in the shadows
+    else:
+        img = _reduce_depth(img)
     converted = ImageCms.profileToProfile(
         img if img.mode == mode else img.convert(mode),
         source, target or ImageCms.createProfile("sRGB"), outputMode="RGB",
+        # The shortcut Little CMS takes for gray gets dark tones wrong by up to 9 levels.
+        flags=ImageCms.Flags.NOOPTIMIZE if space == "GRAY" else ImageCms.Flags.NONE,
     )
-    if space == "GRAY" and target is None:
+    if gray and target is None:
         converted = converted.convert("L")
     if alpha is not None:
         converted.putalpha(alpha)
@@ -2338,7 +2558,7 @@ def _profile_is_srgb(profile: bytes) -> bool:
 
     Its name can't tell: linear profiles are called "sRGB ..." too.
     """
-    if ImageCms.ImageCmsProfile(io.BytesIO(profile)).profile.xcolor_space.strip() != "RGB":
+    if _profile_space(profile) != "RGB":
         return False
     steps = range(0, 256, 51)
     colors = [(r, g, b) for r in steps for g in steps for b in steps]
@@ -2349,23 +2569,167 @@ def _profile_is_srgb(profile: bytes) -> bool:
     return max(high for _low, high in changed.getextrema()) <= 2
 
 
+def _to_srgb(img: Image.Image, meta: dict, result: "ConvertResult") -> Image.Image:
+    """Convert to sRGB and name that in ``meta``. Returns ``img`` if it already is.
+
+    Gray stays gray and then has no profile, since plain gray already means sRGB.
+    """
+    profile = meta.pop("icc_profile", None)
+    if img.mode == "LAB" and not profile:
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("LAB")).tobytes()
+    if profile:
+        try:
+            if not _profile_is_srgb(profile):
+                img = _convert_profile(img, profile)
+        except Exception as e:
+            _warn(result, f"the color profile couldn't be read, so colors may shift: {e}")
+            profile = None
+    if img.mode == "CMYK":
+        img = img.convert("RGB")
+        _warn(result, "CMYK without a usable color profile was converted by a simple formula, "
+                      "so colors may be a little off")
+    elif img.mode not in GRAY_MODES and img.mode not in ("RGB", "RGBA", "P", "PA"):
+        img = img.convert("RGB")
+    if profile and img.mode not in GRAY_MODES:
+        meta["icc_profile"] = _srgb_profile()
+    return img
+
+
 def _drop_profile(img: Image.Image, meta: dict, result: "ConvertResult") -> Image.Image:
     """Take the color profile off an image without changing how it looks."""
-    profile = meta.pop("icc_profile", None)
+    profile = meta.get("icc_profile")
     if not profile:
         return img
-    try:
-        if _profile_is_srgb(profile):
-            return img
-        if img.mode not in ("1", "RGB", "RGBA", "P", "PA", "L", "LA", "CMYK", "LAB"):
-            result.warnings.append(
-                f"the color profile was removed without converting ({img.mode} image), "
-                "so brightness may shift")
-            return img
-        return _convert_profile(img, profile)
-    except Exception as e:
-        result.warnings.append(f"color profile couldn't be read, so colors may shift: {e}")
+    if img.mode in DEEP_GRAY_MODES:
+        # Converting would cost the extra depth.
+        del meta["icc_profile"]
+        _warn(result, "the color profile was removed without converting "
+                      f"({meta.get('bit_depth', 16)}-bit gray), so brightness may shift")
         return img
+    img = _to_srgb(img, meta, result)
+    meta.pop("icc_profile", None)
+    return img
+
+
+def _use_profile(
+    img: Image.Image, meta: dict, spec: str, result: "ConvertResult",
+) -> Image.Image:
+    """Give a picture the profile someone chose: "sRGB" or an .icc file.
+
+    A picture with a profile is converted. One without is taken to be in the
+    chosen colors already.
+    """
+    if spec.lower() in ("srgb", "srgb-v4"):
+        target = _srgb_profile()
+    elif Path(spec).is_file():
+        target = Path(spec).read_bytes()
+    else:
+        raise ValueError(f"unknown profile preset or missing .icc file: {spec}")
+    chosen = ImageCms.ImageCmsProfile(io.BytesIO(target))
+    if _profile_space(target) != "RGB":
+        raise ValueError(f"the profile is for {_profile_space(target)} colors, not RGB")
+    if img.mode in DEEP_GRAY_MODES:
+        raise ValueError("deep gray images can't have an RGB profile")
+    if img.mode not in PROFILE_MODES["RGB"]:
+        img = _to_srgb(img, meta, result)
+    if source := meta.get("icc_profile"):
+        img = _convert_profile(img, source, chosen)
+    if img.mode in GRAY_MODES:
+        img = img.convert("RGBA" if img.mode == "LA" else "RGB")
+    meta["icc_profile"] = target
+    return img
+
+
+def _parse_color(spec: str) -> tuple[int, int, int, int]:
+    """Read "white", "transparent", "#RRGGBB" or "#RRGGBBAA", with or without the #."""
+    from PIL import ImageColor
+    text = str(spec).strip()
+    if text.lower() == "transparent":
+        return 0, 0, 0, 0
+    for candidate in (text, f"#{text}"):
+        try:
+            color = ImageColor.getrgb(candidate)
+        except ValueError:
+            continue
+        return color if len(color) == 4 else (*color, 255)
+    raise ValueError(f"unknown color: {text}")
+
+
+def _solid_color(spec: str) -> str:
+    """Return a color name that can go behind a picture, or raise ValueError."""
+    text = str(spec).strip()
+    if _parse_color(text)[3] != 255:
+        raise ValueError(f"not a solid color: {text}")
+    return text
+
+
+def _color_for(meta: dict, color: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """The numbers that give ``color`` in a picture with this profile."""
+    profile = meta.get("icc_profile")
+    if not profile or _profile_space(profile) != "RGB" or _profile_is_srgb(profile):
+        return color
+    dot = _convert_profile(
+        Image.new("RGB", (1, 1), color[:3]), _srgb_profile(),
+        ImageCms.ImageCmsProfile(io.BytesIO(profile)))
+    return (*dot.getpixel((0, 0)), color[3])
+
+
+def _flatten(img: Image.Image, color: tuple[int, int, int, int]) -> Image.Image:
+    """Put a see-through picture on a solid color."""
+    base = Image.new("RGBA", img.size, (*color[:3], 255))
+    base.alpha_composite(img.convert("RGBA"))
+    neutral = img.mode in GRAY_MODES and len(set(color[:3])) == 1
+    return base.convert("L" if neutral else "RGB")
+
+
+def _fit_for_format(
+    img: Image.Image, meta: dict, out_fmt: str, result: "ConvertResult", background: str = "white",
+) -> Image.Image:
+    """Give a picture the channels a format can store, and colors that match its profile."""
+    modes = FORMAT_MODES.get(out_fmt)
+    if modes is None:
+        return img  # a plugin's own format
+    gray, deep = img.mode in GRAY_MODES, img.mode in DEEP_GRAY_MODES
+    clear = has_transparency(img)
+    profile = meta.get("icc_profile")
+    if not gray and img.mode not in modes and img.mode not in ("P", "PA", "RGBA"):
+        img = _to_srgb(img, meta, result)
+    elif profile and out_fmt == "JXL":
+        if not _profile_is_srgb(profile) and _profile_space(profile) != "GRAY":
+            _warn(result, "jxl: colors were converted to sRGB, "
+                          "because the JPEG XL writer can't store a color profile")
+        img = _to_srgb(img, meta, result)
+        meta.pop("icc_profile", None)
+    elif profile and gray and (
+        out_fmt in ("WEBP", "AVIF") or (clear and out_fmt == "JPEG")
+        or (_profile_space(profile) == "RGB" and (not deep or _profile_is_srgb(profile)))
+    ):
+        # These have no place for a gray profile, or no use for an RGB one.
+        img = _to_srgb(img, meta, result)
+
+    img = _reduce_depth(img, 16 if "I;16" in modes else 8) if img.mode not in modes else img
+    if clear and out_fmt == "JPEG":
+        img = _flatten(img, _color_for(meta, _parse_color(_solid_color(background))))
+    elif img.mode == "PA" or (img.mode == "P" and out_fmt != "PNG"):
+        img = _plain_channels(img)
+    if img.mode not in modes:
+        if img.mode in ("LA", "RGBA") and "RGBA" in modes:
+            img = img.convert("RGBA")
+        else:
+            img = img.convert("L" if gray and "L" in modes else "RGB")
+
+    before, after = meta.get("bit_depth", 8), 8
+    if img.mode in DEEP_GRAY_MODES:
+        after = 16 if img.mode == "I;16" else 32
+    if before > after:
+        if gray and out_fmt in ("JPEG", "WEBP", "AVIF"):
+            hint = ". PNG, TIFF and JPEG XL keep 16-bit gray"
+        elif not gray:
+            hint = ". Every format here stores photos with 8 bits per color, JPEG XL included"
+        else:
+            hint = ""
+        _warn(result, f"depth: the {before}-bit original was reduced to {after}-bit{hint}")
+    return img
 
 
 # Never copied: the encoder already wrote the right color profile, and stored
@@ -2429,6 +2793,10 @@ def _run_exiftool_copy(
     try:
         with _exiftool_source(src) as readable:
             arguments = ["-P"]
+            if dst.suffix.lower() == ".jxl":
+                # A JPEG XL file without EXIF is a bare picture. ExifTool only puts
+                # it in a container, which tags need, when minor errors are allowed.
+                arguments.append("-m")
             if copy:
                 arguments += ["-tagsFromFile", readable, "-all:all", *EXIFTOOL_NEVER_COPY]
                 for group in sorted(groups):
@@ -2489,7 +2857,7 @@ try:
         QFrame, QSplitter, QStatusBar, QMessageBox, QLineEdit, QStyle,
         QSystemTrayIcon, QMenu, QToolButton, QScrollArea, QSizePolicy,
         QDialog, QTableWidget, QTableWidgetItem, QHeaderView,
-        QAbstractItemView, QInputDialog, QStackedWidget,
+        QAbstractItemView, QInputDialog, QStackedWidget, QColorDialog,
     )
     HAS_PYQT6 = True
 except ImportError:
@@ -3713,6 +4081,7 @@ class ConvertOptions:
     watermark: str | None = None
     canvas: tuple[int, int] | None = None
     canvas_bg: str = "transparent"
+    background: str = "white"
     tone_map: str = "none"
     avif_speed: int = 6
     avif_codec: str = "auto"
@@ -4691,7 +5060,7 @@ def _apply_watermark(
     ww, wh = mark.size
     pos = pos_fn(iw, ih, ww, wh, margin)
     base.alpha_composite(mark, dest=pos)
-    return base
+    return base if has_transparency(img) else base.convert("RGB")
 
 
 def _Image_module_alias():
@@ -4704,8 +5073,10 @@ def _apply_canvas(img: "Image.Image", canvas_size: tuple[int, int],
                    bg_color: tuple[int, int, int, int] | str = (0, 0, 0, 0)) -> "Image.Image":
     """Center the image on a new canvas of ``canvas_size`` filled with ``bg_color``."""
     cw, ch = canvas_size
-    base = Image.new("RGBA" if img.mode in ("RGBA", "LA", "PA") else "RGB",
-                     (cw, ch), bg_color)
+    if isinstance(bg_color, str):
+        bg_color = _parse_color(bg_color)
+    clear = img.mode in ("RGBA", "LA", "PA") or (len(bg_color) == 4 and bg_color[3] < 255)
+    base = Image.new("RGBA" if clear else "RGB", (cw, ch), bg_color)
     iw, ih = img.size
     # Scale-to-fit
     scale = min(cw / iw, ch / ih)
@@ -4714,8 +5085,8 @@ def _apply_canvas(img: "Image.Image", canvas_size: tuple[int, int],
     if (new_w, new_h) != (iw, ih):
         img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
     offset = ((cw - new_w) // 2, (ch - new_h) // 2)
-    if img.mode in ("RGBA", "LA", "PA"):
-        base.paste(img, offset, mask=img)
+    if clear:
+        base.alpha_composite(img.convert("RGBA"), offset)
     else:
         base.paste(img, offset)
     return base
@@ -4780,28 +5151,12 @@ def _has_edits(opts: "ConvertOptions") -> bool:
     )
 
 
-_HIGH_BIT_TO_8_LUT = bytes(min(255, value >> 8) for value in range(65536))
-
-
 def _split_alpha(img: "Image.Image"):
     """Return (rgb_image, alpha_channel_or_None), preserving transparency."""
-    if img.mode in ("RGBA", "LA", "PA") or (
-        img.mode == "P" and "transparency" in img.info
-    ):
+    img = _plain_channels(_reduce_depth(img))
+    if img.mode in ("RGBA", "LA"):
         rgba = img.convert("RGBA")
         return rgba.convert("RGB"), rgba.getchannel("A")
-    if img.mode in ("I;16", "I;16B", "I;16L"):
-        # Pillow clips I;16 to 255 when converting directly to RGB.  Convert
-        # through an explicit 8-bit LUT so edits retain the high-byte range.
-        gray = img.convert("I").point(_HIGH_BIT_TO_8_LUT, "L")
-        return gray.convert("RGB"), None
-    if img.mode == "I":
-        lo, hi = img.getextrema()
-        if lo < 0 or hi > 255:
-            gray = img.point(_HIGH_BIT_TO_8_LUT, "L")
-        else:
-            gray = img.convert("L")
-        return gray.convert("RGB"), None
     return img.convert("RGB"), None
 
 
@@ -4926,39 +5281,44 @@ def _apply_edits(img: "Image.Image", opts: "ConvertOptions",
     return out
 
 
-def _detect_hdr(img: "Image.Image", icc_profile: bytes | None = None) -> str | None:
-    """Best-effort HDR / wide-gamut detection. Returns 'pq', 'hlg', 'wide', or None.
+def _detect_hdr(meta: dict) -> str | None:
+    """'pq' or 'hlg' when a picture is stored with one of the HDR curves.
 
-    Heuristic mix: PIL Image mode (I;16/F), bit depth, ICC profile colorspace
-    description, and image.info hints from pillow_heif.
+    Wide colors like Display P3 and extra bits aren't HDR by themselves.
     """
-    if img.mode in ("I;16", "I;16B", "I;16L", "F"):
-        return "wide"
-    info = img.info or {}
-    color_space = info.get("color_space") or info.get("colorimetry") or ""
-    if isinstance(color_space, bytes):
-        color_space = color_space.decode("ascii", errors="replace")
-    if "pq" in color_space.lower() or "smpte2084" in color_space.lower():
-        return "pq"
-    if "hlg" in color_space.lower() or "arib-std-b67" in color_space.lower():
-        return "hlg"
-    if icc_profile:
+    if curve := HDR_CURVES.get(meta.get("color_code", (2, 2))[1]):
+        return curve
+    if profile := meta.get("icc_profile"):
         try:
-            from PIL import ImageCms
-            prof = ImageCms.ImageCmsProfile(io.BytesIO(icc_profile))
-            desc = (ImageCms.getProfileDescription(prof) or "").lower()
-            if any(tag in desc for tag in ("display p3", "rec.2020", "rec2020", "bt.2020")):
-                return "wide"
+            name = ImageCms.getProfileDescription(
+                ImageCms.ImageCmsProfile(io.BytesIO(profile))).lower()
         except Exception:
-            pass
+            return None
+        if re.search("pq|peq|2084", name):
+            return "pq"
+        if re.search("hlg|b67", name):
+            return "hlg"
     return None
 
 
-def _tone_map_hdr(img: "Image.Image", curve: str) -> "Image.Image":
-    """Apply a tone-mapping curve to bring HDR/wide-gamut input down to sRGB.
+# Linear light to linear sRGB, by H.273 color number.
+TO_SRGB_PRIMARIES = {
+    9: ((1.660491, -0.587641, -0.072850), (-0.124550, 1.132900, -0.008349),
+        (-0.018151, -0.100579, 1.118730)),
+    12: ((1.224940, -0.224940, 0.0), (-0.042057, 1.042057, 0.0),
+         (-0.019638, -0.078636, 1.098274)),
+    1: ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+}
 
-    curve : 'none' (no-op), 'reinhard', 'hable' (Uncharted 2), 'clip'.
-    Works on RGB float arrays via numpy; returns an 8-bit RGB image.
+
+def _tone_map_hdr(
+    img: "Image.Image", curve: str, transfer: str = "pq", primaries: int = 9,
+    src: Path | None = None,
+) -> "Image.Image":
+    """Bring a PQ or HLG picture down to normal brightness and sRGB colors.
+
+    curve : 'reinhard', 'hable' (Uncharted 2) or 'clip', which cuts everything
+    brighter than white paper. HEIC files are read again with all their bits.
     """
     if curve == "none":
         return img
@@ -4968,27 +5328,54 @@ def _tone_map_hdr(img: "Image.Image", curve: str) -> "Image.Image":
         raise RuntimeError(
             "numpy is required for --tone-map. Install it: pip install numpy"
         )
-    is_16bit = img.mode in ("I;16", "I;16B", "I;16L", "I")
-    rgb = img.convert("RGB")
-    arr = np.asarray(rgb, dtype=np.float64)
-    max_val = 65535.0 if is_16bit or arr.max() > 255 else 255.0
-    arr = arr / max_val
-    if curve == "clip":
-        out = np.clip(arr, 0.0, 1.0)
-    elif curve == "reinhard":
-        out = arr / (1.0 + arr)
-        out = np.clip(out, 0.0, 1.0)
-    elif curve == "hable":
-        # Uncharted 2 filmic (John Hable, GDC 2010).
-        A, B, C, D, E, F = 0.15, 0.50, 0.10, 0.20, 0.02, 0.30
-        def fn(x):
-            return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F
-        W = 11.2
-        out = fn(arr) / fn(W)
-        out = np.clip(out, 0.0, 1.0)
+    alpha = img.getchannel("A") if img.mode in ("RGBA", "LA") else None
+    pixels = np.asarray(img.convert("RGB"))
+    if src is not None and src.suffix.lower() in HEIC_EXTS:
+        try:
+            deep = pillow_heif.open_heif(str(src), convert_hdr_to_8bit=False)
+            if deep.mode in ("RGB;16", "RGBA;16") and deep.size == img.size:
+                pixels = np.asarray(deep)[..., :3]
+        except Exception:
+            pass  # 8 bits work too, with a little more banding
+
+    signal = np.linspace(0, 1, 65536 if pixels.dtype == np.uint16 else 256)
+    if transfer == "pq":
+        # SMPTE ST 2084, as a multiple of the 203 nits of white paper (BT.2408).
+        root = signal ** (32 / 2523)
+        light = 10000 / 203 * (
+            np.maximum(root - 0.8359375, 0) / (18.8515625 - 18.6875 * root)
+        ) ** (16384 / 2610)
     else:
-        out = np.clip(arr, 0.0, 1.0)
-    return Image.fromarray((out * 255.0).round().astype(np.uint8))
+        light = np.where(
+            signal <= 0.5, signal ** 2 / 3,
+            (np.exp((signal - 0.55991073) / 0.17883277) + 0.28466892) / 12)
+    light = light.astype(np.float32)
+    matrix = np.array(TO_SRGB_PRIMARIES.get(primaries, TO_SRGB_PRIMARIES[9]), np.float32)
+    levels = np.linspace(0, 1, 65536)
+    encoded = np.round(255 * np.where(
+        levels <= 0.0031308, levels * 12.92, 1.055 * levels ** (1 / 2.4) - 0.055)).astype(np.uint8)
+
+    def filmic(x):
+        return (x * (0.15 * x + 0.05) + 0.004) / (x * (0.15 * x + 0.5) + 0.06) - 0.02 / 0.3
+
+    finished = np.empty(pixels.shape, np.uint8)
+    rows = max(1, 1_000_000 // pixels.shape[1])
+    for top in range(0, len(pixels), rows):
+        part = light[pixels[top:top + rows]]
+        if transfer == "hlg":
+            # How a 1000-nit screen shows it.
+            luma = part @ np.array((0.2627, 0.6780, 0.0593), np.float32)
+            part *= 1000 / 203 * luma[..., None] ** 0.2
+        part = np.maximum(part @ matrix.T, 0)
+        if curve == "reinhard":
+            part = part / (1 + part)
+        elif curve == "hable":
+            part = filmic(2 * part) / filmic(11.2)
+        finished[top:top + rows] = encoded[(np.clip(part, 0, 1) * 65535 + 0.5).astype(np.uint16)]
+    mapped = Image.fromarray(finished)
+    if alpha is not None:
+        mapped.putalpha(alpha)
+    return mapped
 
 
 def _psnr(a: "Image.Image", b: "Image.Image") -> float:
@@ -5136,6 +5523,7 @@ def _is_photographic(img: Image.Image) -> bool:
     try:
         thumb = img.copy()
         thumb.thumbnail((64, 64), Image.Resampling.NEAREST)
+        thumb = _reduce_depth(thumb)
         if thumb.mode not in ("RGB", "RGBA", "L"):
             thumb = thumb.convert("RGB")
         colors = thumb.getcolors(maxcolors=4096 + 1)
@@ -5414,6 +5802,7 @@ def _open_image(
     # Everything else goes through Pillow (+ plugins: pillow-heif, pillow-jxl)
     img = Image.open(str(src))
     try:
+        meta.update(_pixel_facts(img, src))
         # Image.open() is lazy; load() makes the policy cover the actual
         # decompression rather than only the container header.
         _enforce_decode_resource_policy(img, policy, started_at=started_at, load=True)
@@ -5434,19 +5823,6 @@ def _open_image(
         except Exception:
             pass
         meta["c2pa"] = _file_contains_marker(src, b"c2pa")
-
-        if suffix in HEIC_EXTS:
-            try:
-                heif_file = pillow_heif.open_heif(str(src))
-                try:
-                    bd = getattr(heif_file, "bit_depth", None)
-                    if bd:
-                        meta["bit_depth"] = bd
-                finally:
-                    if hasattr(heif_file, "close"):
-                        heif_file.close()
-            except Exception:
-                pass
 
         _check_decode_resource_budget(
             img.size, img.mode, max(1, int(getattr(img, "n_frames", 1) or 1)),
@@ -5469,98 +5845,107 @@ def _requires_bigtiff(img: Image.Image) -> bool:
     return _estimated_raw_bytes(img) > 4 * 1024 * 1024 * 1024
 
 
-def _apply_multiframe_transforms(
-    img: Image.Image,
-    meta: dict,
-    opts: ConvertOptions,
-    result: ConvertResult,
-) -> Image.Image:
-    """Apply ConvertOptions that are safe for per-frame sequence handling."""
-    frame = img.copy()
-    _forget_image_info(frame)
-    if not opts.preserve_metadata:
-        frame = _drop_profile(frame, meta, result)
+def _resize_image(img: Image.Image, opts: ConvertOptions, result: ConvertResult) -> Image.Image:
+    w, h = img.size
+    if opts.resize_mode == "max_dim" and opts.resize_value > 0:
+        if max(w, h) <= opts.resize_value:
+            _warn(result, f"Already smaller than {opts.resize_value}px ({w}x{h}), resize skipped")
+            return img
+        if w >= h:
+            size = opts.resize_value, max(1, int(h * (opts.resize_value / w)))
+        else:
+            size = max(1, int(w * (opts.resize_value / h))), opts.resize_value
+    elif opts.resize_mode == "scale" and opts.resize_value != 100:
+        factor = opts.resize_value / 100
+        size = max(1, int(w * factor)), max(1, int(h * factor))
+    else:
+        return img
+    # Palette pixels can't be blended, so they'd come out jagged.
+    return _plain_channels(img).resize(size, Image.Resampling.LANCZOS)
 
-    if opts.tone_map and opts.tone_map != "none":
-        hdr_kind = _detect_hdr(frame, meta.get("icc_profile"))
-        if hdr_kind:
-            frame = _tone_map_hdr(frame, opts.tone_map)
 
+def _editable(img: Image.Image, meta: dict, result: ConvertResult) -> Image.Image:
+    """RGB or RGBA, which edits, padding and watermarks work on."""
+    profile = meta.get("icc_profile")
+    if img.mode in ("CMYK", "LAB") or (profile and _profile_space(profile) != "RGB"):
+        img = _to_srgb(img, meta, result)
+    img = _plain_channels(_reduce_depth(img))
+    if img.mode in ("RGB", "RGBA"):
+        return img
+    return img.convert("RGBA" if img.mode == "LA" else "RGB")
+
+
+def _transform_image(
+    img: Image.Image, meta: dict, opts: ConvertOptions, result: ConvertResult,
+    src: Path | None = None,
+) -> tuple[Image.Image, bool, bool]:
+    """Make every requested change to one picture, in order.
+
+    ``meta`` always names the colors the returned picture is in. The second
+    value says if any pixel changed, the third if the picture itself has
+    see-through parts (transparent padding doesn't count).
+    """
+    if img.mode in ("1", "L", "RGB") and "transparency" in img.info:
+        # One color stands for clear. Blending would lose track of it.
+        img = img.convert("RGBA" if img.mode == "RGB" else "LA")
+    img = _level_gray(img, meta)
+    _check_profile(img, meta, result)
+    original = img
+
+    wants_tone_map = bool(opts.tone_map) and opts.tone_map != "none"
+    if transfer := _detect_hdr(meta):
+        if wants_tone_map:
+            primaries = meta.get("color_code", (9, 0))[0]
+            img = _tone_map_hdr(img, opts.tone_map, transfer, primaries, src)
+            meta.pop("icc_profile", None)
+            _warn(result, f"hdr: detected {transfer}; tone-mapped with {opts.tone_map} curve")
+        else:
+            _warn(result, f"hdr: this picture is stored as HDR ({transfer.upper()}), so it will "
+                          "look pale. Turn on tone mapping to fix that")
+    elif wants_tone_map and meta.get("bit_depth", 8) > 8:
+        _warn(result, "tone-map: skipped, because the picture isn't stored as HDR (PQ or HLG)")
+
+    # --srgb wins if both are requested.
     if opts.icc_override and not opts.convert_to_srgb:
         try:
-            profile_name = opts.icc_override.lower()
-            if profile_name in ("srgb", "srgb-v4"):
-                dst_profile = ImageCms.createProfile("sRGB")
-            else:
-                p = Path(opts.icc_override)
-                if not p.is_file():
-                    raise ValueError(f"unknown profile preset or missing .icc file: {opts.icc_override}")
-                dst_profile = ImageCms.ImageCmsProfile(str(p))
-            src_data = meta.get("icc_profile")
-            if src_data:
-                src_profile = ImageCms.ImageCmsProfile(io.BytesIO(src_data))
-                frame = ImageCms.profileToProfile(frame, src_profile, dst_profile, outputMode="RGB")
-            meta["icc_profile"] = ImageCms.ImageCmsProfile(dst_profile).tobytes()
+            img = _use_profile(img, meta, opts.icc_override, result)
+            _warn(result, f"icc-override: embedded {opts.icc_override}")
         except Exception as e:
-            result.warnings.append(f"icc-override failed: {e}")
+            _warn(result, f"icc-override failed: {e}")
+    if opts.convert_to_srgb:
+        img = _to_srgb(img, meta, result)
 
-    if opts.convert_to_srgb and "icc_profile" in meta:
-        try:
-            src_profile = ImageCms.ImageCmsProfile(io.BytesIO(meta["icc_profile"]))
-            dst_profile = ImageCms.createProfile("sRGB")
-            frame = ImageCms.profileToProfile(frame, src_profile, dst_profile, outputMode="RGB")
-            meta["icc_profile"] = ImageCms.ImageCmsProfile(dst_profile).tobytes()
-        except Exception as e:
-            result.warnings.append(f"sRGB conversion failed: {e}")
+    img = _resize_image(img, opts, result)
 
-    if opts.resize_mode == "max_dim" and opts.resize_value > 0:
-        w, h = frame.size
-        if max(w, h) > opts.resize_value:
-            if w >= h:
-                new_w = opts.resize_value
-                new_h = max(1, int(h * (opts.resize_value / w)))
-            else:
-                new_h = opts.resize_value
-                new_w = max(1, int(w * (opts.resize_value / h)))
-            frame = frame.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    elif opts.resize_mode == "scale" and opts.resize_value != 100:
-        w, h = frame.size
-        factor = opts.resize_value / 100
-        frame = frame.resize(
-            (max(1, int(w * factor)), max(1, int(h * factor))),
-            Image.Resampling.LANCZOS,
-        )
-
+    # Editing layer (folded in from ImageForge): adjustments, effects, colored
+    # border. After the resize so effects match output pixels.
     if _has_edits(opts):
-        frame = _apply_edits(frame, opts, None)
+        img = _apply_edits(_editable(img, meta, result), opts)
+        _warn(result, "edit: applied image adjustments")
 
+    see_through = has_transparency(img)
     if opts.canvas:
-        bg_spec = opts.canvas_bg or "transparent"
-        if bg_spec == "transparent":
-            bg = (0, 0, 0, 0)
-        elif bg_spec.startswith("#"):
-            hex_str = bg_spec.lstrip("#")
-            if len(hex_str) == 6:
-                bg = tuple(int(hex_str[i:i+2], 16) for i in (0, 2, 4)) + (255,)
-            elif len(hex_str) == 8:
-                bg = tuple(int(hex_str[i:i+2], 16) for i in (0, 2, 4, 6))
-            else:
-                bg = (0, 0, 0, 0)
-        else:
-            bg = bg_spec
-        frame = _apply_canvas(frame, opts.canvas, bg)
+        spec = opts.canvas_bg or "transparent"
+        img = _editable(img, meta, result)
+        img = _apply_canvas(img, opts.canvas, _color_for(meta, _parse_color(spec)))
+        _warn(result, f"canvas: padded to {opts.canvas[0]}x{opts.canvas[1]} on {spec}")
 
     if opts.watermark:
         try:
-            frame = _apply_watermark(
-                frame, opts.watermark, _resource_policy_from_options(opts),
-            )
+            img = _apply_watermark(
+                _editable(img, meta, result), opts.watermark, _resource_policy_from_options(opts))
+            _warn(result, f"watermark: applied ({opts.watermark.split('|')[0][:40]})")
         except DecodeResourceLimitError:
             raise
         except Exception as e:
-            result.warnings.append(f"watermark failed: {e}")
+            _warn(result, f"watermark failed: {e}")
 
-    return frame
+    return img, img is not original, see_through
+
+
+def _jxl_quality(quality: int) -> dict:
+    """The JPEG XL writer refuses quality 100 unless it's asked for lossless."""
+    return {"lossless": True} if quality >= 100 else {"quality": quality}
 
 
 def _multiframe_save_kwargs(
@@ -5602,16 +5987,14 @@ def _multiframe_save_kwargs(
         if opts.avif_codec and opts.avif_codec != "auto":
             save_kwargs["codec"] = opts.avif_codec
     elif fmt_pil == "JXL":
-        save_kwargs["quality"] = opts.jpeg_quality
-        save_kwargs["effort"] = 7
-        if src.suffix.lower() in JPEG_EXTS:
-            save_kwargs["lossless_jpeg"] = True
+        save_kwargs.update(_jxl_quality(opts.jpeg_quality), effort=7)
 
     if opts.dpi and fmt_pil in ("JPEG", "PNG", "TIFF"):
         save_kwargs["dpi"] = opts.dpi
 
     if opts.quality_mode and fmt_pil in ("JPEG", "WEBP", "AVIF", "JXL"):
         mode_name, target_val = opts.quality_mode
+        save_kwargs.pop("lossless", None)
         best_q, _, _ = _binary_search_quality(frame, fmt_pil, target_val, mode_name, save_kwargs)
         save_kwargs["quality"] = best_q
 
@@ -5751,18 +6134,23 @@ def _convert_animated_or_sequence(
                 meta, opts, result,
                 groups=opts.strip_fields if opts.preserve_metadata else frozenset({"all"}),
             )
-            if _has_edits(opts):
-                result.warnings.append("edit: applied image adjustments")
+            def prepare(frame: Image.Image) -> tuple[Image.Image, dict]:
+                """Load, change and convert one frame, which may have its own colors."""
+                frame_meta = {**meta, **_pixel_facts(frame, src)}
+                _enforce_decode_resource_policy(frame, policy, started_at=t0, load=True)
+                frame = frame.copy()
+                _forget_image_info(frame)
+                frame, _changed, _see_through = _transform_image(frame, frame_meta, opts, result)
+                frame = _fit_for_format(frame, frame_meta, fmt_pil, result, opts.background)
+                if not opts.preserve_metadata:
+                    frame = _drop_profile(frame, frame_meta, result)
+                return frame, frame_meta
 
             n = getattr(img, "n_frames", 1)
             if extract_frames or fmt_pil not in ("WEBP", "GIF", "PNG"):
                 pad_width = max(3, len(str(n)))
                 for i, frame in enumerate(ImageSequence.Iterator(img), start=1):
-                    _enforce_decode_resource_policy(
-                        frame, policy, started_at=t0, load=True,
-                    )
-                    frame_meta = dict(meta)
-                    frame_save = _apply_multiframe_transforms(frame, frame_meta, opts, result)
+                    frame_save, frame_meta = prepare(frame)
                     dst = _multiframe_output_path(
                         src, dest_dir, ext, opts, i, frame_save.size, pad_width,
                     )
@@ -5773,8 +6161,6 @@ def _convert_animated_or_sequence(
                         _journal_transition(
                             opts, src, "prepared", output=dst, temp=work_dir, result=result,
                         )
-                    if fmt_pil == "JPEG" and frame_save.mode in ("RGBA", "LA", "PA", "P", "CMYK"):
-                        frame_save = frame_save.convert("RGB")
                     save_kwargs = _multiframe_save_kwargs(
                         frame_save, fmt_pil, frame_meta, opts, result, src,
                     )
@@ -5797,9 +6183,8 @@ def _convert_animated_or_sequence(
                 durations = []
                 default_duration = img.info.get("duration", 100)
                 for source_frame in ImageSequence.Iterator(img):
-                    _enforce_decode_resource_policy(
-                        source_frame, policy, started_at=t0, load=True,
-                    )
+                    frame, frame_meta = prepare(source_frame)
+                    frames.append(frame)
                     frame_info = getattr(source_frame, "info", {}) or {}
                     raw_duration = frame_info.get("duration", default_duration)
                     try:
@@ -5807,10 +6192,6 @@ def _convert_animated_or_sequence(
                     except (TypeError, ValueError, OverflowError):
                         duration = 100
                     durations.append(duration)
-                    frame_meta = dict(meta)
-                    frames.append(
-                        _apply_multiframe_transforms(source_frame, frame_meta, opts, result)
-                    )
                 if fmt_pil == "PNG" and len({frame.mode for frame in frames}) > 1:
                     # Pillow's APNG writer requires compatible frame modes. GIF
                     # inputs commonly expose a palette first frame followed by
@@ -6144,6 +6525,7 @@ def _convert_file_vips(
     suffix: str,
     policy: DecodeResourcePolicy | None = None,
     journal_opts: ConvertOptions | None = None,
+    background: str = "white",
 ) -> ConvertResult:
     """Quality-only libvips fast path. Feature validation happens before use."""
     policy = _validate_decode_resource_policy(policy or DecodeResourcePolicy())
@@ -6209,7 +6591,7 @@ def _convert_file_vips(
             journal_opts, src, "prepared", output=out_path,
             temp=temp_path, result=result,
         )
-        ok, msg = _vips_convert(src, temp_path, fmt_key, jpeg_quality)
+        ok, msg = _vips_convert(src, temp_path, fmt_key, jpeg_quality, background)
         if not ok:
             raise RuntimeError(msg)
         _check_decode_resource_budget(
@@ -6271,6 +6653,85 @@ def _convert_file_vips(
         _discard_temp_output(temp_path)
 
 
+def _add_tags(
+    src: Path, path: Path, meta: dict, result: ConvertResult, strip_fields: frozenset[str],
+    *, copy: bool, dpi: tuple[int, int] | None = None,
+) -> bool:
+    """Have ExifTool write what Pillow can't, and what a Google Photos sidecar says.
+
+    Returns True if it wrote to ``path``.
+    """
+    changes, notes = [], []
+    if meta.get("google_photos_sidecar"):
+        changes, notes = _takeout_changes(
+            src, path, meta, result, keep_location="gps" not in strip_fields)
+    if not (copy or changes):
+        return False
+    written, message = _run_exiftool_copy(
+        src, path, strip_fields, copy=copy, dpi=dpi, changes=changes)
+    if not written:
+        notes = [f"metadata: exiftool failed ({message}); Pillow fallback applied"]
+    for note in notes:
+        _warn(result, note)
+    return written
+
+
+def _jpeg_for_repacking(data: bytes, meta: dict, strip_fields: frozenset[str]) -> bytes:
+    """The first picture of a JPEG file, with the metadata the output may carry."""
+    data = _end_jpeg(data)
+    if strip_fields:
+        data = _strip_jpeg_segments(data, strip_fields)
+    header = b"http://ns.adobe.com/xap/1.0/\0"
+    xmp, position = meta.get("xmp", b""), 0
+    parts = []
+    for marker, start, end in _jpeg_segments(data):
+        body = data[start + 4:end]
+        if marker == 0xE2 and body.startswith(b"MPF\0"):
+            continue  # the index of extra pictures, which don't come along
+        if marker == 0xE1 and body.startswith(header):
+            if strip_fields or XMP_CONTAINER.search(body):
+                continue
+            xmp = b""  # stays as it is
+        if marker == 0xE0 and not parts:
+            position = 1
+        parts.append(data[start:end])
+    if xmp:
+        if len(xmp) + len(header) > 65533:
+            raise ValueError("its XMP data is too long")
+        parts.insert(position, b"\xff\xe1" + struct.pack(">H", len(header) + len(xmp) + 2) + header + xmp)
+    return b"\xff\xd8" + b"".join(parts)
+
+
+def _jpeg_to_jxl(
+    src: Path, dst: Path, meta: dict, strip_fields: frozenset[str], result: ConvertResult,
+) -> bool:
+    """Repack a JPEG as JPEG XL without decoding it, so every pixel stays the same.
+
+    Metadata changes go into a copy of the JPEG first. The finished file can't be
+    edited: decoders refuse it when its parts no longer add up to a JPEG.
+    """
+    jpeg_path = _new_temp_output(dst.parent, ".jpg")
+    try:
+        original = src.read_bytes()
+        jpeg_path.write_bytes(_jpeg_for_repacking(original, meta, strip_fields))
+        if HAS_EXIFTOOL and "all" not in strip_fields:
+            _add_tags(src, jpeg_path, meta, result, strip_fields, copy=False)
+        with Image.open(jpeg_path) as image:
+            image.save(dst, "JXL", lossless_jpeg=True, effort=7)
+        if b"jbrd" not in dst.read_bytes():
+            raise ValueError("the JPEG data is missing from the output")
+        if jpeg_path.read_bytes() == original:
+            _warn(result, "jxl: repacked without loss, so the original JPEG can be restored bit for bit")
+        else:
+            _warn(result, "jxl: repacked without loss, every pixel is the same")
+        return True
+    except Exception as e:
+        _warn(result, f"jxl: this JPEG couldn't be repacked without loss ({e}), so it was re-encoded")
+        return False
+    finally:
+        _discard_temp_output(jpeg_path)
+
+
 def convert_file(
     src: Path,
     output_dir: Path,
@@ -6299,7 +6760,6 @@ def convert_file(
     in_place = opts.in_place
     skip_existing = opts.skip_existing
     resize_mode = opts.resize_mode
-    resize_value = opts.resize_value
     prefix = opts.prefix
     suffix = opts.suffix
     lossless_webp = opts.lossless_webp
@@ -6318,8 +6778,6 @@ def convert_file(
     quality_mode = opts.quality_mode
     watermark = opts.watermark
     canvas = opts.canvas
-    canvas_bg = opts.canvas_bg
-    tone_map = opts.tone_map
     avif_speed = opts.avif_speed
     avif_codec = opts.avif_codec
     png_lossy = opts.png_lossy
@@ -6333,6 +6791,7 @@ def convert_file(
     _configure_heif_security_limit(policy.max_pixels)
     if backend == "vips":
         return _convert_file_vips(
+            background=opts.background,
             src=src,
             output_dir=output_dir,
             fmt=fmt,
@@ -6406,133 +6865,12 @@ def convert_file(
         meta = _output_metadata(meta, opts, result, groups=strip_fields)
         # A block that couldn't be cleaned mustn't come back through ExifTool.
         copy_tags = use_exiftool and ("exif" in meta or not had_exif)
-        # Set by every step below that changes a pixel. Rotation doesn't count:
-        # a lossless copy keeps the original pixels and their orientation tag.
-        pixels_changed = False
-
-        # HDR tone mapping — detect PQ/HLG/wide-gamut source and apply curve
-        # before subsequent sRGB / mode-flatten steps. Runs after EXIF-transpose
-        # so orientation is correct.
-        if tone_map and tone_map != "none":
-            hdr_kind = _detect_hdr(img, meta.get("icc_profile"))
-            if hdr_kind:
-                old_img = img
-                img = _tone_map_hdr(img, tone_map)
-                pixels_changed = True
-                if old_img is not img:
-                    old_img.close()
-                result.warnings.append(
-                    f"hdr: detected {hdr_kind}; tone-mapped with {tone_map} curve"
-                )
-
-        # ICC profile override — embed a chosen profile (sRGB / Display P3 / Rec.2020)
-        # regardless of source. Applied before --srgb so --srgb still wins if both
-        # are requested (user explicitly asked for sRGB endpoint).
-        if icc_override and not convert_to_srgb:
-            try:
-                profile_name = icc_override.lower()
-                # Pillow's ImageCms.createProfile accepts: sRGB, LAB, XYZ
-                if profile_name in ("srgb", "srgb-v4"):
-                    dst_profile = ImageCms.createProfile("sRGB")
-                else:
-                    # For Display P3 / Rec.2020 / arbitrary path, the user
-                    # supplies a path to an .icc file.
-                    p = Path(icc_override)
-                    if p.is_file():
-                        dst_profile = ImageCms.ImageCmsProfile(str(p))
-                    else:
-                        raise ValueError(f"unknown profile preset or missing .icc file: {icc_override}")
-                src_data = meta.get("icc_profile")
-                if src_data:
-                    src_profile = ImageCms.ImageCmsProfile(io.BytesIO(src_data))
-                    old_img = img
-                    img = ImageCms.profileToProfile(
-                        img, src_profile, dst_profile, outputMode="RGB",
-                    )
-                    pixels_changed = True
-                    if old_img is not img:
-                        old_img.close()
-                # Replace the metadata ICC tag with the override.
-                meta["icc_profile"] = ImageCms.ImageCmsProfile(dst_profile).tobytes()
-                result.warnings.append(f"icc-override: embedded {icc_override}")
-            except Exception as e:
-                result.warnings.append(f"icc-override failed: {e}")
-
-        # sRGB color space conversion
-        if convert_to_srgb and "icc_profile" in meta:
-            try:
-                src_profile = ImageCms.ImageCmsProfile(io.BytesIO(meta["icc_profile"]))
-                dst_profile = ImageCms.createProfile("sRGB")
-                old_img = img
-                img = ImageCms.profileToProfile(img, src_profile, dst_profile, outputMode="RGB")
-                pixels_changed = True
-                if old_img is not img:
-                    old_img.close()
-                # Update ICC profile in metadata to sRGB
-                srgb_profile = ImageCms.ImageCmsProfile(dst_profile)
-                meta["icc_profile"] = srgb_profile.tobytes()
-            except Exception as e:
-                result.warnings.append(f"sRGB conversion failed: {e}")
-
-        # Resize if requested
-        size_before_resize = img.size
-        if resize_mode == "max_dim" and resize_value > 0:
-            w, h = img.size
-            if max(w, h) > resize_value:
-                if w >= h:
-                    new_w = resize_value
-                    new_h = max(1, int(h * (resize_value / w)))
-                else:
-                    new_h = resize_value
-                    new_w = max(1, int(w * (resize_value / h)))
-                img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-            else:
-                result.warnings.append(f"Already smaller than {resize_value}px ({w}x{h}), resize skipped")
-        elif resize_mode == "scale" and resize_value != 100:
-            w, h = img.size
-            factor = resize_value / 100
-            new_w = max(1, int(w * factor))
-            new_h = max(1, int(h * factor))
-            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-        pixels_changed = pixels_changed or img.size != size_before_resize
-
-        # Editing layer (folded in from ImageForge) — adjustments, effects,
-        # colored border. Applied after resize so effects match output pixels,
-        # before canvas/watermark so those still sit on top.
-        if _has_edits(opts):
-            img = _apply_edits(img, opts, result)
-            pixels_changed = True
-
-        # Canvas resize — pad to a fixed canvas with a background fill.
-        if canvas:
-            bg_spec = canvas_bg or "transparent"
-            if bg_spec == "transparent":
-                bg = (0, 0, 0, 0)
-            elif bg_spec.startswith("#"):
-                # #RRGGBB or #RRGGBBAA hex
-                hex_str = bg_spec.lstrip("#")
-                if len(hex_str) == 6:
-                    bg = tuple(int(hex_str[i:i+2], 16) for i in (0, 2, 4)) + (255,)
-                elif len(hex_str) == 8:
-                    bg = tuple(int(hex_str[i:i+2], 16) for i in (0, 2, 4, 6))
-                else:
-                    bg = (0, 0, 0, 0)
-            else:
-                bg = bg_spec  # named color string — Pillow handles many
-            img = _apply_canvas(img, canvas, bg)
-            pixels_changed = True
-            result.warnings.append(f"canvas: padded to {canvas[0]}x{canvas[1]} on {bg_spec}")
-
-        # Watermark — text or PNG overlay; applied after resize/canvas.
-        if watermark:
-            try:
-                img = _apply_watermark(img, watermark, policy)
-                pixels_changed = True
-                result.warnings.append(f"watermark: applied ({watermark.split('|')[0][:40]})")
-            except DecodeResourceLimitError:
-                raise
-            except Exception as e:
-                result.warnings.append(f"watermark failed: {e}")
+        # Rotation doesn't count as a change: a lossless copy keeps the original
+        # pixels and their orientation tag.
+        old_img = img
+        img, pixels_changed, see_through = _transform_image(img, meta, opts, result, src)
+        if old_img is not img:
+            old_img.close()
 
         # Determine output format
         plugin_encoder = None
@@ -6541,7 +6879,7 @@ def convert_file(
             plugin_encoder = PLUGIN_ENCODERS[fmt_key]
             out_fmt = fmt_key
         elif fmt == "auto":
-            if has_transparency(img):
+            if see_through:
                 out_fmt = "PNG"
             else:
                 out_fmt = "JPEG"
@@ -6589,7 +6927,7 @@ def convert_file(
             and not strip_fields
             and not watermark
             and canvas is None
-            and tone_map == "none"
+            and not pixels_changed
             and dpi is None
             and icc_override is None
             and not name_template
@@ -6656,8 +6994,13 @@ def convert_file(
 
         # Lossless recompress: JPEG to JPEG with the same pixels, through
         # jpegoptim or jpegtran. Only possible while nothing changed the image.
-        encoded = False
+        encoded = repacked = False
         expected_size = img.size
+        if (out_fmt == "JXL" and img.mode in ("L", "RGB") and src_ext in JPEG_EXTS
+                and not (pixels_changed or icc_override or quality_mode)):
+            encoded = repacked = _jpeg_to_jxl(src, temp_path, meta, strip_fields, result)
+            if repacked:
+                expected_size = result.dimensions_in
         if recompress_lossless and out_fmt == "JPEG" and src_ext in JPEG_EXTS:
             if pixels_changed or dpi or icc_override or quality_mode:
                 result.warnings.append(
@@ -6707,32 +7050,16 @@ def convert_file(
             result.warnings.append(f"not everything was converted: {left_out}")
 
         if not encoded:
+            old_img = img
+            img = _fit_for_format(img, meta, out_fmt, result, opts.background)
             if not preserve_metadata:
                 img = _drop_profile(img, meta, result)
+            if old_img is not img:
+                old_img.close()
             save_kwargs = _metadata_save_args(out_fmt, meta)
 
             # Format-specific options
             if out_fmt == "JPEG":
-                # ICC-aware mode flattening — Pillow's blind .convert("RGB") on
-                # CMYK / LAB / wide-gamut RGB loses the embedded profile and
-                # produces the canonical iPhone "Display P3 → sRGB shift" bug
-                # (Apple Community 254814534, ImageMagick #4391).
-                if img.mode == "CMYK" and meta.get("icc_profile"):
-                    try:
-                        src_p = ImageCms.ImageCmsProfile(io.BytesIO(meta["icc_profile"]))
-                        dst_p = ImageCms.createProfile("sRGB")
-                        img = ImageCms.profileToProfile(img, src_p, dst_p, outputMode="RGB")
-                        meta["icc_profile"] = ImageCms.ImageCmsProfile(dst_p).tobytes()
-                        save_kwargs["icc_profile"] = meta["icc_profile"]
-                    except Exception as e:
-                        result.warnings.append(f"ICC-aware CMYK→RGB failed, falling back: {e}")
-                        img = img.convert("RGB")
-                elif img.mode == "CMYK":
-                    # CMYK without ICC — use Pillow's built-in conversion (lossy but unavoidable).
-                    img = img.convert("RGB")
-                    result.warnings.append("CMYK input had no ICC profile; used naive K-channel conversion")
-                elif img.mode in ("RGBA", "LA", "PA", "P"):
-                    img = img.convert("RGB")
                 save_kwargs["quality"] = jpeg_quality
                 save_kwargs["subsampling"] = 2 if chroma_subsampling else 0
                 save_kwargs["optimize"] = True
@@ -6760,35 +7087,10 @@ def convert_file(
                 save_kwargs["speed"] = avif_speed
                 if avif_codec and avif_codec != "auto":
                     save_kwargs["codec"] = avif_codec
-                # Pillow's AVIF encoder is 8-bit; warn instead of implying high
-                # bit-depth preservation for 10/12-bit HEIC sources.
-                bit_depth = meta.get("bit_depth")
-                if bit_depth and bit_depth > 8:
-                    result.warnings.append(
-                        f"avif: Pillow AVIF output is 8-bit; source is {bit_depth}-bit. "
-                        "Use JPEG XL to preserve high bit depth."
-                    )
             elif out_fmt == "JXL":
-                save_kwargs["quality"] = jpeg_quality
-                save_kwargs["effort"] = 7
-                # Lossless JPEG -> JXL transcoding. libjxl's signature feature:
-                # bit-exact transcode with ~20 % size reduction, fully reversible
-                # (Wikipedia JXL, HN 35212522). pillow_jxl defaults to lossless
-                # JPEG reconstruction for JPEG sources; --lossless makes it
-                # explicit and logs a warning so users see the win.
-                if src.suffix.lower() in JPEG_EXTS:
-                    save_kwargs["lossless_jpeg"] = True
-                    result.warnings.append(
-                        "jxl: lossless JPEG reconstruction (bit-exact, reversible)"
-                    )
-                # Wide-gamut / 10-bit preservation for HEIC source.
-                else:
-                    bit_depth = meta.get("bit_depth")
-                    if bit_depth and bit_depth > 8:
-                        save_kwargs["bit_depth"] = bit_depth
-                        result.warnings.append(
-                            f"jxl: preserving {bit_depth}-bit depth from source HEIC"
-                        )
+                save_kwargs.update(
+                    {"quality": jpeg_quality} if quality_mode else _jxl_quality(jpeg_quality),
+                    effort=7)
 
             # Optional DPI tag — JPEG/TIFF/PNG support dpi; ignore for others.
             if dpi and out_fmt in ("JPEG", "PNG", "TIFF"):
@@ -6854,23 +7156,10 @@ def convert_file(
         # ExifTool pass: maker notes, IPTC and whatever else Pillow can't carry,
         # plus values from a Google Photos sidecar. One run for all of it.
         tagged = False
-        if HAS_EXIFTOOL and preserve_metadata:
-            copy_tags = copy_tags and not encoded
-            changes, notes = [], []
-            if meta.get("google_photos_sidecar"):
-                changes, notes = _takeout_changes(
-                    src, temp_path, meta, result, keep_location="gps" not in strip_fields,
-                )
-            if copy_tags or changes:
-                tagged, msg = _run_exiftool_copy(
-                    src, temp_path, strip_fields, copy=copy_tags, dpi=dpi, changes=changes,
-                )
-                if tagged:
-                    result.warnings += notes
-                else:
-                    result.warnings.append(
-                        f"metadata: exiftool failed ({msg}); Pillow fallback applied"
-                    )
+        if HAS_EXIFTOOL and preserve_metadata and not repacked:
+            tagged = _add_tags(
+                src, temp_path, meta, result, strip_fields,
+                copy=copy_tags and not encoded, dpi=dpi)
 
         # Decode the finished file completely, after everything that writes to it.
         if plugin_encoder is not None:
@@ -6971,7 +7260,8 @@ def convert_file(
         _run_sidecar_hooks(
             src, out_path, meta, result, emit_xmp_sidecar, in_place,
             stripping=bool(strip_fields),
-            hdr_layer=hdr_layer and not (encoded and preserve_metadata and not strip_fields),
+            hdr_layer=hdr_layer and not (
+                encoded and not repacked and preserve_metadata and not strip_fields),
         )
 
         result.elapsed = time.perf_counter() - t0
@@ -7037,7 +7327,7 @@ class _ThumbnailLoader(QThread):
                         img, DecodeResourcePolicy(), load=True,
                     )
                     img.thumbnail((sz, sz), Image.Resampling.LANCZOS)
-                    rgb = img.convert("RGBA") if img.mode == "RGBA" else img.convert("RGB")
+                    rgb = img if img.mode == "RGBA" else _reduce_depth(img).convert("RGB")
                     from PyQt6.QtGui import QImage
                     if rgb.mode == "RGBA":
                         data = rgb.tobytes("raw", "RGBA")
@@ -7694,6 +7984,7 @@ def normalize_preset(preset: dict) -> dict:
         "watermark": str,
         "canvas": str,
         "canvas_bg": str,
+        "background": _solid_color,
         "avif_speed": int,
         "max_pixels": int,
         "max_frames": int,
@@ -7890,6 +8181,7 @@ def _convert_options_from_preset(preset: dict | None, base_dir: Path | None = No
         watermark=str(norm["watermark"]) if norm.get("watermark") else None,
         canvas=canvas,
         canvas_bg=str(norm.get("canvas_bg", "transparent")),
+        background=str(norm.get("background", "white")),
         tone_map=str(norm.get("tone_map", "none")),
         avif_speed=int(norm.get("avif_speed", 6)),
         avif_codec=str(norm.get("avif_codec", "auto")),
@@ -9158,6 +9450,7 @@ def _apply_preset_to_gui_controls(window, preset: dict):
         ("watermark", "watermark_edit"),
         ("canvas", "canvas_edit"),
         ("canvas_bg", "canvas_bg_edit"),
+        ("background", "background_edit"),
         ("max_file_size", "max_file_size_edit"),
         ("max_decoded_bytes", "max_decoded_bytes_edit"),
     ):
@@ -10690,11 +10983,13 @@ MAIN_WINDOW_ACCESSIBILITY_LABELS = (
     ("dpi_spin",            "DPI override",             "Set output DPI for JPEG/PNG/TIFF, 0 keeps original"),
     ("avif_speed_spin",     "AVIF speed",               "AVIF encoding speed 0-10, lower is slower but smaller"),
     ("frames_combo",        "Multi-frame mode",         "How to handle animated or multi-frame source images"),
-    ("tone_map_combo",      "Tone mapping curve",       "HDR tone mapping for PQ/HLG/wide-gamut sources"),
+    ("tone_map_combo",      "Tone mapping curve",       "Turn HDR (PQ or HLG) pictures into normal ones"),
     ("icc_edit",            "ICC profile override",     "Embed a specific ICC profile or leave blank to keep source"),
     ("watermark_edit",      "Watermark specification",  "Watermark text or image with position and opacity"),
     ("canvas_edit",         "Canvas size",              "Pad output to WxH canvas with background fill"),
     ("canvas_bg_edit",      "Canvas background",        "Canvas background color: transparent, hex, or named color"),
+    ("background_edit",     "JPEG background",          "Color behind see-through areas in JPEG files, as #RRGGBB or a color name"),
+    ("background_btn",      "Pick the JPEG background", "Open the color picker for the JPEG background"),
     ("exclude_edit",        "Exclude patterns",         "Semicolon-separated glob patterns to skip during scan"),
     ("max_file_size_edit",  "Maximum input file size",  "Skip files larger than this size, such as 500MB or 2GB"),
     ("max_pixels_spin",     "Maximum decoded pixels",   "Reject source images larger than this decoded pixel budget"),
@@ -13083,7 +13378,7 @@ class MainWindow(QMainWindow):
         self.tone_map_combo = QComboBox()
         self.tone_map_combo.addItems([self.tr("None"), "Reinhard", "Hable", "Clip"])
         self.tone_map_combo.setToolTip(
-            self.tr("HDR tone-mapping curve for PQ/HLG/wide-gamut sources")
+            self.tr("Turns HDR (PQ or HLG) pictures into normal ones. Other pictures aren't touched.")
         )
         adv_grid.addWidget(self.tone_map_combo, 2, 3)
 
@@ -13132,6 +13427,7 @@ class MainWindow(QMainWindow):
         self.canvas_bg_edit.setMinimumWidth(100)
         self.canvas_bg_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.canvas_bg_edit.setToolTip(self.tr("Canvas background: 'transparent', '#RRGGBB', or named color"))
+        self.canvas_bg_edit.textChanged.connect(lambda _text: self._clear_line_error(self.canvas_bg_edit))
         adv_grid.addWidget(self.canvas_bg_edit, 5, 3)
 
         self.xmp_sidecar_chk = QCheckBox(self.tr("Emit XMP sidecar"))
@@ -13172,6 +13468,29 @@ class MainWindow(QMainWindow):
             "Requires pngquant on PATH.")
         )
         adv_grid.addWidget(self.png_lossy_chk, 8, 0, 1, 2)
+
+        self.background_label = QLabel(self.tr("JPEG background"))
+        self.background_label.setObjectName("fieldLabel")
+        adv_grid.addWidget(self.background_label, 8, 2)
+        self.background_edit = QLineEdit("white")
+        self.background_edit.setPlaceholderText("white")
+        self.background_edit.setMinimumWidth(70)
+        self.background_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.background_edit.setToolTip(self.tr(
+            "JPEG can't store transparency, so see-through areas get this color. "
+            "Use a name like white or black, or #RRGGBB."
+        ))
+        self.background_btn = QPushButton(self.tr("Pick"))
+        self.background_btn.setToolTip(self.tr("Choose a color"))
+        self.background_btn.clicked.connect(self._pick_background)
+        self.background_edit.textChanged.connect(self._show_background_color)
+        self._show_background_color()
+        background_row = QHBoxLayout()
+        background_row.setContentsMargins(0, 0, 0, 0)
+        background_row.setSpacing(6)
+        background_row.addWidget(self.background_edit, 1)
+        background_row.addWidget(self.background_btn)
+        adv_grid.addLayout(background_row, 8, 3)
 
         exclude_label = QLabel(self.tr("Exclude"))
         exclude_label.setObjectName("fieldLabel")
@@ -14122,7 +14441,34 @@ class MainWindow(QMainWindow):
         if message and hasattr(self, "status_bar"):
             self.status_bar.showMessage(message)
 
+    def _show_background_color(self, _text: str = ""):
+        """Show the typed color on the button beside it."""
+        self._clear_line_error(self.background_edit)
+        swatch = QPixmap(16, 16)
+        try:
+            swatch.fill(QColor(*_parse_color(_solid_color(self.background_edit.text() or "white"))))
+        except ValueError:
+            swatch.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(swatch)
+        painter.setPen(QColor(CAT["overlay1"]))
+        painter.drawRect(0, 0, 15, 15)
+        painter.end()
+        self.background_btn.setIcon(QIcon(swatch))
+
+    def _pick_background(self):
+        dialog = QColorDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle(self.tr("JPEG background"))
+        try:
+            dialog.setCurrentColor(QColor(*_parse_color(_solid_color(self.background_edit.text() or "white"))))
+        except ValueError:
+            pass
+        dialog.colorSelected.connect(lambda color: self.background_edit.setText(color.name()))
+        dialog.open()
+
     def _set_line_error(self, widget, message: str):
+        if self.adv_group.isAncestorOf(widget):
+            self.adv_toggle.setChecked(True)
         widget.setProperty("validationState", "error")
         widget.setAccessibleDescription(message)
         widget.setStatusTip(message)
@@ -14237,6 +14583,7 @@ class MainWindow(QMainWindow):
             "filter_toggle", "adv_toggle", "template_edit", "dpi_spin", "avif_speed_spin",
             "avif_codec_combo", "frames_combo", "tone_map_combo", "icc_edit",
             "watermark_edit", "canvas_edit", "canvas_bg_edit",
+            "background_edit", "background_btn",
             "exclude_edit", "max_file_size_edit",
             "xmp_sidecar_chk", "recompress_chk", "only_if_smaller_chk",
             "only_if_smaller_spin", "target_kb_spin", "png_lossy_chk",
@@ -14693,6 +15040,10 @@ class MainWindow(QMainWindow):
         # Progressive JPEG: JPEG, Auto
         self.progressive_jpeg_chk.setVisible(is_auto or is_jpeg)
 
+        # Only JPEG has nowhere to put transparency.
+        for widget in (self.background_label, self.background_edit, self.background_btn):
+            widget.setVisible(is_auto or is_jpeg)
+
         # Lossless WebP: WebP or Auto (Auto can select WebP for transparent sources)
         self.lossless_webp_chk.setVisible(is_webp or is_auto)
 
@@ -15139,6 +15490,18 @@ class MainWindow(QMainWindow):
                 self.tr("Use a positive size like 512MB, 2GB, or leave it at the default."),
             )
             return
+        colors = []
+        if fmt in ("auto", "jpeg"):
+            colors.append((self.background_edit, "white", _solid_color))
+        if self._gui_edit_values()["canvas"]:
+            colors.append((self.canvas_bg_edit, "transparent", _parse_color))
+        for box, default, read in colors:
+            try:
+                read(box.text().strip() or default)
+            except ValueError as exc:
+                self._log(f"[ERROR] {exc}")
+                self._set_line_error(box, self.tr("Use a color name like white, or #RRGGBB."))
+                return
         try:
             _configure_heif_security_limit(self.max_pixels_spin.value())
         except Exception as exc:
@@ -15239,7 +15602,8 @@ class MainWindow(QMainWindow):
             quality_mode=("target-kb", float(self.target_kb_spin.value())) if self.target_kb_spin.value() > 0 else None,
             watermark=self.watermark_edit.text() or None,
             canvas=edit_values["canvas"],
-            canvas_bg=self.canvas_bg_edit.text() or "transparent",
+            canvas_bg=self.canvas_bg_edit.text().strip() or "transparent",
+            background=self.background_edit.text().strip() or "white",
             tone_map=["none", "reinhard", "hable", "clip"][self.tone_map_combo.currentIndex()],
             avif_speed=self.avif_speed_spin.value(),
             avif_codec=["auto", "aom", "rav1e", "svt"][self.avif_codec_combo.currentIndex()],
@@ -15711,6 +16075,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("watermark", self.watermark_edit.text())
         self.settings.setValue("canvas", self.canvas_edit.text())
         self.settings.setValue("canvas_bg", self.canvas_bg_edit.text())
+        self.settings.setValue("background", self.background_edit.text())
         self.settings.setValue("exclude", self.exclude_edit.text())
         self.settings.setValue("max_file_size", self.max_file_size_edit.text())
         self.settings.setValue("max_pixels", self.max_pixels_spin.value())
@@ -15880,6 +16245,8 @@ class MainWindow(QMainWindow):
             self.canvas_edit.setText(v)
         if v := self.settings.value("canvas_bg"):
             self.canvas_bg_edit.setText(v)
+        if v := self.settings.value("background"):
+            self.background_edit.setText(v)
         if v := self.settings.value("exclude"):
             self.exclude_edit.setText(v)
         if v := self.settings.value("max_file_size"):
@@ -16175,6 +16542,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--canvas-bg", type=str, default="transparent", metavar="COLOR",
                    help="Canvas background: 'transparent' (default), '#RRGGBB', "
                         "'#RRGGBBAA', or named color")
+    p.add_argument("--background", type=str, default="white", metavar="COLOR",
+                   help="Color behind see-through areas in JPEG files, which can't store "
+                        "transparency: '#RRGGBB' or named color (default: white)")
     # ── Editing layer (folded in from ImageForge) ──────────────────────────
     edit = p.add_argument_group("editing (batch adjustments & effects)")
     edit.add_argument("--brightness", type=int, default=None, metavar="N",
@@ -16262,8 +16632,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Watch-mode poll interval in seconds (default 2.0)")
     p.add_argument("--tone-map", type=str, default="none",
                    choices=["none", "reinhard", "hable", "clip"],
-                   help="HDR tone-mapping curve when source is PQ/HLG/wide-gamut. "
-                        "'none' (default - preserve), 'reinhard' (gentle), "
+                   help="Turn HDR (PQ or HLG) pictures into normal ones. Other pictures "
+                        "aren't touched. 'none' (default), 'reinhard' (gentle), "
                         "'hable' (Uncharted 2 filmic), 'clip' (hard clamp).")
     p.add_argument("--cpu-priority", choices=["normal", "low"], default="normal",
                    help="Process priority for conversion workers. 'low' sets BELOW_NORMAL (Windows) "
@@ -16364,6 +16734,7 @@ CLI_FLAG_PARITY = {
     "--watermark": {"surface": "gui", "gui": ("watermark_edit",), "readme": True, "note": "Watermark spec"},
     "--canvas": {"surface": "gui", "gui": ("canvas_edit",), "readme": True, "note": "Canvas size"},
     "--canvas-bg": {"surface": "gui", "gui": ("canvas_bg_edit",), "readme": True, "note": "Canvas fill"},
+    "--background": {"surface": "gui", "gui": ("background_edit", "background_btn"), "readme": True, "note": "Color behind transparency in JPEG"},
     "--brightness": {"surface": "gui", "gui": ("brightness_spin",), "readme": True, "note": "Editing: brightness adjustment"},
     "--contrast": {"surface": "gui", "gui": ("contrast_spin",), "readme": True, "note": "Editing: contrast adjustment"},
     "--saturation": {"surface": "gui", "gui": ("saturation_spin",), "readme": True, "note": "Editing: saturation adjustment"},
@@ -16477,7 +16848,7 @@ _PRESET_ARG_KEYS = (
     "no_structure", "workers", "no_exiftool", "exclude", "report",
     "only_if_smaller", "dpi", "icc", "xmp_sidecar", "recompress",
     "target_kb", "target_psnr", "target_ssimulacra2", "watermark", "canvas", "canvas_bg",
-    "avif_speed", "avif_codec", "max_file_size", "max_pixels", "max_decoded_bytes",
+    "background", "avif_speed", "avif_codec", "max_file_size", "max_pixels", "max_decoded_bytes",
     "max_frames", "max_decode_seconds", "recursive", "dry_run",
     "use_cache", "clear_cache", "resume", "frames", "watch",
     "watch_interval", "tone_map", "cpu_priority", "use_processes", "sidecar_history",
@@ -18045,6 +18416,7 @@ def _build_convert_options(args, *, resize_mode: str = "none",
         watermark=getattr(args, "watermark", None),
         canvas=_canvas,
         canvas_bg=getattr(args, "canvas_bg", "transparent"),
+        background=getattr(args, "background", "white"),
         tone_map=getattr(args, "tone_map", "none"),
         avif_speed=getattr(args, "avif_speed", 6),
         avif_codec=getattr(args, "avif_codec", "auto"),
@@ -18160,6 +18532,14 @@ def _validate_cli_args(args) -> list[str]:
             errors.append(f"{flag_name} must not contain path separators or '..'")
     if getattr(args, "canvas", None) and _parse_canvas(args.canvas) is None:
         errors.append("--canvas must be WIDTHxHEIGHT with positive integers")
+    try:
+        _parse_color(getattr(args, "canvas_bg", None) or "transparent")
+    except ValueError:
+        errors.append("--canvas-bg must be 'transparent', '#RRGGBB', '#RRGGBBAA' or a named color")
+    try:
+        _solid_color(getattr(args, "background", None) or "white")
+    except ValueError:
+        errors.append("--background must be '#RRGGBB' or a named color")
     # Editing-layer ranges (None = flag not supplied).
     for _flag, _attr, _lo, _hi in (
         ("--brightness", "brightness", -100, 100),
@@ -18431,7 +18811,7 @@ def _dedup_scan(
             return []
         try:
             with Image.open(str(f)) as img:
-                h = imagehash.average_hash(img.convert("RGB"))
+                h = imagehash.average_hash(_reduce_depth(img).convert("RGB"))
                 hashes.append((f, h))
         except Exception:
             continue
@@ -19128,6 +19508,8 @@ def _run_cli(args):
                                     "icc": getattr(args, "icc", None),
                                     "watermark": getattr(args, "watermark", None),
                                     "canvas": getattr(args, "canvas", None),
+                                    "canvas_bg": getattr(args, "canvas_bg", "transparent"),
+                                    "background": getattr(args, "background", "white"),
                                     "tone_map": getattr(args, "tone_map", "none"),
                                     "dpi": getattr(args, "dpi", None),
                                     "target_kb": getattr(args, "target_kb", None),

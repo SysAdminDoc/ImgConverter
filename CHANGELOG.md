@@ -7,6 +7,8 @@ All notable changes to ImgConverter will be documented in this file.
 ### Added
 
 - **Undo for in-place batches.** When a batch finishes, one click puts every original back from the Recycle Bin and moves the new files there instead. A file it can't put back is named in the activity log.
+- **Pick the color behind transparent images.** JPEG can't store transparency, so see-through areas used to turn black or show hidden colors. They're white now, and you can choose another color in the Output recipe or with `--background`. The libvips backend follows it too.
+- **JPEG to JPEG XL without any loss.** A JPEG that isn't resized or edited is repacked, which usually saves around 20%, and the original JPEG can be restored from it bit for bit. The log says when that wasn't possible.
 
 ### Changed
 
@@ -16,6 +18,8 @@ All notable changes to ImgConverter will be documented in this file.
 - A run that finds no photos to convert exits with code 2 and says so. It used to exit with 0, which looked like success.
 - `--watch` remembers what it converted. After a restart it only handles new and edited files, and no longer makes numbered duplicates of everything in the folder.
 - Needs Python 3.11 or newer, Pillow 13 and pillow-heif 1.9.0. Older Pillow and libheif versions have known security holes, two of them critical.
+- `--tone-map` only touches real HDR pictures (PQ or HLG) and uses their actual brightness curve. Normal wide-color photos used to be darkened by it. An HDR photo converted without it gets a note that it will look pale.
+- When an output has fewer bits per color than the original, the log says so.
 
 ### Fixed
 
@@ -74,6 +78,12 @@ All notable changes to ImgConverter will be documented in this file.
 - An in-place lossless recompress that can't make a photo smaller leaves it alone.
 - An edit you save in another program while an in-place batch replaces that photo is kept. The batch used to wait until the other program let go, then replaced the edited photo.
 - The log no longer marks a normal metadata copy as a warning for every photo.
+- Colors match their profile in every output. CMYK, LAB and gray pictures could be saved with a profile that belongs to other colors, or lose their transparency. A damaged profile is left out, and the log says so.
+- 16-bit gray scans and X-rays keep their tones in every format. They came out almost white, 12-bit ones almost black, and scans stored as "white is zero" as negatives. PNG, TIFF and JPEG XL now keep all 16 bits.
+- 16-bit scans no longer look all white in the file list or count as duplicates of each other.
+- JPEG XL works at quality 100. It always failed before, and now it's lossless.
+- Padding a photo to a canvas keeps half-transparent edges as they were.
+- JPEG XL files made from pictures without EXIF keep their caption and other XMP details when ExifTool is installed. ExifTool refused to write them, and every such file got a warning.
 
 ## [v3.9.3] — 2026-08-12
 

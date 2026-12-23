@@ -500,3 +500,71 @@ def test_a_recompress_that_did_not_run_offers_no_undo(window, qtbot, tmp_path, m
     convert(window, qtbot, fmt="jpeg")
     assert "undo" not in window._notices
     assert window.convert_btn.isEnabled()
+
+
+def test_the_jpeg_background_is_used(window, qtbot, tmp_path):
+    src = tmp_path / "in" / "logo.png"
+    src.parent.mkdir()
+    Image.new("RGBA", (40, 40), (9, 9, 9, 0)).save(src)
+    drop(window, [src])
+    for color in ("", "#204080"):  # nothing typed means white
+        window.background_edit.setText(color)
+        window.dst_edit.setText(str(tmp_path / f"out{color}"))
+        convert(window, qtbot, "jpeg")
+        with Image.open(tmp_path / f"out{color}" / "logo.jpg") as image:
+            expected = (32, 64, 128) if color else (255, 255, 255)
+            assert image.getpixel((20, 20)) == pytest.approx(expected, abs=3)
+
+
+def test_a_wrong_color_stops_the_batch_at_its_field(window, qtbot, tmp_path):
+    drop(window, photos(tmp_path / "in", "a.png"))
+    window.dst_edit.setText(str(tmp_path / "out"))
+    window.fmt_combo.setCurrentIndex(window._fmt_values.index("jpeg"))
+    cases = ((window.background_edit, "blurple", "white"), (window.canvas_bg_edit, "#12", "transparent"))
+    window.canvas_edit.setText("80x80")
+    for field, wrong, right in cases:
+        window.adv_toggle.setChecked(False)
+        field.setText(wrong)
+        window._convert()
+        assert window._worker is None
+        assert field.property("validationState") == "error"
+        assert window.adv_toggle.isChecked()  # the field can be seen
+        field.setText(right)
+        assert field.property("validationState") == ""
+    # A field that has no part in this batch can't stop it.
+    window.canvas_edit.setText("")
+    window.background_edit.setText("blurple")
+    window.canvas_bg_edit.setText("#12")
+    convert(window, qtbot, "webp")
+    assert window._fail_count == 0
+
+
+def test_the_color_picker_fills_in_the_field(window, qtbot):
+    window.background_edit.setText("#204080")
+    window.background_btn.click()
+    dialog = window.findChild(imgconverter.QColorDialog)
+    assert dialog.currentColor().name() == "#204080"
+    dialog.setCurrentColor(imgconverter.QColor("#ff8800"))
+    dialog.accept()
+    assert window.background_edit.text() == "#ff8800"
+    picture = window.background_btn.icon().pixmap(16, 16).toImage()
+    assert picture.pixelColor(8, 8).name() == "#ff8800"
+
+
+def test_the_jpeg_background_shows_only_where_it_counts(window):
+    window.adv_toggle.setChecked(True)
+    for fmt, shown in (("auto", True), ("jpeg", True), ("png", False), ("webp", False), ("jxl", False)):
+        window.fmt_combo.setCurrentIndex(window._fmt_values.index(fmt))
+        for widget in (window.background_label, window.background_edit, window.background_btn):
+            assert widget.isHidden() is not shown, fmt
+
+
+def test_the_jpeg_background_is_remembered(window, qtbot):
+    window.background_edit.setText("navy")
+    window.close()
+    other = imgconverter.MainWindow()
+    try:
+        assert other.background_edit.text() == "navy"
+    finally:
+        other.background_edit.setText("white")
+        other.close()

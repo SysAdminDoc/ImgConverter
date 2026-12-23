@@ -12,7 +12,7 @@ import subprocess
 from types import SimpleNamespace
 
 import pytest
-from PIL import Image, ImageCms
+from PIL import Image, ImageChops, ImageCms, ImageOps
 
 import imgconverter
 from imgconverter import HAS_AVIF, HAS_JXL, ConvertOptions, convert_file
@@ -457,6 +457,13 @@ def test_outputs_are_upright_once(tmp_path, exiftool, source):
         result = convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt=fmt, dpi=(300, 300)))
         assert result.success, result.error
         with Image.open(result.dst) as image:
+            if source == "jpeg" and fmt == "jxl":
+                # A repacked JPEG keeps its stored pixels. The file itself says
+                # which way is up, and Pillow hands that on as the one tag.
+                assert any("repacked without loss" in note for note in result.warnings)
+                assert image.getexif().get(0x0112) == 6
+                assert ImageOps.exif_transpose(image).size == size
+                continue
             assert image.size == size, fmt
             assert image.getexif().get(0x0112, 1) == 1, fmt
             assert b"tiff:Orientation" not in result.dst.read_bytes(), fmt
@@ -465,6 +472,28 @@ def test_outputs_are_upright_once(tmp_path, exiftool, source):
         for name, tags in read_tags(outputs).items():
             rotations = {value for tag, value in tags.items() if tag.endswith(":Orientation")}
             assert rotations <= {1}, (name, rotations)
+
+
+@pytest.mark.skipif(not HAS_JXL, reason="needs the JPEG XL plugin")
+def test_jxl_without_exif_still_gets_tags(tmp_path, needs_exiftool):
+    from PIL import PngImagePlugin
+    plain, titled = tmp_path / "plain.png", tmp_path / "titled.png"
+    picture().save(plain)
+    text = PngImagePlugin.PngInfo()
+    text.add_itxt("XML:com.adobe.xmp", (
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">'
+        '<photoshop:Headline>Harbor at dawn</photoshop:Headline></rdf:Description></rdf:RDF></x:xmpmeta>'))
+    picture().save(titled, pnginfo=text)
+    outputs = []
+    for src in (plain, titled):
+        result = convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt="jxl", jpeg_quality=100))
+        assert result.success, result.error
+        assert not [note for note in result.warnings if "exiftool failed" in note]
+        with Image.open(result.dst) as image, Image.open(src) as original:
+            assert ImageChops.difference(image.convert("RGB"), original.convert("RGB")).getbbox() is None
+        outputs.append(result.dst)
+    assert "Harbor at dawn" in str(read_tags(outputs)["titled.jxl"])
 
 
 def test_exiftool_does_not_restore_the_old_color_profile(tmp_path, needs_exiftool):

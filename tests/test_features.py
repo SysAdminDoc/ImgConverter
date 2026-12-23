@@ -383,7 +383,7 @@ class TestBackendInfo:
         out = tmp_workdir / "out"
         calls = []
 
-        def fake_vips_convert(src_path, dst_path, fmt, quality):
+        def fake_vips_convert(src_path, dst_path, fmt, quality, background):
             calls.append((src_path, dst_path, fmt, quality))
             Image.open(src_path).convert("RGB").save(dst_path, "JPEG", quality=quality)
             return True, "fake-vips"
@@ -1550,6 +1550,7 @@ def _advanced_preset_payload():
         "watermark": "Demo|bottom-right|0.6",
         "canvas": "1920x1080",
         "canvas_bg": "#101010",
+        "background": "#fafafa",
         "exclude": ["cache/**", "*.tmp"],
         "max_file_size": "500MB",
         "target_kb": 200,
@@ -1615,7 +1616,7 @@ class _FakePresetWindow:
             setattr(self, attr, _FakeValue())
         for attr in (
             "prefix_edit", "suffix_edit", "template_edit", "icc_edit",
-            "watermark_edit", "canvas_edit", "canvas_bg_edit", "exclude_edit",
+            "watermark_edit", "canvas_edit", "canvas_bg_edit", "background_edit", "exclude_edit",
             "max_file_size_edit",
         ):
             setattr(self, attr, _FakeLine())
@@ -1679,6 +1680,7 @@ class TestPresets:
         assert args.watermark == "Demo|bottom-right|0.6"
         assert args.canvas == "1920x1080"
         assert args.canvas_bg == "#101010"
+        assert args.background == "#fafafa"
         assert args.exclude == ["cache/**", "*.tmp"]
         assert args.max_file_size == "500MB"
         assert args.target_kb == 200.0
@@ -1703,6 +1705,7 @@ class TestPresets:
         assert fake.watermark_edit.text == "Demo|bottom-right|0.6"
         assert fake.canvas_edit.text == "1920x1080"
         assert fake.canvas_bg_edit.text == "#101010"
+        assert fake.background_edit.text == "#fafafa"
         assert fake.exclude_edit.text == "cache/**; *.tmp"
         assert fake.max_file_size_edit.text == "500MB"
         assert fake.target_kb_spin.value == 200
@@ -1796,16 +1799,15 @@ class TestCanvas:
 
 class TestToneMapping:
 
-    def test_reinhard_on_synthetic_hdr(self, tmp_workdir):
-        """A 16-bit (I;16) image should trigger HDR detect + reinhard tone map."""
-        # Create a 16-bit grayscale image that _detect_hdr considers "wide".
-        hdr = Image.new("I;16", (80, 60), 40000)
-        src = tmp_workdir / "hdr.tiff"
-        hdr.save(src)
-        out = tmp_workdir / "out"
-        result = convert_file(src, out, fmt="png", tone_map="reinhard")
+    def test_a_deep_gray_scan_is_not_hdr(self, tmp_workdir):
+        """16 bits of depth don't make a picture HDR, so its values stay as they are."""
+        src = tmp_workdir / "scan.tiff"
+        Image.new("I;16", (80, 60), 40000).save(src)
+        result = convert_file(src, tmp_workdir / "out", fmt="png", tone_map="reinhard")
         assert result.success
-        assert any("tone-map" in w or "hdr" in w for w in result.warnings)
+        assert any("isn't stored as HDR" in w for w in result.warnings)
+        with Image.open(result.dst) as image:
+            assert image.mode == "I;16" and image.getpixel((40, 30)) == 40000
 
     def test_tonemap_no_op_on_normal_image(self, rgb_image, tmp_workdir):
         """An 8-bit RGB should not trigger HDR warnings."""
@@ -4508,6 +4510,9 @@ class TestVipsBackend:
 
             def get_fields(self):
                 return []
+
+            def hasalpha(self):
+                return False
 
             def write_to_file(self, _path, **kwargs):
                 captured.update(kwargs)
