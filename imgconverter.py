@@ -4929,6 +4929,51 @@ Supported tokens (case-sensitive, surrounded by curly braces):
 """
 
 
+# Windows refuses these in a name, or reads them as something else: a colon
+# writes into a hidden stream of the file. Names stay portable everywhere.
+_FORBIDDEN_IN_NAMES = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_DEVICE_NAMES = re.compile(r"(?i)(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9\u00b9\u00b2\u00b3])\s*(\.|$)")
+_SAME_EXTENSION = {".jpg": (".jpeg", ".jpe", ".jfif"), ".tiff": (".tif",)}
+
+
+def _clean_name(name: str) -> str:
+    """Replace what a file or folder name can't have."""
+    name = _FORBIDDEN_IN_NAMES.sub("-", name).rstrip(" .") or "_"
+    return f"_{name}" if _DEVICE_NAMES.match(name) else name
+
+
+def _path_from_template(
+    opts: "ConvertOptions", src: Path, dest_dir: Path, size: tuple[int, int],
+    fmt: str, ext: str, seq: int, page: str = "",
+) -> tuple[Path, list[str]]:
+    """Name an output with the template. Returns the path and what had to be changed.
+
+    ``page`` goes into names that would otherwise be the same for every page.
+    """
+    notes = []
+    text = _apply_output_template(
+        opts.name_template, src, opts.base_dir, size[0], size[1], fmt, ext, seq)
+    if re.match(r"([A-Za-z]:)?[\\/]", opts.name_template):
+        notes.append("template: absolute paths rejected for safety")
+        wanted = Path(Path(text).name)
+    else:
+        # {rel_dir} is empty for files right in the source folder.
+        wanted = Path(text.replace(":", "-").lstrip("\\/"))
+    *folders, name = wanted.parts or ("",)
+    ending = Path(name).suffix
+    if ending.lower() in (ext.lower(), *_SAME_EXTENSION.get(ext, ())):
+        name = name[:-len(ending)]
+    if re.search(r"\{seq(:[^}]*)?\}", opts.name_template):
+        page = ""
+    name = _clean_name(f"{name}{page}{ext}")
+    folders = [part if part == ".." else _clean_name(part) for part in folders]
+    path = dest_dir.joinpath(*folders, name)
+    if not path.resolve().is_relative_to(dest_dir.resolve()):
+        notes.append("template: path escapes output dir, flattened")
+        path = dest_dir / name
+    return path, notes
+
+
 def _apply_output_template(
     template: str,
     src: Path,
@@ -6001,6 +6046,12 @@ def _multiframe_save_kwargs(
     return save_kwargs
 
 
+def _file_stem(src: Path, prefix: str, suffix: str) -> str:
+    """The source's name between the chosen prefix and suffix."""
+    prefix, suffix = (_FORBIDDEN_IN_NAMES.sub("-", part) for part in (prefix, suffix))
+    return prefix + src.stem + suffix
+
+
 def _multiframe_output_path(
     src: Path,
     dest_dir: Path,
@@ -6008,7 +6059,8 @@ def _multiframe_output_path(
     opts: ConvertOptions,
     seq: int,
     size: tuple[int, int],
-    pad_width: int | None = 3,
+    pad_width: int | None,
+    result: ConvertResult,
 ) -> Path:
     """Build the final name of one frame, or of the whole animation.
 
@@ -6016,27 +6068,13 @@ def _multiframe_output_path(
     """
     page = "" if pad_width is None else f".{seq:0{pad_width}d}"
     if opts.name_template:
-        applied = _apply_output_template(
-            opts.name_template, src, opts.base_dir, size[0], size[1],
-            opts.fmt, ext, seq,
-        )
-        cand = Path(applied)
-        if cand.is_absolute():
-            cand = Path(cand.name)
-        out_path = dest_dir / cand
-        try:
-            if not out_path.resolve().is_relative_to(dest_dir.resolve()):
-                out_path = dest_dir / out_path.name
-        except OSError:
-            out_path = dest_dir / out_path.name
-        if out_path.suffix.lower() != ext.lower():
-            out_path = out_path.with_suffix(ext)
-        if page and "{seq" not in opts.name_template:
-            # Without a number every page would get the same name.
-            out_path = out_path.with_name(f"{out_path.stem}{page}{out_path.suffix}")
+        out_path, notes = _path_from_template(
+            opts, src, dest_dir, size, result.format, ext, seq, page)
+        for note in notes:
+            _warn(result, note)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         return out_path
-    return dest_dir / f"{opts.prefix}{src.stem}{opts.suffix}{page}{ext}"
+    return dest_dir / f"{_file_stem(src, opts.prefix, opts.suffix)}{page}{ext}"
 
 
 def _convert_animated_or_sequence(
@@ -6152,7 +6190,7 @@ def _convert_animated_or_sequence(
                 for i, frame in enumerate(ImageSequence.Iterator(img), start=1):
                     frame_save, frame_meta = prepare(frame)
                     dst = _multiframe_output_path(
-                        src, dest_dir, ext, opts, i, frame_save.size, pad_width,
+                        src, dest_dir, ext, opts, i, frame_save.size, pad_width, result,
                     )
                     if opts.skip_existing and dst.exists():
                         already_there.append(dst)
@@ -6207,7 +6245,7 @@ def _convert_animated_or_sequence(
                         for frame in frames
                     ]
                 dst = _multiframe_output_path(
-                    src, dest_dir, ext, opts, 1, frames[0].size, None,
+                    src, dest_dir, ext, opts, 1, frames[0].size, None, result,
                 )
                 if (opts.skip_existing and dst.exists()
                         and not (in_place and _same_resolved_path(dst, src))):
@@ -6560,7 +6598,7 @@ def _convert_file_vips(
         else:
             dest_dir = _structured_output_dir(src, output_dir, preserve_structure, base_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
-        stem = prefix + src.stem + suffix
+        stem = _file_stem(src, prefix, suffix)
         out_path = dest_dir / (stem + ext)
 
         same_output_as_source = in_place and _same_resolved_path(out_path, src)
@@ -6955,26 +6993,14 @@ def convert_file(
         # Output filename — template language wins; prefix/suffix is the
         # backward-compat path when name_template is None.
         if name_template:
-            applied = _apply_output_template(
-                name_template, src, base_dir, img.size[0], img.size[1],
-                fmt, ext, seq,
-            )
-            cand = Path(applied)
-            if cand.is_absolute():
-                result.warnings.append("template: absolute paths rejected for safety")
-                cand = Path(cand.name)
-            out_path = dest_dir / cand
-            if not out_path.resolve().is_relative_to(dest_dir.resolve()):
-                result.warnings.append("template: path escapes output dir, flattened")
-                out_path = dest_dir / out_path.name
-            # If user's template forgot the extension, append it.
-            if out_path.suffix.lower() != ext.lower():
-                out_path = out_path.with_suffix(ext)
+            out_path, notes = _path_from_template(
+                opts, src, dest_dir, img.size, result.format, ext, seq)
+            result.warnings.extend(notes)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             stem = out_path.stem
         else:
             dest_dir.mkdir(parents=True, exist_ok=True)
-            stem = prefix + src.stem + suffix
+            stem = _file_stem(src, prefix, suffix)
             out_path = dest_dir / (stem + ext)
 
         # Skip if output already exists
@@ -19732,7 +19758,8 @@ class _Transcript(io.TextIOBase):
         return len(text)
 
     def flush(self) -> None:
-        if self.stream is not None:
+        # Python flushes once more when this object goes away.
+        if self.stream is not None and not self.stream.closed:
             self.stream.flush()
 
 

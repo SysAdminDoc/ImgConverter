@@ -84,6 +84,8 @@ All notable changes to ImgConverter will be documented in this file.
 - JPEG XL works at quality 100. It always failed before, and now it's lossless.
 - Padding a photo to a canvas keeps half-transparent edges as they were.
 - JPEG XL files made from pictures without EXIF keep their caption and other XMP details when ExifTool is installed. ExifTool refused to write them, and every such file got a warning.
+- File name templates can't hide or mix up results anymore. `{date:%H:%M}` wrote the photo into an invisible part of an empty file, and `Scan 2026.01.05` lost its last part. Characters Windows doesn't allow become a hyphen, also in the prefix and suffix, and the extension is always added at the end.
+- `{fmt}` in a template gives the real format when you convert with Auto, and `{rel_dir}/{stem}` no longer warns about files right in the source folder.
 
 ## [v3.9.3] — 2026-08-12
 
