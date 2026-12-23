@@ -1,0 +1,622 @@
+"""An in-place run must never lose a picture, whatever goes wrong around it."""
+import json
+import multiprocessing
+import os
+import struct
+import subprocess
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from pathlib import Path
+
+import pillow_heif
+import pytest
+from PIL import Image
+
+import imgconverter
+from imgconverter import (
+    ConvertOptions,
+    _build_parser,
+    _convert_animated_or_sequence,
+    _run_cli,
+    convert_file,
+    count_frames,
+)
+from tests.conftest import fake_trash_in
+
+
+def _color(number: int) -> tuple[int, int, int]:
+    return (number * 2, 255 - number * 2, (number * 37) % 256)
+
+
+def _colliding_sources(folder: Path) -> dict[int, Path]:
+    """120 images whose outputs all want one of 40 names. Each has its own color."""
+    folder.mkdir(parents=True, exist_ok=True)
+    sources = {}
+    for number in range(120):
+        ext = (".bmp", ".png", ".tiff")[number % 3]
+        path = folder / f"photo{number // 3:02d}{ext}"
+        Image.new("RGB", (24, 16), _color(number)).save(path)
+        sources[number] = path
+    return sources
+
+
+def _colors_in(paths) -> set[int]:
+    """Match decoded outputs back to the image numbers they came from."""
+    found = set()
+    for path in paths:
+        with Image.open(path) as img:
+            pixel = img.convert("RGB").getpixel((5, 5))
+        number = min(range(120), key=lambda n: sum(abs(a - b) for a, b in zip(pixel, _color(n))))
+        assert sum(abs(a - b) for a, b in zip(pixel, _color(number))) < 8, path
+        found.add(number)
+    return found
+
+
+def _naming_options(in_place: bool) -> ConvertOptions:
+    # ExifTool starts a process per file and has no say in names.
+    return ConvertOptions(fmt="jpeg", in_place=in_place, use_exiftool=False)
+
+
+def _convert_in_child(job):
+    src, out, in_place, trash = job
+    imgconverter._move_to_trash = fake_trash_in(Path(trash))
+    imgconverter.FFPROBE_PATH = None
+    return convert_file(src, out, opts=_naming_options(in_place))
+
+
+@pytest.mark.parametrize("in_place", [True, False], ids=["in-place", "to-folder"])
+@pytest.mark.parametrize("pool", ["threads", "processes"])
+def test_parallel_workers_never_share_an_output_name(
+        tmp_path, monkeypatch, fake_trash, in_place, pool):
+    monkeypatch.setattr(imgconverter, "FFPROBE_PATH", None)
+    folder = tmp_path / "in"
+    sources = _colliding_sources(folder)
+    out = folder if in_place else tmp_path / "out"
+    if pool == "threads":
+        opts = _naming_options(in_place)
+        with ThreadPoolExecutor(8) as executor:
+            results = list(executor.map(lambda s: convert_file(s, out, opts=opts), sources.values()))
+    else:
+        jobs = [(s, out, in_place, fake_trash) for s in sources.values()]
+        with ProcessPoolExecutor(3) as executor:
+            results = list(executor.map(_convert_in_child, jobs))
+
+    assert [r.error for r in results if not r.success] == []
+    outputs = {r.dst for r in results}
+    assert len(outputs) == 120
+    assert _colors_in(outputs) == set(range(120))
+    left_behind = [p.name for p in out.iterdir() if p not in outputs]
+    assert left_behind == []
+    survivors = [s for s in sources.values() if s.exists()]
+    assert len(survivors) == (0 if in_place else 120)
+
+
+def _three_page_tiff(path: Path):
+    pages = [Image.new("RGB", (20, 20), c) for c in ("red", "green", "blue")]
+    pages[0].save(path, save_all=True, append_images=pages[1:])
+
+
+def _heic_burst(path: Path):
+    heif = pillow_heif.HeifFile()
+    for color in ("red", "green", "blue", "white"):
+        heif.add_from_pillow(Image.new("RGB", (64, 64), color))
+    heif.save(path, quality=90)
+
+
+def _animated_gif(path: Path):
+    frames = [Image.new("RGB", (20, 20), c) for c in ("red", "green")]
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=50)
+
+
+def _two_image_mpo(path: Path):
+    frames = [Image.new("RGB", (40, 30), c) for c in ("red", "green")]
+    frames[0].save(path, "MPO", save_all=True, append_images=frames[1:])
+
+
+@pytest.mark.parametrize("name, make, frames, fmt", [
+    ("scan.tiff", _three_page_tiff, 3, "png"),
+    ("burst.heic", _heic_burst, 4, "jpeg"),
+    ("clip.gif", _animated_gif, 2, "webp"),
+    ("stereo.jpg", _two_image_mpo, 2, "png"),
+])
+def test_source_with_unwritten_frames_is_kept(tmp_path, name, make, frames, fmt):
+    src = tmp_path / name
+    make(src)
+    before = src.read_bytes()
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt=fmt, in_place=True))
+    assert result.success, result.error
+    assert src.read_bytes() == before
+    assert not result.src_deleted
+    assert f"kept original: 1 of {frames} frames written" in result.warnings
+
+
+def test_same_name_output_with_unwritten_frames_gets_a_number(tmp_path):
+    src = tmp_path / "scan.tiff"
+    _three_page_tiff(src)
+    before = src.read_bytes()
+    result = convert_file(
+        src, tmp_path,
+        opts=ConvertOptions(fmt="tiff", in_place=True, tiff_compression="lzw", grayscale=True),
+    )
+    assert result.success, result.error
+    assert src.read_bytes() == before
+    assert result.dst == tmp_path / "scan_1.tiff"
+
+
+def _relabel_second_mpo_image(path: Path, kind: int):
+    """Write ``kind`` into the MPO index entry of the second picture."""
+    with Image.open(path) as img:
+        entry = img.mpinfo[0xB002][1]
+    data = path.read_bytes()
+    for order in "<>":
+        place = struct.pack(order + "LL", entry["Size"], entry["DataOffset"])
+        if place in data:
+            at = data.index(place) - 4
+            path.write_bytes(data[:at] + struct.pack(order + "L", kind) + data[at + 4:])
+            return
+    pytest.fail("MPO index entry not found")
+
+
+def test_camera_previews_do_not_count_as_pictures(tmp_path, fake_trash):
+    """Sony and others append a small preview as a second MPO image."""
+    src = tmp_path / "camera.jpg"
+    _two_image_mpo(src)
+    assert count_frames(src) == 2
+    _relabel_second_mpo_image(src, 0x010002)  # "Large Thumbnail (Full HD)"
+    assert count_frames(src) == 1
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="png", in_place=True))
+    assert result.success, result.error
+    assert result.src_deleted and not src.exists()
+
+
+def test_an_hdr_gain_map_does_not_count_as_a_picture(tmp_path):
+    """Phones store the HDR brightness map as a second image in the JPEG."""
+    marker = b'<x:xmpmeta xmlns:HDRGainMap="http://ns.apple.com/HDRGainMap/1.0/"/>'
+    for name, xmp, pictures in (("hdr.jpg", marker, 1), ("two.jpg", b"<x:xmpmeta/>", 2)):
+        src = tmp_path / name
+        photo, second = (Image.new("RGB", (400, 300), c) for c in ("red", "gray"))
+        second.encoderinfo = {"xmp": xmp}
+        photo.save(src, "MPO", save_all=True, append_images=[second])
+        assert xmp in src.read_bytes()
+        assert count_frames(src) == pictures
+
+
+def test_frames_all_in_place_retires_source_only_when_every_page_is_new(tmp_path, fake_trash):
+    src = tmp_path / "scan.tiff"
+    _three_page_tiff(src)
+    opts = ConvertOptions(fmt="png", in_place=True)
+    result = _convert_animated_or_sequence(src, tmp_path / "unused", "png", True, opts=opts)
+    assert result.success, result.error
+    assert result.src_deleted and not src.exists()
+    assert len(list(fake_trash.iterdir())) == 1
+    assert sorted(p.name for p in tmp_path.glob("*.png")) == [
+        "scan.001.png", "scan.002.png", "scan.003.png",
+    ]
+    assert not (tmp_path / "unused").exists()
+
+    _three_page_tiff(src)
+    again = _convert_animated_or_sequence(
+        src, tmp_path, "png", True,
+        opts=ConvertOptions(fmt="png", in_place=True, skip_existing=True),
+    )
+    assert src.exists() and not again.src_deleted
+
+
+def test_exported_pages_never_overwrite_or_mix_with_other_files(tmp_path):
+    src = tmp_path / "scan.tiff"
+    _three_page_tiff(src)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "scan.002.png").write_bytes(b"someone else's file")
+    result = _convert_animated_or_sequence(src, out, "png", True, opts=ConvertOptions(fmt="png"))
+    assert result.success, result.error
+    assert (out / "scan.002.png").read_bytes() == b"someone else's file"
+    assert sorted(p.name for p in out.iterdir()) == [
+        "scan.002.png", "scan_1.001.png", "scan_1.002.png", "scan_1.003.png",
+    ]
+
+
+def test_animated_save_over_its_own_source_keeps_the_original_recoverable(tmp_path, fake_trash):
+    src = tmp_path / "clip.webp"
+    frames = [Image.new("RGB", (20, 20), c) for c in ("red", "green")]
+    frames[0].save(src, save_all=True, append_images=frames[1:], duration=50)
+    before = src.read_bytes()
+    opts = ConvertOptions(fmt="webp", in_place=True, resize_mode="scale", resize_value=50)
+    result = _convert_animated_or_sequence(src, tmp_path, "webp", False, opts=opts)
+    assert result.success, result.error
+    assert result.dst == src
+    with Image.open(src) as img:
+        assert (img.size, img.n_frames) == ((10, 10), 2)
+    assert [p.read_bytes() for p in fake_trash.iterdir()] == [before]
+
+
+def test_failed_replace_leaves_the_original_alone(tmp_path, monkeypatch, fake_trash, rgb_image):
+    src = tmp_path / "photo.jpg"
+    rgb_image.save(src, quality=90)
+    before = src.read_bytes()
+
+    def disk_full(_old, _new):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(imgconverter.os, "replace", disk_full)
+    result = convert_file(
+        src, tmp_path,
+        opts=ConvertOptions(fmt="jpeg", in_place=True, sepia=True, use_exiftool=False),
+    )
+    assert not result.success
+    assert src.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["photo.jpg"]
+    assert list(fake_trash.iterdir()) == []
+
+
+def test_a_replaced_source_never_loses_its_name(tmp_path, monkeypatch, fake_trash, rgb_image):
+    """A crash or a second worker must find a complete photo.jpg at every step."""
+    src = tmp_path / "photo.jpg"
+    rgb_image.save(src, quality=90)
+    before = src.read_bytes()
+    steps = []
+
+    def watched(module, name):
+        real = getattr(module, name)
+
+        def step(*args):
+            result = real(*args)
+            steps.append(name)
+            with Image.open(src) as img:
+                img.load()
+            return result
+        monkeypatch.setattr(module, name, step)
+
+    watched(imgconverter, "_move_to_trash")
+    watched(imgconverter.os, "replace")
+    result = convert_file(
+        src, tmp_path,
+        opts=ConvertOptions(fmt="jpeg", in_place=True, sepia=True, use_exiftool=False),
+    )
+    assert result.success, result.error
+    assert steps == ["_move_to_trash", "replace"]
+    assert result.dst == src and result.src_replaced
+    assert result.src_trash_path.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["photo.jpg"]
+
+
+def test_a_read_only_source_can_be_replaced(tmp_path, rgb_image):
+    src = tmp_path / "photo.jpg"
+    rgb_image.save(src, quality=90)
+    src.chmod(0o444)
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="jpeg", in_place=True, sepia=True))
+    assert result.success, result.error
+    assert result.dst == src and result.src_replaced
+    assert not os.access(result.src_trash_path, os.W_OK)
+    result.src_trash_path.chmod(0o644)
+
+
+def _die_while_publishing(src: Path, out: Path):
+    """Run one conversion that stops dead at the first step on a finished file."""
+    for name in ("rename", "replace", "link"):
+        real = getattr(os, name)
+
+        def step(old, new, *args, _real=real, **kwargs):
+            if imgconverter.TEMP_MARKER in str(old):
+                os._exit(9)
+            return _real(old, new, *args, **kwargs)
+        setattr(os, name, step)
+    convert_file(src, out, opts=ConvertOptions(fmt="jpeg", use_exiftool=False))
+    os._exit(0)
+
+
+def test_a_crash_never_leaves_an_empty_file_under_a_real_name(tmp_path, rgb_image):
+    src = tmp_path / "photo.bmp"
+    rgb_image.save(src)
+    child = multiprocessing.get_context("spawn").Process(
+        target=_die_while_publishing, args=(src, tmp_path / "out"),
+    )
+    child.start()
+    child.join(120)
+    assert child.exitcode == 9
+    left = list((tmp_path / "out").iterdir())
+    assert left and all(imgconverter._is_temp_output(path) for path in left)
+
+
+def _permissions(path: Path):
+    if os.name != "nt":
+        return path.stat().st_mode
+    listing = subprocess.run(["icacls", path.name], cwd=path.parent, capture_output=True, text=True)
+    return listing.stdout.replace(path.name, " " * len(path.name))
+
+
+def test_outputs_get_the_permissions_of_a_normal_new_file(tmp_path, rgb_image):
+    src = tmp_path / "scan.tiff"
+    _three_page_tiff(src)
+    out = tmp_path / "out"
+    out.mkdir()
+    normal = out / "scan.000.png"
+    normal.write_bytes(b"made the usual way")
+    pages = _convert_animated_or_sequence(src, out, "png", True, opts=ConvertOptions(fmt="png"))
+    assert pages.success, pages.error
+    single = convert_file(src, out, opts=ConvertOptions(fmt="png"))
+    assert _permissions(out / "scan.002.png") == _permissions(normal)
+    single.dst.rename(out / "scan.999.png")
+    assert _permissions(out / "scan.999.png") == _permissions(normal)
+
+
+def test_source_edited_after_the_output_was_published_is_kept(tmp_path, monkeypatch, rgb_image):
+    src = tmp_path / "photo.bmp"
+    rgb_image.save(src)
+
+    def edit(*_args, **_kwargs):
+        with src.open("ab") as fp:
+            fp.write(b"edited")
+
+    monkeypatch.setattr(imgconverter, "_run_sidecar_hooks", edit)
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="jpeg", in_place=True))
+    assert result.success, result.error
+    assert src.exists() and "changed during" in result.src_kept_reason
+
+
+def test_a_cut_off_animation_is_never_published(tmp_path, monkeypatch):
+    src = tmp_path / "clip.gif"
+    frames = [Image.effect_noise((64, 64), 50 + n).convert("RGB") for n in range(4)]
+    frames[0].save(src, save_all=True, append_images=frames[1:], duration=50)
+    real_save = Image.Image.save
+
+    def cut_short(self, fp, fmt=None, **kwargs):
+        real_save(self, fp, fmt, **kwargs)
+        data = Path(fp).read_bytes()
+        Path(fp).write_bytes(data[:len(data) * 2 // 3])
+
+    monkeypatch.setattr(Image.Image, "save", cut_short)
+    result = _convert_animated_or_sequence(
+        src, tmp_path, "png", False, opts=ConvertOptions(fmt="png", in_place=True),
+    )
+    assert not result.success and "validation failed" in result.error
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["clip.gif"]
+
+
+def test_an_animation_that_lost_frames_keeps_its_source(tmp_path, monkeypatch):
+    src = tmp_path / "clip.gif"
+    # The first two turn into the same gray, so an encoder may merge them.
+    frames = [Image.new("RGB", (20, 20), c) for c in ((255, 0, 0), (0, 130, 0), "blue", "white")]
+    frames[0].save(src, save_all=True, append_images=frames[1:], duration=50)
+    assert count_frames(src) == 4
+    opts = ConvertOptions(fmt="png", in_place=True, grayscale=True)
+    real_save = Image.Image.save
+
+    def drop_last(self, fp, fmt=None, **kwargs):
+        kwargs["append_images"] = kwargs["append_images"][:-1]
+        kwargs["duration"] = kwargs["duration"][:-1]
+        real_save(self, fp, fmt, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Image.Image, "save", drop_last)
+        short = _convert_animated_or_sequence(src, tmp_path, "png", False, opts=opts)
+    assert short.success and src.exists()
+    assert short.src_kept_reason == "2 of 4 frames written"
+    whole = _convert_animated_or_sequence(src, tmp_path, "png", False, opts=opts)
+    assert whole.success and whole.src_deleted, whole.src_kept_reason
+    assert count_frames(whole.dst) == 3
+
+
+def test_a_plugin_output_nobody_can_open_keeps_the_source(tmp_path, monkeypatch, rgb_image):
+    class Encoder:
+        fmt, extension = "demoout", ".demoout"
+
+        def save(self, img, path, _options):
+            Path(path).write_bytes(b"not a picture")
+
+    monkeypatch.setitem(imgconverter.PLUGIN_ENCODERS, "demoout", Encoder())
+    src = tmp_path / "photo.png"
+    rgb_image.save(src)
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="demoout", in_place=True))
+    assert result.success, result.error
+    assert src.exists() and "couldn't be checked" in result.src_kept_reason
+
+
+def test_an_icon_with_several_sizes_is_kept(tmp_path, rgb_image):
+    src = tmp_path / "app.ico"
+    rgb_image.resize((64, 64)).save(src, sizes=[(16, 16), (32, 32), (64, 64)])
+    kept = convert_file(src, tmp_path, opts=ConvertOptions(fmt="png", in_place=True))
+    assert kept.success and src.exists()
+    assert kept.src_kept_reason == "1 of 3 icon sizes written"
+
+    rgb_image.resize((32, 32)).save(src, sizes=[(32, 32)])
+    single = convert_file(src, tmp_path, opts=ConvertOptions(fmt="png", in_place=True))
+    assert single.success and single.src_deleted
+
+
+@pytest.mark.parametrize("name, fmt", [("photo.jpg", "jpeg"), ("photo.bmp", "jpeg")],
+                         ids=["same-name", "new-name"])
+def test_source_that_cannot_be_recycled_is_kept_and_reported(
+        tmp_path, monkeypatch, rgb_image, name, fmt):
+    src = tmp_path / name
+    rgb_image.save(src)
+    before = src.read_bytes()
+    monkeypatch.setattr(imgconverter, "_move_to_trash", lambda _path: (False, None))
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt=fmt, in_place=True, sepia=True))
+    assert result.success, result.error
+    assert src.read_bytes() == before
+    assert result.dst != src and result.dst.exists()
+    assert not result.src_deleted and not result.src_replaced
+    assert "couldn't be moved" in result.src_kept_reason
+
+
+def test_source_edited_during_conversion_is_kept(tmp_path, monkeypatch, rgb_image):
+    src = tmp_path / "photo.bmp"
+    rgb_image.save(src)
+    real = imgconverter._verify_output
+
+    def edit_then_verify(path, expected):
+        with src.open("ab") as fp:
+            fp.write(b"edited")
+        return real(path, expected)
+
+    monkeypatch.setattr(imgconverter, "_verify_output", edit_then_verify)
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="jpeg", in_place=True))
+    assert result.success
+    assert src.exists() and "changed during" in result.src_kept_reason
+
+
+def test_truncated_encode_never_gets_a_name(tmp_path, monkeypatch, rgb_image):
+    """The header alone looks fine, so the check has to decode every pixel."""
+    src = tmp_path / "photo.bmp"
+    rgb_image.resize((400, 300)).save(src)
+    real_save = Image.Image.save
+
+    def cut_short(self, fp, fmt=None, **kwargs):
+        real_save(self, fp, fmt, **kwargs)
+        data = Path(fp).read_bytes()
+        Path(fp).write_bytes(data[:len(data) // 2])
+
+    monkeypatch.setattr(Image.Image, "save", cut_short)
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="jpeg", in_place=True))
+    assert not result.success
+    assert "validation failed" in result.error
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["photo.bmp"]
+
+
+@pytest.mark.parametrize("in_place", [True, False], ids=["in-place", "to-folder"])
+def test_recompress_never_overwrites_a_neighbor(tmp_path, monkeypatch, rgb_image, in_place):
+    src = tmp_path / "a.jpeg"
+    rgb_image.save(src, "JPEG", quality=95)
+    neighbor = tmp_path / "a.jpg"
+    neighbor.write_bytes(b"another photo")
+
+    def optimizer(source, target, *_strip):
+        target.write_bytes(source.read_bytes())
+        return True, "test tool"
+
+    monkeypatch.setattr(imgconverter, "_recompress_jpeg_lossless", optimizer)
+    result = convert_file(
+        src, tmp_path,
+        opts=ConvertOptions(fmt="jpeg", in_place=in_place, recompress_lossless=True),
+    )
+    assert result.success, result.error
+    assert neighbor.read_bytes() == b"another photo"
+    assert result.dst == tmp_path / "a_1.jpg"
+    assert src.exists() is not in_place
+
+
+def test_in_place_recompress_never_settles_for_a_lossy_copy(tmp_path, monkeypatch, rgb_image):
+    src = tmp_path / "a.jpg"
+    rgb_image.save(src, "JPEG", quality=95)
+    before = src.read_bytes()
+    monkeypatch.setattr(imgconverter, "JPEGOPTIM_PATH", None)
+    monkeypatch.setattr(imgconverter, "JPEGTRAN_PATH", None)
+    result = convert_file(
+        src, tmp_path, opts=ConvertOptions(fmt="jpeg", in_place=True, recompress_lossless=True),
+    )
+    assert result.skipped and not result.success
+    assert "lossless recompress didn't run" in result.src_kept_reason
+    assert src.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["a.jpg"]
+
+
+def test_recompress_steps_aside_when_the_image_is_edited(tmp_path, monkeypatch, rgb_image):
+    src = tmp_path / "a.jpg"
+    rgb_image.save(src, "JPEG", quality=95)
+    monkeypatch.setattr(
+        imgconverter, "_recompress_jpeg_lossless",
+        lambda *_args: pytest.fail("a resized image can't be recompressed losslessly"),
+    )
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(
+        fmt="jpeg", recompress_lossless=True, resize_mode="max_dim", resize_value=100,
+    ))
+    assert result.success, result.error
+    assert result.dimensions_out == (100, 75)
+
+
+@pytest.mark.skipif(not imgconverter.HAS_VIPS, reason="pyvips not installed")
+def test_libvips_path_has_the_same_protection(tmp_path, fake_trash, rgb_image):
+    opts = ConvertOptions(fmt="jpeg", in_place=True, preserve_metadata=False, backend="vips")
+    for name in ("a.png", "a.bmp"):
+        rgb_image.save(tmp_path / name)
+    results = [convert_file(tmp_path / name, tmp_path, opts=opts) for name in ("a.png", "a.bmp")]
+    assert [r.dst.name for r in results] == ["a.jpg", "a_1.jpg"]
+    assert all(r.src_deleted for r in results)
+
+    scan = tmp_path / "scan.tiff"
+    _three_page_tiff(scan)
+    kept = convert_file(scan, tmp_path, opts=opts)
+    assert kept.success and scan.exists()
+    assert kept.src_kept_reason == "1 of 3 frames written"
+
+
+@pytest.mark.skipif(not imgconverter.HAS_VIPS, reason="pyvips not installed")
+def test_libvips_refuses_a_cut_off_source(tmp_path, rgb_image):
+    opts = ConvertOptions(fmt="png", in_place=True, preserve_metadata=False, backend="vips")
+    src = tmp_path / "photo.jpg"
+    rgb_image.resize((800, 600)).save(src, quality=95)
+    data = src.read_bytes()
+    src.write_bytes(data[:len(data) // 2])
+    result = convert_file(src, tmp_path, opts=opts)
+    assert not result.success
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["photo.jpg"]
+
+
+@pytest.mark.skipif(not imgconverter.HAS_VIPS, reason="pyvips not installed")
+def test_libvips_turns_large_photos_and_lets_go_of_the_source(tmp_path, rgb_image):
+    opts = ConvertOptions(fmt="png", in_place=True, preserve_metadata=False, backend="vips")
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    for name in ("photo.jpg", "photo.webp"):
+        src = tmp_path / name
+        rgb_image.resize((2000, 1500)).save(src, exif=exif)
+        result = convert_file(src, tmp_path, opts=opts)
+        assert result.success, result.error
+        assert result.dimensions_out == (1500, 2000)
+        assert result.src_deleted, result.src_kept_reason
+
+
+def test_companion_files_never_overwrite_existing_ones(tmp_path, rgb_image):
+    src = tmp_path / "photo.bmp"
+    rgb_image.save(src)
+    (tmp_path / "photo.mov").write_bytes(b"live photo")
+    (tmp_path / "photo.xmp").write_bytes(b'<x:xmpmeta xmlns:x="adobe:ns:meta/"></x:xmpmeta>')
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "photo.mov").write_bytes(b"another video")
+    (out / "photo.png.xmp").write_bytes(b"edits made elsewhere")
+    result = convert_file(src, out, opts=ConvertOptions(fmt="png", emit_xmp_sidecar=True))
+    assert result.success, result.error
+    assert (out / "photo.mov").read_bytes() == b"another video"
+    assert (out / "photo.png.xmp").read_bytes() == b"edits made elsewhere"
+    assert sum("already exists" in w for w in result.warnings) == 2
+
+
+def test_unfinished_files_are_never_scanned(tmp_path, rgb_image):
+    temp = imgconverter._new_temp_output(tmp_path, ".jpg")
+    rgb_image.save(temp, "JPEG")
+    rgb_image.save(tmp_path / "real.jpg")
+    page = imgconverter._new_temp_folder(tmp_path) / "1.jpg"
+    rgb_image.save(page)
+    assert imgconverter._is_temp_output(page)
+    assert [p.name for p in imgconverter.scan_directory(tmp_path).files] == ["real.jpg"]
+
+
+def test_cli_lists_the_originals_it_kept(tmp_path, capsys):
+    _three_page_tiff(tmp_path / "scan.tiff")
+    args = _build_parser().parse_args([
+        "--input", str(tmp_path / "scan.tiff"), "--format", "png", "--in-place",
+        "--report", str(tmp_path / "report.json"),
+    ])
+    with pytest.raises(SystemExit) as stop:
+        _run_cli(args)
+    assert stop.value.code == 0
+    printed = capsys.readouterr().out
+    assert "Originals: 1 kept" in printed
+    assert "scan.tiff: 1 of 3 frames written" in printed
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert report["files"][0]["src_kept_reason"] == "1 of 3 frames written"
+
+
+def test_real_recycle_bin_round_trip(tmp_path, monkeypatch):
+    """One file goes through the system's own Recycle Bin and straight back."""
+    monkeypatch.undo()
+    src = tmp_path / "imgconverter-self-test.txt"
+    src.write_text("restore me", encoding="utf-8")
+    moved, trashed = imgconverter._move_to_trash(src)
+    if not moved:
+        pytest.skip("this system has no usable Recycle Bin")
+    assert not src.exists()
+    assert imgconverter._restore_from_trash(trashed, src)
+    assert src.read_text(encoding="utf-8") == "restore me"
+    assert not trashed.exists()

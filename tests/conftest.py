@@ -57,3 +57,36 @@ def isolated_batch_history(monkeypatch, tmp_path):
         return settings_class("ImgConverter", "ImgConverter")
 
     monkeypatch.setattr(imgconverter, "_app_settings", isolated_settings)
+
+
+def fake_trash_in(folder: Path):
+    """Return a stand-in for the Recycle Bin that keeps files in ``folder``."""
+    import itertools
+    import os
+
+    numbers = itertools.count(1)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def move(path):
+        path = Path(path)
+        while True:
+            target = folder / f"{os.getpid()}-{next(numbers)}-{path.name}"
+            if not target.exists():
+                break
+        try:
+            path.rename(target)
+        except OSError:
+            return False, None
+        return True, target
+
+    return move
+
+
+@pytest.fixture(autouse=True)
+def fake_trash(monkeypatch, tmp_path):
+    """Send in-place originals to a test folder, never the user's Recycle Bin."""
+    import imgconverter
+
+    folder = tmp_path / "fake-trash"
+    monkeypatch.setattr(imgconverter, "_move_to_trash", fake_trash_in(folder))
+    return folder

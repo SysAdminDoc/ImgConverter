@@ -2,6 +2,9 @@
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 
 def _release_gate_module():
@@ -57,3 +60,12 @@ def test_release_gate_cleans_only_generated_outputs_and_redacts_temp_paths(tmp_p
     assert gate._redact_temporary({"path": str(tmp_path)}, tmp_path) == {
         "path": "<temporary>"
     }
+
+
+def test_release_gate_needs_exiftool(tmp_path, monkeypatch):
+    gate = _release_gate_module()
+    monkeypatch.setattr(gate.shutil, "which", lambda _name: None)
+    args = SimpleNamespace(repo_root=tmp_path, output_dir=tmp_path / "release", timeout=60)
+    with pytest.raises(gate.GateError, match="ExifTool"):
+        gate._run_gate(args)
+    assert not (tmp_path / "release").exists()

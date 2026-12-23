@@ -207,6 +207,8 @@ def _smoke_environment(smoke_home: Path) -> dict[str, str]:
 
 
 def _run_gate(args: argparse.Namespace) -> Path:
+    if shutil.which("exiftool") is None:
+        raise GateError("ExifTool isn't on PATH, and the metadata tests need it")
     repo_root = Path(args.repo_root).expanduser().resolve()
     output_dir = Path(args.output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)

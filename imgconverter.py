@@ -12,9 +12,17 @@ import multiprocessing
 multiprocessing.freeze_support()
 
 import errno
+import re
+import secrets
+import stat
+import struct
 import sys, os, subprocess, importlib, platform, ctypes, argparse, shutil, tempfile, shlex, math
 from contextlib import contextmanager
 from pathlib import Path
+
+# numpy's math library reserves about 750 MB per process for threads this app
+# never uses, which adds up fast with --use-processes. Set before numpy loads.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 
 def _branding_icon_path() -> Path:
@@ -216,7 +224,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 
-from PIL import Image, ImageCms, ImageOps
+from PIL import Image, ImageCms, ImageOps, PngImagePlugin, TiffImagePlugin
 import pillow_heif
 from pillow_heif import register_heif_opener
 
@@ -287,6 +295,8 @@ HAS_EXIFTOOL = EXIFTOOL_PATH is not None
 HAS_VIPS = False
 try:
     import pyvips  # noqa: F401
+    # Its operation cache keeps source files open after a conversion.
+    pyvips.cache_set_max(0)
     HAS_VIPS = True
 except (ImportError, OSError):
     pyvips = None
@@ -299,19 +309,43 @@ VIPS_OUTPUT_EXTS = {
     "tiff": ".tiff",
     "jxl": ".jxl",
 }
+VIPS_SAVERS = {
+    "jpeg": "jpegsave",
+    "png": "pngsave",
+    "webp": "webpsave",
+    "avif": "heifsave",
+    "tiff": "tiffsave",
+    "jxl": "jxlsave",
+}
 
 
 def _vips_format_available(fmt: str) -> bool:
-    """Return whether the installed libvips build advertises a saver for fmt."""
-    if not HAS_VIPS:
+    """Return whether the installed libvips build has a saver for fmt."""
+    if not HAS_VIPS or fmt not in VIPS_SAVERS:
         return False
-    suffix = VIPS_OUTPUT_EXTS.get(fmt)
-    if not suffix:
-        return False
+    return pyvips.type_find("VipsForeignSave", VIPS_SAVERS[fmt]) != 0
+
+
+def _open_with_vips(src: Path):
+    """Open with libvips, or through Pillow for types libvips can't read (BMP, ICO)."""
+    def opened(access: str):
+        # Without fail_on a cut-off file turns gray where its data ends.
+        return pyvips.Image.new_from_file(str(src), access=access, fail_on="truncated")
+
     try:
-        return bool(pyvips.foreign_find_save(f"imgconverter-probe{suffix}"))
-    except Exception:
-        return False
+        image = opened("sequential")
+        if "orientation" in image.get_fields() and image.get("orientation") > 1:
+            # Turning a photo reads it out of order.
+            return opened("random")
+        return image
+    except pyvips.Error:
+        img, _meta = _open_image(src)
+        with img:
+            upright = ImageOps.exif_transpose(img)
+            pixels = upright.convert("RGBA" if has_transparency(upright) else "RGB")
+        return pyvips.Image.new_from_memory(
+            pixels.tobytes(), pixels.width, pixels.height, len(pixels.getbands()), "uchar",
+        ).copy(interpretation="srgb")
 
 
 def _vips_convert(src: Path, dst: Path, fmt: str, quality: int) -> tuple[bool, str]:
@@ -319,8 +353,11 @@ def _vips_convert(src: Path, dst: Path, fmt: str, quality: int) -> tuple[bool, s
     if not HAS_VIPS:
         return False, "pyvips not installed"
     try:
-        opts = {"access": "sequential"}
-        image = pyvips.Image.new_from_file(str(src), **opts)
+        # The save below drops all metadata, so bake in what the tags describe:
+        # which way is up, and what the color numbers mean.
+        image = _open_with_vips(src).autorot()
+        if "icc-profile-data" in image.get_fields():
+            image = image.icc_transform("srgb", embedded=True)
         save_args = {}
         if fmt == "jpeg":
             save_args["Q"] = quality
@@ -426,13 +463,148 @@ def _verify_c2pa_sdk(path: Path) -> dict[str, object] | None:
                 _diag_log(f"c2pa reader close failed: {close_error}", level="WARNING")
 
 
+def _run_tool(command, *, timeout=None, stdin_text: str | None = None, cwd=None):
+    """Run a helper program: no console window, no inherited stdin, UTF-8 output.
+
+    Pass ``cwd`` and bare file names to tools that can't read Unicode paths on
+    Windows (jpegoptim, jpegtran, pngquant).
+    """
+    stdin = {"stdin": subprocess.DEVNULL} if stdin_text is None else {"input": stdin_text}
+    return subprocess.run(
+        [str(part) for part in command],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, cwd=None if cwd is None else str(cwd),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **stdin,
+    )
+
+
+def _exiftool_line(argument: str) -> str:
+    """One line of an ExifTool argument file. Line breaks need its C-string form."""
+    if "\n" not in argument and "\r" not in argument:
+        return argument
+    escaped = argument.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+    return "#[CSTR]" + escaped
+
+
+class _ExifTool:
+    """A running ExifTool that answers one request at a time.
+
+    Starting ExifTool takes about 100 times longer than one request. Arguments go
+    in as UTF-8 on stdin, because on a Windows command line it sees "?" for every
+    character outside the system code page. It ends by itself when stdin closes,
+    so nothing is left behind if this app stops or crashes.
+    """
+
+    def __init__(self):
+        self.answered = 0
+        self.process = subprocess.Popen(
+            [EXIFTOOL_PATH, "-stay_open", "True", "-@", "-",
+             "-common_args", "-charset", "filename=UTF8"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            # Its working folder can't be deleted while it runs.
+            cwd=os.path.dirname(EXIFTOOL_PATH) or None,
+        )
+
+    def ask(self, arguments, timeout: float) -> subprocess.CompletedProcess:
+        number = self.answered + 1
+        lines = [*map(str, arguments), "-echo4", f"{{done{number}:${{status}}}}", f"-execute{number}"]
+        timed_out = threading.Event()
+
+        def give_up():
+            timed_out.set()
+            self.process.kill()
+
+        timer = threading.Timer(timeout, give_up)
+        timer.daemon = True
+        timer.start()
+        try:
+            self.process.stdin.write(
+                "".join(_exiftool_line(line) + "\n" for line in lines).encode("utf-8", "replace"))
+            self.process.stdin.flush()
+            output, _ = self._read_until(self.process.stdout, f"{{ready{number}}}")
+            errors, end = self._read_until(self.process.stderr, f"{{done{number}:")
+        except OSError as exc:
+            if timed_out.is_set():
+                raise subprocess.TimeoutExpired("exiftool", timeout) from exc
+            raise
+        finally:
+            timer.cancel()
+        self.answered = number
+        status = end.rstrip("}")
+        # ExifTool before 12.10 doesn't fill in the status.
+        code = int(status) if status.isdigit() else int("Error" in errors)
+        return subprocess.CompletedProcess(list(arguments), code, output, errors)
+
+    @staticmethod
+    def _read_until(stream, marker: str) -> tuple[str, str]:
+        lines = []
+        for raw in iter(stream.readline, b""):
+            line = raw.decode("utf-8", "replace")
+            before, found, after = line.partition(marker)
+            lines.append(before if found else line)
+            if found:
+                return "".join(lines), after.strip()
+        raise OSError("ExifTool stopped unexpectedly")
+
+    def close(self) -> None:
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+
+EXIFTOOL_IDLE_SECONDS = 20
+_exiftool_idle: list[_ExifTool] = []
+_exiftool_lock = threading.Lock()
+_exiftool_timer: threading.Timer | None = None
+
+
+def _close_idle_exiftool() -> None:
+    with _exiftool_lock:
+        sessions = list(_exiftool_idle)
+        _exiftool_idle.clear()
+    for session in sessions:
+        session.close()
+
+
+def _run_exiftool(arguments, *, timeout: float = 30) -> subprocess.CompletedProcess:
+    """Run one ExifTool command in a process that's kept for the next one."""
+    global _exiftool_timer
+    while True:
+        with _exiftool_lock:
+            session = _exiftool_idle.pop() if _exiftool_idle else None
+        reused = session is not None
+        session = session or _ExifTool()
+        try:
+            answer = session.ask(arguments, timeout)
+        except BaseException as exc:
+            session.close()
+            # One that died while it was idle says nothing about this request.
+            if reused and isinstance(exc, OSError):
+                continue
+            raise
+        break
+    with _exiftool_lock:
+        _exiftool_idle.append(session)
+        if _exiftool_timer is not None:
+            _exiftool_timer.cancel()
+        _exiftool_timer = threading.Timer(EXIFTOOL_IDLE_SECONDS, _close_idle_exiftool)
+        _exiftool_timer.daemon = True
+        _exiftool_timer.start()
+    return answer
+
+
 def _verify_c2pa_tool(path: Path) -> dict[str, object] | None:
     """Verify C2PA via c2patool subprocess (fallback when c2pa-python not installed)."""
     try:
-        proc = subprocess.run(
-            [C2PATOOL_PATH, str(path), "--detailed"],
-            capture_output=True, text=True, timeout=15,
-        )
+        proc = _run_tool([C2PATOOL_PATH, path, "--detailed"], timeout=15)
         if proc.returncode == 0:
             try:
                 manifest = json.loads(proc.stdout)
@@ -509,19 +681,15 @@ def _verify_quality(src: Path, dst: Path) -> str | None:
     """Return a one-line quality summary string, or None if no tool is available."""
     if BUTTERAUGLI_PATH:
         try:
-            pr = subprocess.run(
-                [BUTTERAUGLI_PATH, str(src), str(dst)],
-                capture_output=True, text=True, timeout=30,
-            )
+            pr = _run_tool([BUTTERAUGLI_PATH, src, dst], timeout=30)
             if pr.returncode == 0:
                 return f"butteraugli: {pr.stdout.strip().splitlines()[-1]}"
         except Exception as e:
             _quality_warning(f"butteraugli failed: {e}")
     if HAS_FQM:
         try:
-            pr = subprocess.run(
-                ["ffmpeg-quality-metrics", str(dst), str(src), "-m", "psnr", "ssim"],
-                capture_output=True, text=True, timeout=60,
+            pr = _run_tool(
+                ["ffmpeg-quality-metrics", dst, src, "-m", "psnr", "ssim"], timeout=60,
             )
             if pr.returncode == 0:
                 # ffmpeg-quality-metrics outputs JSON
@@ -1462,62 +1630,45 @@ PNGQUANT_PATH = shutil.which("pngquant")
 HAS_JPEG_RECOMPRESS = JPEGOPTIM_PATH is not None or JPEGTRAN_PATH is not None
 
 
-def _recompress_jpeg_lossless(src: Path, dst: Path, strip_metadata: bool) -> tuple[bool, str]:
+def _recompress_jpeg_lossless(
+    src: Path, dst: Path, strip_metadata: bool,
+    strip_fields: frozenset[str] = frozenset(),
+) -> tuple[bool, str]:
     """Run a pixel-preserving JPEG recompressor and publish only on success."""
-    work_path = None
-    jpegtran_path = None
-    try:
-        fd, work_name = tempfile.mkstemp(
-            prefix=f".{dst.name}.", suffix=dst.suffix, dir=str(dst.parent)
-        )
-        os.close(fd)
-        work_path = Path(work_name)
-        shutil.copy2(src, work_path)
-
-        if JPEGOPTIM_PATH:
-            cmd = [JPEGOPTIM_PATH, "--overwrite", "--quiet"]
-            if strip_metadata:
-                cmd.append("--strip-all")
-            cmd.append(str(work_path))
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            except subprocess.TimeoutExpired:
-                return False, "jpegoptim timed out"
-            if proc.returncode != 0:
-                return False, (proc.stderr or "jpegoptim failed").strip()
-            os.replace(str(work_path), str(dst))
-            work_path = None
-            return True, "jpegoptim"
-
-        if JPEGTRAN_PATH:
-            # jpegtran -copy all -optimize -outfile <tmp> <src>
-            fd, jpegtran_name = tempfile.mkstemp(
-                prefix=f".{dst.name}.", suffix=dst.suffix + ".jpegtran.tmp",
-                dir=str(dst.parent),
-            )
-            os.close(fd)
-            jpegtran_path = Path(jpegtran_name)
-            cmd = [JPEGTRAN_PATH, "-copy", "none" if strip_metadata else "all",
-                   "-optimize", "-outfile", str(jpegtran_path), str(work_path)]
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            except subprocess.TimeoutExpired:
-                return False, "jpegtran timed out"
-            if proc.returncode != 0:
-                return False, (proc.stderr or "jpegtran failed").strip()
-            os.replace(str(jpegtran_path), str(dst))
-            jpegtran_path = None
-            work_path = None
-            return True, "jpegtran"
-
+    if not (JPEGOPTIM_PATH or JPEGTRAN_PATH):
         return False, "no jpegoptim or jpegtran on PATH"
-    except OSError as e:
+    groups = frozenset({"all"}) if strip_metadata else strip_fields
+    work_path = _new_temp_output(dst.parent, dst.suffix)
+    optimized = None
+    try:
+        if groups:
+            work_path.write_bytes(_strip_jpeg_segments(src.read_bytes(), groups))
+        else:
+            shutil.copyfile(src, work_path)
+
+        # Bare names plus a working folder: these tools can't read Unicode paths.
+        if JPEGOPTIM_PATH:
+            tool, finished = "jpegoptim", work_path
+            command = [JPEGOPTIM_PATH, "--overwrite", "--quiet", work_path.name]
+        else:
+            tool = "jpegtran"
+            optimized = finished = _new_temp_output(dst.parent, f".jpegtran{dst.suffix}")
+            command = [JPEGTRAN_PATH, "-copy", "all", "-optimize",
+                       "-outfile", optimized.name, work_path.name]
+        try:
+            proc = _run_tool(command, timeout=60, cwd=dst.parent)
+        except subprocess.TimeoutExpired:
+            return False, f"{tool} timed out"
+        if proc.returncode != 0:
+            return False, (proc.stderr or f"{tool} failed").strip()
+        os.replace(finished, dst)
+        return True, tool
+    except (OSError, ValueError) as e:
         return False, f"recompress failed: {e}"
     finally:
-        if work_path is not None:
-            work_path.unlink(missing_ok=True)
-        if jpegtran_path is not None:
-            jpegtran_path.unlink(missing_ok=True)
+        work_path.unlink(missing_ok=True)
+        if optimized is not None:
+            optimized.unlink(missing_ok=True)
 
 
 # ── Metadata Operations (Part 1/2: stripping + ExifTool) ─────────────────────
@@ -1540,13 +1691,44 @@ DEVICE_EXIF_TAGS = {
     0x010F,  # Make
     0x0110,  # Model
     0x0131,  # Software
+    0x013C,  # HostComputer
+    0x927C,  # MakerNote (serial numbers, owner, unreadable without Make anyway)
+    0x9999,  # Xiaomi settings
+    0x9A00,  # Xiaomi model
+    0xA430,  # CameraOwnerName
     0xA431,  # BodySerialNumber
     0xA432,  # LensSpecification
     0xA433,  # LensMake
     0xA434,  # LensModel
     0xA435,  # LensSerialNumber
     0xC614,  # UniqueCameraModel (DNG)
+    0xC615,  # LocalizedCameraModel (DNG)
+    0xC62F,  # CameraSerialNumber (DNG)
 }
+# Whole metadata blocks that TIFF files keep as tags: XMP, IPTC, Photoshop, ICC.
+EMBEDDED_BLOCK_TAGS = {0x02BC, 0x83BB, 0x8649, 0x8773}
+# Tags that describe how a TIFF stores its pixels, meaningless in another file.
+TIFF_LAYOUT_TAGS = {
+    254, 255, 256, 257, 258, 259, 262, 266, 273, 277, 278, 279, 284, 288, 289,
+    292, 293, 297, 301, 317, 318, 319, 320, 322, 323, 324, 325, 330, 332, 334,
+    336, 338, 339, 340, 341, 347, 512, 513, 514, 515, 517, 518, 519, 520, 521,
+    529, 530, 531, 532,
+}
+# XMP property names, whatever their namespace prefix.
+XMP_STRIP = {
+    "gps": re.compile(
+        r"gps|latitude|longt?itude|altitude"
+        r"|^(city|state|country|countrycode|location|locationcreated|locationshown)$", re.I),
+    "device": re.compile(
+        r"serialnumber|firmware|^lens|^(software|softwareagent|creatortool|hostcomputer)$"
+        r"|^(unique|localized)?(camera|drone)?(make|model|modelname|ownername)$", re.I),
+}
+WGS84_NAMESPACE = "http://www.w3.org/2003/01/geo/wgs84_pos#"
+XMP_ORIENTATION = re.compile(
+    rb"""\s+tiff:Orientation\s*=\s*("[^"]*"|'[^']*')|<tiff:Orientation>[^<]*</tiff:Orientation>""")
+# What an encoder may still read from the image itself. Pillow falls back to
+# img.info for comments, profiles and EXIF, which put stripped data back.
+KEPT_IMAGE_INFO = ("transparency", "background", "duration", "loop", "default_image")
 
 
 def _strip_exif_fields(exif_bytes: bytes, groups: frozenset[str]) -> bytes | None:
@@ -1554,23 +1736,22 @@ def _strip_exif_fields(exif_bytes: bytes, groups: frozenset[str]) -> bytes | Non
     if not exif_bytes or not groups or "all" in groups:
         return exif_bytes
     try:
-        from PIL.Image import Exif
-        exif = Exif()
+        exif = Image.Exif()
         exif.load(exif_bytes)
-
+        unwanted = set(EMBEDDED_BLOCK_TAGS)
         if "gps" in groups:
-            # Deleting the GPS pointer directly is important: Pillow caches
-            # a decoded nested IFD, and mutating that cached mapping followed
-            # by deleting the pointer can make Pillow serialize the original
-            # GPS block again on older releases.
-            if 0x8825 in exif:
-                del exif[0x8825]
-
+            unwanted.add(0x8825)
         if "device" in groups:
-            for tag in DEVICE_EXIF_TAGS:
-                if tag in exif:
-                    del exif[tag]
-
+            unwanted |= DEVICE_EXIF_TAGS
+        # Remove the GPS pointer before anything reads that block: Pillow writes
+        # back every nested block it has already loaded.
+        for tag in unwanted:
+            if tag in exif:
+                del exif[tag]
+        # Serial numbers, lens and owner live one level down.
+        details = exif.get_ifd(0x8769)
+        for tag in unwanted:
+            details.pop(tag, None)
         return exif.tobytes()
     except Exception:
         # Never pass malformed EXIF through after the caller requested a
@@ -1579,40 +1760,414 @@ def _strip_exif_fields(exif_bytes: bytes, groups: frozenset[str]) -> bytes | Non
         return None
 
 
-def _run_exiftool_copy(src: Path, dst: Path,
-                       strip_groups: frozenset[str] | None = None) -> tuple[bool, str]:
-    """Copy metadata from src to dst using ExifTool, optionally excluding groups."""
+def _exif_from_image(img: Image.Image) -> bytes | None:
+    """The image's EXIF block. TIFF keeps these values as its own tags instead."""
+    if stored := img.info.get("exif"):
+        return stored
+    try:
+        exif = img.getexif()
+        for tag in TIFF_LAYOUT_TAGS | EMBEDDED_BLOCK_TAGS:
+            if tag in exif:
+                del exif[tag]
+        return exif.tobytes() if len(exif) else None
+    except Exception:
+        return None
+
+
+def _refresh_exif(exif_bytes: bytes) -> bytes:
+    """Match EXIF to the finished pixels: upright, and without the old thumbnail.
+
+    Edits in place instead of rebuilding, so camera maker notes keep the offsets
+    they rely on.
+    """
+    data = bytearray(exif_bytes)
+    base = 6 if data[:6] == b"Exif\0\0" else 0
+    order = {b"II": "<", b"MM": ">"}.get(bytes(data[base:base + 2]))
+    if order is None:
+        return exif_bytes
+    try:
+        (first,) = struct.unpack_from(order + "I", data, base + 4)
+        (count,) = struct.unpack_from(order + "H", data, base + first)
+        for index in range(count):
+            entry = base + first + 2 + 12 * index
+            if struct.unpack_from(order + "H", data, entry)[0] == 0x0112:
+                struct.pack_into(order + "HH", data, entry + 8, 1, 0)
+        link = base + first + 2 + 12 * count
+        (second,) = struct.unpack_from(order + "I", data, link)
+        if not second:
+            return bytes(data)
+        (count,) = struct.unpack_from(order + "H", data, base + second)
+        found = {}
+        for index in range(count):
+            entry = base + second + 2 + 12 * index
+            tag, kind, _length = struct.unpack_from(order + "HHI", data, entry)
+            found[tag] = struct.unpack_from(order + ("H" if kind == 3 else "I"), data, entry + 8)[0]
+        struct.pack_into(order + "I", data, link, 0)
+        start, size = found.get(0x0201), found.get(0x0202)
+        if start and size and base + start + size <= len(data):
+            data[base + start:base + start + size] = bytes(size)
+    except struct.error:
+        return exif_bytes
+    return bytes(data)
+
+
+def _strip_xmp_fields(xmp: bytes, groups: frozenset[str]) -> bytes | None:
+    """Remove the named groups from an XMP packet, or return None when it can't be read."""
+    from xml.dom import minidom
+
+    rules = [XMP_STRIP[group] for group in groups if group in XMP_STRIP]
+    if b"<!DOCTYPE" in xmp or b"<!ENTITY" in xmp:
+        return None
+    try:
+        root = minidom.parseString(xmp.strip(b"\0 \t\r\n")).documentElement
+    except Exception:
+        return None
+
+    def unwanted(node) -> bool:
+        if "gps" in groups and node.namespaceURI == WGS84_NAMESPACE:
+            return True
+        return any(rule.search(node.localName or "") for rule in rules)
+
+    pending = [root]
+    while pending:
+        element = pending.pop()
+        for index in reversed(range(element.attributes.length)):
+            attribute = element.attributes.item(index)
+            if attribute.prefix != "xmlns" and unwanted(attribute):
+                element.removeAttributeNode(attribute)
+        for child in list(element.childNodes):
+            if child.nodeType != child.ELEMENT_NODE:
+                continue
+            if unwanted(child):
+                element.removeChild(child)
+            else:
+                pending.append(child)
+    return (
+        '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+        + root.toxml() + '<?xpacket end="w"?>'
+    ).encode("utf-8")
+
+
+def _strip_jpeg_segments(data: bytes, groups: frozenset[str]) -> bytes:
+    """Remove metadata from a JPEG without decoding it.
+
+    Keeps the orientation, since the stored pixels stay as they are, and the
+    color profile, since colors would shift without it. Anything after the
+    picture (motion photo video, extra images) goes too.
+    """
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("not a JPEG file")
+    strip_all = "all" in groups
+    exif_header, xmp_header = b"Exif\0\0", b"http://ns.adobe.com/xap/1.0/\0"
+    head: list[bytes] = []
+    picture: list[bytes] = []
+    orientation = 1
+
+    def segment(marker: int, body: bytes) -> bytes:
+        return b"\xff" + bytes([marker]) + struct.pack(">H", len(body) + 2) + body
+
+    position = 2
+    while True:
+        while data[position:position + 2] == b"\xff\xff":
+            position += 1
+        if data[position:position + 1] != b"\xff" or position + 2 > len(data):
+            raise ValueError("damaged JPEG structure")
+        marker = data[position + 1]
+        if marker == 0xD9:
+            break
+        (length,) = struct.unpack_from(">H", data, position + 2)
+        end = position + 2 + length
+        if length < 2 or end > len(data):
+            raise ValueError("damaged JPEG structure")
+        body = data[position + 4:end]
+        if marker == 0xDA:
+            # Compressed data runs to the next real marker.
+            following = JPEG_NEXT_MARKER.search(data, end)
+            if following is None:
+                raise ValueError("JPEG ends too early")
+            picture.append(data[position:following.start()])
+            position = following.start()
+            continue
+        whole = data[position:end]
+        position = end
+        if marker == 0xE1 and body.startswith(exif_header):
+            exif = Image.Exif()
+            try:
+                exif.load(body)
+                orientation = int(exif.get(0x0112, 1))
+            except Exception:
+                orientation = 1
+            cleaned = None if strip_all else _strip_exif_fields(body, groups)
+            if cleaned and len(cleaned) < 65534:
+                head.append(segment(0xE1, cleaned))
+                orientation = 1
+        elif marker == 0xE1 and body.startswith(xmp_header) and not strip_all:
+            cleaned = _strip_xmp_fields(body[len(xmp_header):], groups)
+            if cleaned and len(cleaned) + len(xmp_header) < 65534:
+                head.append(segment(0xE1, xmp_header + cleaned))
+        elif marker == 0xE0 and body.startswith(b"JFIF\0") and len(body) >= 14:
+            head.append(segment(0xE0, body[:12] + b"\0\0"))
+        elif marker == 0xE2 and body.startswith(b"ICC_PROFILE\0"):
+            head.append(whole)
+        elif marker == 0xEE and body.startswith(b"Adobe"):
+            head.append(whole)
+        elif marker == 0xED and not strip_all:
+            # Photoshop block: captions and copyright, but also place names and
+            # sometimes a second copy of the EXIF and XMP.
+            if not JPEG_PHOTOSHOP_PRIVATE.search(body):
+                head.append(whole)
+        elif marker == 0xFE and not strip_all:
+            head.append(whole)
+        elif not (0xE0 <= marker <= 0xEF or marker == 0xFE):
+            picture.append(whole)
+    if 2 <= orientation <= 8:
+        head.insert(0, segment(0xE1, exif_header + b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03"
+                               b"\0\0\0\x01" + struct.pack(">HH", orientation, 0) + bytes(4)))
+    # JFIF has to come first.
+    head.sort(key=lambda item: item[1] != 0xE0)
+    return b"\xff\xd8" + b"".join(head) + b"".join(picture) + b"\xff\xd9"
+
+
+# After a scan: 0xFF followed by anything but a stuffed zero, a restart or fill.
+JPEG_NEXT_MARKER = re.compile(rb"\xff(?=[^\x00\xff\xd0-\xd7])")
+# IPTC place names, or embedded thumbnail, EXIF and XMP copies.
+JPEG_PHOTOSHOP_PRIVATE = re.compile(
+    rb"\x1c\x02[\x1a\x1b\x5a\x5c\x5f\x64\x65]|8BIM\x04[\x09\x0c\x22\x24]", re.S)
+
+
+def _forget_image_info(img: Image.Image) -> None:
+    img.info = {key: img.info[key] for key in KEPT_IMAGE_INFO if key in img.info}
+    img._exif = None
+
+
+def _output_metadata(
+    meta: dict, opts: "ConvertOptions", result: "ConvertResult", *, groups: frozenset[str],
+) -> dict:
+    """The metadata an output may carry. Everything that writes some starts here.
+
+    The color profile stays: whoever drops it has to convert the pixels first.
+    """
+    if "all" in groups:
+        return {key: meta[key] for key in ("icc_profile", "bit_depth") if key in meta}
+    kept = dict(meta)
+    if exif := kept.get("exif"):
+        cleaned = _strip_exif_fields(exif, groups) if groups else exif
+        if cleaned is None:
+            del kept["exif"]
+            result.warnings.append("metadata: selective EXIF strip failed; EXIF omitted")
+        else:
+            kept["exif"] = _refresh_exif(cleaned)
+            if groups:
+                result.warnings.append(
+                    f"metadata: selectively stripped {', '.join(sorted(groups))}"
+                )
+    if xmp := kept.get("xmp"):
+        if isinstance(xmp, str):
+            xmp = xmp.encode("utf-8")
+        # The pixels are upright, so a stored rotation would turn them again.
+        xmp = XMP_ORIENTATION.sub(b"", xmp)
+        cleaned = _strip_xmp_fields(xmp, groups) if groups else xmp
+        if cleaned is None:
+            del kept["xmp"]
+            result.warnings.append("metadata: the XMP block couldn't be cleaned, so it was left out")
+        else:
+            kept["xmp"] = cleaned
+    return kept
+
+
+def _metadata_save_args(fmt_pil: str, meta: dict) -> dict:
+    """Pillow arguments that embed ``meta`` in one format."""
+    arguments = {key: meta[key] for key in ("exif", "icc_profile") if meta.get(key)}
+    if meta.get("xmp"):
+        if fmt_pil in ("JPEG", "WEBP", "TIFF", "AVIF", "JXL"):
+            arguments["xmp"] = meta["xmp"]
+        elif fmt_pil == "PNG":
+            text = PngImagePlugin.PngInfo()
+            text.add_itxt("XML:com.adobe.xmp", meta["xmp"].decode("utf-8", "replace"))
+            arguments["pnginfo"] = text
+    return arguments
+
+
+def _append_tiff_blocks(path: Path, blocks: dict[int, dict]) -> None:
+    """Add EXIF and GPS blocks to a finished TIFF file.
+
+    They go to the end, followed by a new copy of the first directory that
+    points at them. The header changes last, so a failure leaves a valid file.
+    """
+    with open(path, "r+b") as fp:
+        header = fp.read(8)
+        order = {b"II": "<", b"MM": ">"}[header[:2]]
+        magic, directory = struct.unpack(f"{order}HL", header[2:])
+        if magic != 42:
+            raise ValueError("not a classic TIFF file")
+        fp.seek(directory)
+        (count,) = struct.unpack(f"{order}H", fp.read(2))
+        entries = {}
+        for _ in range(count):
+            entry = fp.read(12)
+            entries[struct.unpack(f"{order}H", entry[:2])[0]] = entry
+        next_directory = fp.read(4)
+
+        def end() -> int:
+            if fp.seek(0, os.SEEK_END) % 2:
+                fp.write(b"\0")
+            return fp.tell()
+
+        for tag, values in blocks.items():
+            block = TiffImagePlugin.ImageFileDirectory_v2(header, group=tag)
+            for key, value in values.items():
+                block[key] = value
+            offset = end()
+            fp.write(block.tobytes(offset))
+            entries[tag] = struct.pack(f"{order}HHLL", tag, 4, 1, offset)
+        directory = end()
+        fp.write(struct.pack(f"{order}H", len(entries)))
+        fp.write(b"".join(entries[tag] for tag in sorted(entries)) + next_directory)
+        fp.flush()
+        fp.seek(4)
+        fp.write(struct.pack(f"{order}L", directory))
+
+
+def _save_image(
+    img: Image.Image, path: Path, fmt_pil: str, arguments: dict, result: "ConvertResult",
+) -> None:
+    """``img.save``, but compressed TIFF files keep their EXIF and GPS blocks.
+
+    Pillow raises "Error setting from dictionary" when it has to write those
+    through libtiff, so they're added to the finished file instead.
+    """
+    blocks = {}
+    if fmt_pil == "TIFF" and arguments.get("compression") and arguments.get("exif"):
+        arguments = dict(arguments)
+        exif = Image.Exif()
+        exif.load(arguments.pop("exif"))
+        for tag in (0x8769, 0x8825):
+            if tag in exif:
+                blocks[tag] = dict(exif.get_ifd(tag))
+                del exif[tag]
+        if 0xA005 in blocks.get(0x8769, {}):
+            blocks[0x8769][0xA005] = dict(exif.get_ifd(0xA005))
+        if len(exif):
+            arguments["exif"] = exif.tobytes()
+    img.save(str(path), fmt_pil, **arguments)
+    if blocks:
+        try:
+            _append_tiff_blocks(path, blocks)
+        except (OSError, ValueError, KeyError, struct.error) as exc:
+            result.warnings.append(f"metadata: the camera and GPS details couldn't be added ({exc})")
+
+
+def _convert_profile(img: Image.Image, profile: bytes, target=None) -> Image.Image:
+    """Convert to ``target`` (sRGB by default), keeping transparency and gray."""
+    source = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+    space = source.profile.xcolor_space.strip()
+    alpha = img.convert("RGBA").getchannel("A") if has_transparency(img) else None
+    mode = {"RGB": "RGB", "GRAY": "L", "CMYK": "CMYK", "Lab": "LAB"}.get(space)
+    if mode is None:
+        raise ValueError(f"unsupported color profile type {space}")
+    converted = ImageCms.profileToProfile(
+        img if img.mode == mode else img.convert(mode),
+        source, target or ImageCms.createProfile("sRGB"), outputMode="RGB",
+    )
+    if space == "GRAY" and target is None:
+        converted = converted.convert("L")
+    if alpha is not None:
+        converted.putalpha(alpha)
+    return converted
+
+
+def _drop_profile(img: Image.Image, meta: dict, result: "ConvertResult") -> Image.Image:
+    """Take the color profile off an image without changing how it looks."""
+    profile = meta.pop("icc_profile", None)
+    if not profile or img.mode not in ("RGB", "RGBA", "P", "PA", "L", "LA", "CMYK", "LAB"):
+        return img
+    try:
+        description = ImageCms.getProfileDescription(ImageCms.ImageCmsProfile(io.BytesIO(profile)))
+        if description.strip().startswith("sRGB"):
+            return img
+        return _convert_profile(img, profile)
+    except Exception as e:
+        result.warnings.append(f"color profile couldn't be read, so colors may shift: {e}")
+        return img
+
+
+# Never copied: the encoder already wrote the right color profile, and stored
+# previews show the picture as it was before any edit.
+EXIFTOOL_NEVER_COPY = (
+    "--ICC_Profile:all", "--IFD1:all", "--ThumbnailImage", "--ThumbnailTIFF",
+    "--PhotoshopThumbnail", "--XMP-xmp:Thumbnails", "--PreviewImage",
+    "--PreviewTIFF", "--JpgFromRaw", "--JpgFromRaw2", "--OtherImage",
+)
+EXIFTOOL_STRIP = {
+    "gps": (
+        "--GPS:all", "--*GPS*", "--*Latitude*", "--*Longitude*", "--*Altitude*",
+        "--IPTC:City", "--IPTC:Sub-location", "--IPTC:Province-State",
+        "--IPTC:Country-Primary*", "--IPTC:ContentLocation*",
+    ),
+    "device": (
+        "--MakerNotes:all", "--MakerNote*", "--Make", "--Model", "--Software", "--HostComputer",
+        "--*SerialNumber*", "--Lens*", "--CameraOwnerName", "--OwnerName",
+        "--CameraLabel", "--UniqueCameraModel", "--LocalizedCameraModel",
+        "--XiaomiSettings", "--XiaomiModel", "--OriginatingProgram", "--ProgramVersion",
+    ),
+}
+
+
+@contextmanager
+def _exiftool_source(src: Path):
+    """Yield a path ExifTool's -tagsFromFile reads as written.
+
+    It expands %d, %f and similar codes there and has no way to escape them, so
+    a photo such as "100%free.jpg" is read through a copy with a plain name.
+    """
+    src = Path(os.path.abspath(src))
+    if "%" not in str(src):
+        yield src
+        return
+    with tempfile.TemporaryDirectory(prefix="imgconverter-") as folder:
+        copy = Path(folder) / f"source{src.suffix}"
+        shutil.copyfile(src, copy)
+        yield copy
+
+
+def _run_exiftool_copy(
+    src: Path, dst: Path, strip_groups: frozenset[str] | None = None,
+    *, copy: bool = True, dpi: tuple[int, int] | None = None, changes=(),
+) -> tuple[bool, str]:
+    """Copy metadata from src into dst, then apply ``changes`` (ExifTool arguments).
+
+    The untouched file stays beside dst as "<name>_original" so the caller can
+    go back to it when the result doesn't decode.
+    """
     if not HAS_EXIFTOOL:
         return False, "exiftool not installed"
+    groups = strip_groups or frozenset()
+    if "all" in groups:
+        return False, "strip-all: skipping exiftool copy"
     try:
-        cmd = [EXIFTOOL_PATH, "-overwrite_original", "-P",
-               "-tagsfromfile", str(src)]
-
-        groups = strip_groups or frozenset()
-        if "all" in groups:
-            return False, "strip-all: skipping exiftool copy"
-
-        cmd.extend(["-all:all", "-unsafe", "-icc_profile", "-IFD0:Orientation=1"])
-
-        if "gps" in groups:
-            cmd.append("-gps:all=")
-            cmd.append("-GPSLatitude=")
-            cmd.append("-GPSLongitude=")
-            cmd.append("-GPSAltitude=")
-            cmd.append("-GPSPosition=")
-        if "device" in groups:
-            cmd.append("-Make=")
-            cmd.append("-Model=")
-            cmd.append("-Software=")
-            cmd.append("-SerialNumber=")
-            cmd.append("-BodySerialNumber=")
-            cmd.append("-LensSerialNumber=")
-            cmd.append("-LensMake=")
-            cmd.append("-LensModel=")
-            cmd.append("-InternalSerialNumber=")
-
-        cmd.append(str(dst))
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        with _exiftool_source(src) as readable:
+            arguments = ["-P"]
+            if copy:
+                arguments += ["-tagsFromFile", readable, "-all:all", *EXIFTOOL_NEVER_COPY]
+                for group in sorted(groups):
+                    arguments += EXIFTOOL_STRIP.get(group, ())
+                if groups:
+                    # The encoder wrote the cleaned XMP. The source still has it all.
+                    arguments.append("--XMP:all")
+                if dpi:
+                    arguments += [
+                        "--XResolution", "--YResolution", "--ResolutionUnit", "--PNG-pHYs:all",
+                    ]
+                # The pixels are upright already. "#" makes 1 a number: a plain
+                # "1" is looked up as text and matches "Rotate 180".
+                arguments += ["-IFD0:Orientation#=1", "-XMP-tiff:Orientation="]
+                if dpi:
+                    arguments += [
+                        f"-IFD0:XResolution={dpi[0]}", f"-IFD0:YResolution={dpi[1]}",
+                        "-IFD0:ResolutionUnit#=2",
+                    ]
+            arguments += [*changes, os.path.abspath(dst)]
+            proc = _run_exiftool(arguments)
         if proc.returncode != 0:
             return False, (proc.stderr or proc.stdout or "exiftool failed").strip()
         suffix = ""
@@ -1623,6 +2178,16 @@ def _run_exiftool_copy(src: Path, dst: Path,
         return False, "exiftool timed out"
     except Exception as e:
         return False, str(e)
+
+
+def _undo_exiftool(dst: Path) -> bool:
+    """Put back the file as it was before ExifTool changed it."""
+    untouched = dst.with_name(dst.name + "_original")
+    if not untouched.exists():
+        return False
+    os.replace(untouched, dst)
+    return True
+
 
 try:
     from PyQt6.QtCore import (
@@ -2788,6 +3353,9 @@ class ConvertResult:
     dimensions_in: tuple[int, int] | None = None
     dimensions_out: tuple[int, int] | None = None
     src_deleted: bool = False
+    src_replaced: bool = False              # output took the source's own name
+    src_trash_path: Path | None = None      # where the original went
+    src_kept_reason: str = ""               # why an in-place run kept the original
     warnings: list[str] = field(default_factory=list)
     metadata_report: dict = field(default_factory=dict)
 
@@ -3066,9 +3634,398 @@ def _probe_input_resource_policy(src: Path, policy: DecodeResourcePolicy) -> Non
 def _same_resolved_path(left: Path, right: Path) -> bool:
     """Best-effort equality for paths that may not exist yet."""
     try:
-        return left.resolve(strict=False) == right.resolve(strict=False)
+        if left.resolve(strict=False) == right.resolve(strict=False):
+            return True
     except OSError:
-        return left.absolute() == right.absolute()
+        if left.absolute() == right.absolute():
+            return True
+    try:
+        # Catches short names, mapped drives and case-insensitive volumes.
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+# ── Publishing finished files ────────────────────────────────────────────────
+# Every conversion writes to a temp file in the target folder. Only a finished,
+# checked file gets a real name, and only then does an in-place source move to
+# the Recycle Bin.
+
+TEMP_MARKER = ".imgconverter.tmp"
+TRASH_NAME = "Recycle Bin" if sys.platform == "win32" else "Trash"
+SOURCE_CHANGED = "it changed during the conversion"
+_PAGE_SUFFIX = re.compile(r"^(?P<stem>.+)(?P<page>\.\d+)$")
+
+
+def _is_temp_output(path: Path) -> bool:
+    """True for files a conversion is still writing (or left behind in a crash)."""
+    return any(TEMP_MARKER in part for part in Path(path).parts)
+
+
+def _new_temp_output(folder: Path, ext: str) -> Path:
+    """Create an empty temp file with the permissions a normal new file gets.
+
+    ``tempfile`` makes private ones, and a finished file would keep that.
+    """
+    while True:
+        path = folder / f"{secrets.token_hex(6)}{TEMP_MARKER}{ext}"
+        if _claim_name(path):
+            return path
+
+
+def _new_temp_folder(folder: Path) -> Path:
+    path = folder / f"{secrets.token_hex(6)}{TEMP_MARKER}"
+    path.mkdir()
+    return path
+
+
+def _discard_temp_output(temp: Path | None) -> None:
+    """Remove a temp file or folder, and whatever ExifTool left beside it."""
+    if temp is None:
+        return
+    if temp.is_dir():
+        shutil.rmtree(temp, ignore_errors=True)
+        return
+    for leftover in (
+        temp,
+        temp.with_name(temp.name + "_original"),
+        temp.with_name(temp.name + "_exiftool_tmp"),
+    ):
+        try:
+            leftover.unlink(missing_ok=True)
+        except OSError as exc:
+            _diag_log(f"temp file left behind: {leftover.name}: {exc}", level="WARNING")
+
+
+def _flush_to_disk(path: Path) -> None:
+    """Get a finished file onto the disk before anything happens to its source."""
+    with open(path, "r+b") as fp:
+        os.fsync(fp.fileno())
+
+
+def _claim_name(path: Path) -> bool:
+    """Take a file name with an exclusive create. False when it's already in use."""
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
+    except FileExistsError:
+        return False
+    except PermissionError:
+        if path.exists():  # Windows says this for a folder with that name
+            return False
+        raise
+    return True
+
+
+def _retry_while_locked(action) -> None:
+    """A virus scanner can hold a new file open for a moment on Windows."""
+    for delay in (0.05, 0.1, 0.2, 0.4, None):
+        try:
+            action()
+            return
+        except PermissionError:
+            if os.name != "nt" or delay is None:
+                raise
+            time.sleep(delay)
+
+
+def _publish_as(temp: Path, path: Path) -> bool:
+    """Give a finished temp file its real name. False when the name is in use.
+
+    It's a single step on the disk, so a crash can't leave an empty file with
+    that name.
+    """
+    if os.name == "nt":
+        try:
+            _retry_while_locked(lambda: os.rename(temp, path))  # never overwrites on Windows
+        except FileExistsError:
+            return False
+        return True
+    try:
+        os.link(temp, path)
+    except FileExistsError:
+        return False
+    except OSError:
+        # FAT drives and some network shares have no hard links.
+        if not _claim_name(path):
+            return False
+        try:
+            os.replace(temp, path)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return True
+    os.unlink(temp)
+    return True
+
+
+def _publish_output(temp: Path, wanted: Path) -> Path:
+    """Give a finished temp file its real name, never overwriting another file.
+
+    Two workers that want the same name can't both get it, so the second one
+    takes the next free number.
+    """
+    number = 0
+    while True:
+        candidate = (
+            wanted.with_name(f"{wanted.stem}_{number}{wanted.suffix}") if number else wanted
+        )
+        number += 1
+        if _publish_as(temp, candidate):
+            return candidate
+
+
+def _publish_frames(frames: list[tuple[Path, Path]]) -> list[Path]:
+    """Publish (temp, wanted) pairs as one set.
+
+    When any name is taken the whole set moves on together ("scan_1.001.jpg"),
+    so pages from two runs never mix.
+    """
+    def numbered(wanted: Path, number: int) -> Path:
+        if not number:
+            return wanted
+        page = _PAGE_SUFFIX.match(wanted.stem)
+        stem = (
+            f"{page['stem']}_{number}{page['page']}" if page else f"{wanted.stem}_{number}"
+        )
+        return wanted.with_name(stem + wanted.suffix)
+
+    if len({str(wanted).casefold() for _temp, wanted in frames}) != len(frames):
+        raise RuntimeError("two frames would get the same file name")
+    number = 0
+    while True:
+        names = [numbered(wanted, number) for _temp, wanted in frames]
+        number += 1
+        if any(name.exists() for name in names):
+            continue
+        published: list[tuple[Path, Path]] = []
+        try:
+            for (temp, _wanted), name in zip(frames, names):
+                if not _publish_as(temp, name):
+                    break
+                published.append((temp, name))
+        finally:
+            if len(published) < len(names):
+                for temp, name in published:
+                    os.replace(name, temp)
+        if len(published) == len(names):
+            return names
+
+
+def _move_to_trash(path: Path) -> tuple[bool, Path | None]:
+    """Move a file to the Recycle Bin. Returns (moved, where it is now)."""
+    if not HAS_PYQT6:
+        return False, None
+    from PyQt6.QtCore import QFile
+    moved, where = QFile.moveToTrash(str(path))
+    return bool(moved), Path(where) if where else None
+
+
+def _drop_trash_record(trashed: Path) -> None:
+    """Windows and Linux both keep a small record of where a file came from."""
+    if trashed.name.startswith("$R"):
+        record = trashed.with_name("$I" + trashed.name[2:])
+    else:
+        record = trashed.parent.parent / "info" / f"{trashed.name}.trashinfo"
+    try:
+        record.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _restore_from_trash(trashed: Path | None, original: Path) -> bool:
+    """Put a file from the Recycle Bin back, unless its old name is taken."""
+    if trashed is None or original.exists() or not trashed.exists():
+        return False
+    try:
+        shutil.move(str(trashed), str(original))
+    except OSError as exc:
+        _diag_log(f"restore from {TRASH_NAME} failed: {exc}", level="WARNING")
+        return False
+    _drop_trash_record(trashed)
+    return True
+
+
+def _second_name(src: Path) -> Path:
+    """Give a file a second name beside it: "photo (original).jpg"."""
+    number = 1
+    while True:
+        label = "original" if number == 1 else f"original {number}"
+        other = src.with_name(f"{src.stem} ({label}){src.suffix}")
+        number += 1
+        try:
+            os.link(src, other)
+            return other
+        except FileExistsError:
+            continue
+        except OSError:
+            # FAT drives and some network shares have no hard links.
+            if not _claim_name(other):
+                continue
+            try:
+                shutil.copy2(src, other)
+            except BaseException:
+                other.unlink(missing_ok=True)
+                raise
+            return other
+
+
+def _replace_source(temp: Path, src: Path, wanted: Path, result: "ConvertResult") -> str:
+    """Put ``temp`` where its source is, with the original in the Recycle Bin.
+
+    The original goes there under a second name first. Its own name therefore
+    always holds a complete picture, even when the power fails halfway, and
+    another conversion can't take the name in between. Returns why the source
+    was kept, or an empty string.
+    """
+    not_recycled = f"it couldn't be moved to the {TRASH_NAME}"
+    try:
+        spare = _second_name(src)
+    except OSError as exc:
+        _diag_log(f"no second name for {src.name}: {exc}", level="WARNING")
+        return not_recycled
+    moved, trashed = _move_to_trash(spare)
+    if not moved:
+        os.chmod(spare, stat.S_IWRITE | stat.S_IREAD)
+        spare.unlink(missing_ok=True)
+        return not_recycled
+    mode = stat.S_IMODE(src.stat().st_mode)
+    try:
+        if os.name == "nt" and not mode & stat.S_IWRITE:
+            os.chmod(src, stat.S_IWRITE)  # Windows won't replace a read-only file
+        _retry_while_locked(lambda: os.replace(temp, wanted))
+    except BaseException:
+        # Nothing happened to the source, so its extra copy isn't needed.
+        os.chmod(src, mode)
+        if trashed is not None:
+            trashed.unlink(missing_ok=True)
+            _drop_trash_record(trashed)
+        raise
+    if trashed is not None and os.name == "nt" and not mode & stat.S_IWRITE:
+        os.chmod(trashed, mode)
+    result.src_trash_path = trashed
+    result.src_replaced = True
+    return ""
+
+
+def _keep_source(result: "ConvertResult", reason: str) -> None:
+    result.src_kept_reason = reason
+    result.warnings.append(f"kept original: {reason}")
+
+
+def _file_fingerprint(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_size, info.st_mtime_ns
+
+
+def _commit_output(
+    temp: Path, wanted: Path, src: Path, result: "ConvertResult",
+    *, in_place: bool, keep_reason: str = "", source_before=None,
+) -> Path:
+    """Publish a finished temp file and return its final path.
+
+    An in-place output with the source's own name replaces it. If the source
+    has to stay, the output gets a numbered name instead.
+    """
+    _flush_to_disk(temp)
+    if not (in_place and _same_resolved_path(wanted, src)):
+        return _publish_output(temp, wanted)
+    if not keep_reason and _file_fingerprint(src) != source_before:
+        keep_reason = SOURCE_CHANGED
+    keep_reason = keep_reason or _replace_source(temp, src, wanted, result)
+    if not keep_reason:
+        return wanted
+    _keep_source(result, keep_reason)
+    return _publish_output(temp, wanted)
+
+
+def _settle_source(
+    opts: "ConvertOptions | None", src: Path, result: "ConvertResult",
+    outputs: list[Path], *, in_place: bool, keep_reason: str = "", source_before=None,
+) -> None:
+    """Record the published output, then retire an in-place source."""
+    def committed(source_delete: str) -> None:
+        _journal_transition(
+            opts, src, "committed", output=outputs[0],
+            outputs=outputs if len(outputs) > 1 else None,
+            result=result, source_delete=source_delete, clear_temp=True,
+        )
+
+    if not in_place:
+        committed("not_requested")
+        return
+    if result.src_replaced:
+        committed("replaced")
+        return
+    if result.src_kept_reason:
+        committed("retained")
+        return
+    committed("pending")
+    if not keep_reason and _file_fingerprint(src) != source_before:
+        keep_reason = SOURCE_CHANGED
+    if not keep_reason:
+        moved, trashed = _move_to_trash(src)
+        if moved:
+            result.src_deleted = True
+            result.src_trash_path = trashed
+            _journal_transition(
+                opts, src, "source_deleted", output=outputs[0],
+                outputs=outputs if len(outputs) > 1 else None,
+                result=result, source_delete="deleted",
+            )
+            return
+        keep_reason = f"it couldn't be moved to the {TRASH_NAME}"
+    _keep_source(result, keep_reason)
+    committed("retained")
+
+
+def _source_note(result: "ConvertResult") -> str:
+    """Short log tag that says what happened to an in-place original."""
+    if result.src_deleted or result.src_replaced:
+        return f"  [original in {TRASH_NAME}]"
+    return "  [original kept]" if result.src_kept_reason else ""
+
+
+def _original_file(result: "ConvertResult") -> Path | None:
+    """Where the untouched original is now, or None when it can't be reached."""
+    path = result.src_trash_path or result.src
+    if result.src_replaced and result.src_trash_path is None:
+        return None
+    return path if path.exists() else None
+
+
+def _verify_output(path: Path, expected: tuple[int, int]) -> tuple[int, int]:
+    """Decode every frame of a finished file. Raises when it's damaged or the wrong size."""
+    if not path.exists() or path.stat().st_size == 0:
+        raise RuntimeError(f"Output file missing or empty: {path.name}")
+    try:
+        with Image.open(str(path)) as decoded:
+            decoded.load()
+            width, height = map(int, decoded.size)
+            for number in range(1, getattr(decoded, "n_frames", 1)):
+                decoded.seek(number)
+                decoded.load()
+    except Exception as exc:
+        raise RuntimeError(f"Output validation failed: {exc or type(exc).__name__}") from exc
+    if abs(width - expected[0]) > 1 or abs(height - expected[1]) > 1:
+        raise RuntimeError(
+            f"Output validation failed: output size {width}x{height}, "
+            f"expected {expected[0]}x{expected[1]}"
+        )
+    return width, height
+
+
+def _missing_frames(path: Path, frames: list[Image.Image]) -> str:
+    """Say how many frames an animation lost. Repeated frames may be merged."""
+    different = 1 + sum(
+        one.mode != two.mode or one.size != two.size or one.tobytes() != two.tobytes()
+        for one, two in zip(frames, frames[1:])
+    )
+    with Image.open(str(path)) as written:
+        count = getattr(written, "n_frames", 1)
+    return f"{count} of {len(frames)} frames written" if count < different else ""
 
 
 def _path_is_within(path: Path, root: Path) -> bool:
@@ -3177,6 +4134,8 @@ def scan_directory(
         for p in entries:
             if cancel_check and cancel_check():
                 return
+            if _is_temp_output(p):
+                continue
             try:
                 if p.is_dir():
                     try:
@@ -3842,6 +4801,48 @@ def has_transparency(img: Image.Image) -> bool:
     return False
 
 
+def _mpo_entry_is_extra(img: Image.Image, entry: dict) -> bool:
+    """True for the previews and HDR gain maps cameras store behind a photo."""
+    kind = str((entry.get("Attribute") or {}).get("MPType", ""))
+    if kind.startswith("Large Thumbnail"):
+        return True
+    offset, size = entry.get("DataOffset"), entry.get("Size")
+    if not kind.startswith("Undefined") or not offset or not size:
+        return False
+    try:
+        with open(img.filename, "rb") as fp:
+            # Offsets count from the index, which sits near the start of the file.
+            index = fp.read(1024 * 1024).find(b"MPF\0")
+            if index < 0:
+                return False
+            fp.seek(index + 4 + int(offset))
+            head = fp.read(min(int(size), 64 * 1024)).lower()
+    except (OSError, TypeError, ValueError, AttributeError):
+        return False
+    return head.startswith(b"\xff\xd8") and (b"hdrgainmap" in head or b"hdr-gain-map" in head)
+
+
+def _picture_count(img: Image.Image) -> int:
+    """Return how many separate pictures an opened file holds.
+
+    Call it right after opening: rotating or copying the image loses the count.
+    """
+    total = max(1, int(getattr(img, "n_frames", 1) or 1))
+    entries = (getattr(img, "mpinfo", None) or {}).get(0xB002)
+    if total > 1 and entries:
+        total -= sum(1 for entry in entries[1:] if _mpo_entry_is_extra(img, entry))
+    return max(1, total)
+
+
+def _pictures_left_out(img: Image.Image) -> str:
+    """Say what a single-picture output leaves out of a freshly opened file."""
+    pictures = _picture_count(img)
+    if pictures > 1:
+        return f"1 of {pictures} frames written"
+    sizes = len(img.info.get("sizes") or ())
+    return f"1 of {sizes} icon sizes written" if sizes > 1 else ""
+
+
 def count_frames(src: Path) -> int:
     """Return number of frames / sub-images in a source file.
 
@@ -3854,7 +4855,7 @@ def count_frames(src: Path) -> int:
         return 1
     try:
         with Image.open(str(src)) as img:
-            return getattr(img, "n_frames", 1)
+            return _picture_count(img)
     except Exception:
         return 1
 
@@ -4010,11 +5011,11 @@ def _open_image(
         _enforce_decode_resource_policy(img, policy, started_at=started_at, load=True)
 
         # Extract metadata from Pillow's info dict
-        if exif := img.info.get("exif"):
+        if exif := _exif_from_image(img):
             meta["exif"] = exif
         if icc := img.info.get("icc_profile"):
             meta["icc_profile"] = icc
-        if xmp := img.info.get("xmp"):
+        if xmp := img.info.get("xmp") or img.info.get("XML:com.adobe.xmp"):
             meta["xmp"] = xmp
         if iptc := img.info.get("iptc") or img.info.get("photoshop"):
             meta["iptc"] = iptc
@@ -4068,6 +5069,9 @@ def _apply_multiframe_transforms(
 ) -> Image.Image:
     """Apply ConvertOptions that are safe for per-frame sequence handling."""
     frame = img.copy()
+    _forget_image_info(frame)
+    if not opts.preserve_metadata:
+        frame = _drop_profile(frame, meta, result)
 
     if opts.tone_map and opts.tone_map != "none":
         hdr_kind = _detect_hdr(frame, meta.get("icc_profile"))
@@ -4159,30 +5163,8 @@ def _multiframe_save_kwargs(
     result: ConvertResult,
     src: Path,
 ) -> dict:
-    save_kwargs: dict = {}
-    active_strip = opts.strip_fields or frozenset()
-    selective_strip_ok = True
-
-    if opts.preserve_metadata and meta and "all" not in active_strip:
-        if "exif" in meta and fmt_pil in ("JPEG", "PNG", "WEBP", "TIFF"):
-            exif_data = meta["exif"]
-            if active_strip:
-                exif_data = _strip_exif_fields(exif_data, active_strip)
-                if exif_data is None:
-                    selective_strip_ok = False
-                    result.warnings.append(
-                        "metadata: selective EXIF strip failed; EXIF omitted"
-                    )
-            if exif_data is not None:
-                save_kwargs["exif"] = exif_data
-        if "icc_profile" in meta:
-            save_kwargs["icc_profile"] = meta["icc_profile"]
-        if "xmp" in meta and fmt_pil in ("JPEG", "WEBP", "TIFF", "AVIF", "JXL"):
-            save_kwargs["xmp"] = meta["xmp"]
-        if active_strip and "all" not in active_strip and selective_strip_ok:
-            result.warnings.append(
-                f"metadata: selectively stripped {', '.join(sorted(active_strip))}"
-            )
+    _forget_image_info(frame)
+    save_kwargs = _metadata_save_args(fmt_pil, meta)
 
     if fmt_pil == "JPEG":
         save_kwargs["quality"] = opts.jpeg_quality
@@ -4235,7 +5217,13 @@ def _multiframe_output_path(
     opts: ConvertOptions,
     seq: int,
     size: tuple[int, int],
+    pad_width: int | None = 3,
 ) -> Path:
+    """Build the final name of one frame, or of the whole animation.
+
+    ``pad_width`` is the page number's width; None means a single output file.
+    """
+    page = "" if pad_width is None else f".{seq:0{pad_width}d}"
     if opts.name_template:
         applied = _apply_output_template(
             opts.name_template, src, opts.base_dir, size[0], size[1],
@@ -4252,10 +5240,12 @@ def _multiframe_output_path(
             out_path = dest_dir / out_path.name
         if out_path.suffix.lower() != ext.lower():
             out_path = out_path.with_suffix(ext)
+        if page and "{seq" not in opts.name_template:
+            # Without a number every page would get the same name.
+            out_path = out_path.with_name(f"{out_path.stem}{page}{out_path.suffix}")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         return out_path
-    stem = f"{opts.prefix}{src.stem}{opts.suffix}"
-    return dest_dir / f"{stem}.{seq:03d}{ext}"
+    return dest_dir / f"{opts.prefix}{src.stem}{opts.suffix}{page}{ext}"
 
 
 def _convert_animated_or_sequence(
@@ -4285,11 +5275,12 @@ def _convert_animated_or_sequence(
             preserve_structure=preserve_structure,
             base_dir=base_dir,
         )
+    if "all" in opts.strip_fields:
+        opts = replace(opts, preserve_metadata=False)
     fmt = opts.fmt
     jpeg_quality = opts.jpeg_quality
     preserve_structure = opts.preserve_structure
     base_dir = opts.base_dir
-    strip_metadata = not opts.preserve_metadata
     policy = _resource_policy_from_options(opts)
 
     t0 = time.perf_counter()
@@ -4300,9 +5291,21 @@ def _convert_animated_or_sequence(
         backend=str(opts.backend).lower(),
     )
     _journal_transition(opts, src, "converting", result=result)
+    work_dir: Path | None = None
+    keep_reason = ""
+    in_place = opts.in_place
+    source_before = _file_fingerprint(src)
     try:
-        dest_dir = _structured_output_dir(src, output_dir, preserve_structure, base_dir)
+        if in_place:
+            dest_dir = src.parent
+        else:
+            dest_dir = _structured_output_dir(src, output_dir, preserve_structure, base_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
+        # Frames are written here and only get their real names once every one
+        # of them is finished and checked.
+        work_dir = _new_temp_folder(dest_dir)
+        frames_ready: list[tuple[Path, Path]] = []
+        already_there: list[Path] = []
 
         from PIL import ImageSequence
         ext_map = {"jpeg": ".jpg", "png": ".png", "webp": ".webp",
@@ -4323,22 +5326,12 @@ def _convert_animated_or_sequence(
             )
             result.dimensions_in = tuple(map(int, img.size))
             meta = {}
-            if not strip_metadata:
-                if "exif" in img.info:
-                    meta["exif"] = img.info["exif"]
-                else:
-                    try:
-                        exif = img.getexif()
-                        if exif:
-                            meta["exif"] = exif.tobytes()
-                    except Exception:
-                        pass
-                if "icc_profile" in img.info:
-                    meta["icc_profile"] = img.info["icc_profile"]
-                if xmp := img.info.get("xmp"):
-                    meta["xmp"] = xmp
-                elif xmp := img.info.get("XML:com.adobe.xmp"):
-                    meta["xmp"] = xmp
+            if exif := _exif_from_image(img):
+                meta["exif"] = exif
+            if icc := img.info.get("icc_profile"):
+                meta["icc_profile"] = icc
+            if xmp := img.info.get("xmp") or img.info.get("XML:com.adobe.xmp"):
+                meta["xmp"] = xmp
 
             result.metadata_report = {
                 "before": _metadata_presence_from_image(img, meta, src),
@@ -4346,47 +5339,51 @@ def _convert_animated_or_sequence(
                 "dropped": [],
                 "preserve_requested": bool(opts.preserve_metadata),
             }
+            meta = _output_metadata(
+                meta, opts, result,
+                groups=opts.strip_fields if opts.preserve_metadata else frozenset({"all"}),
+            )
             if _has_edits(opts):
                 result.warnings.append("edit: applied image adjustments")
 
             n = getattr(img, "n_frames", 1)
             if extract_frames or fmt_pil not in ("WEBP", "GIF", "PNG"):
                 pad_width = max(3, len(str(n)))
-                written = []
                 for i, frame in enumerate(ImageSequence.Iterator(img), start=1):
                     _enforce_decode_resource_policy(
                         frame, policy, started_at=t0, load=True,
                     )
                     frame_meta = dict(meta)
                     frame_save = _apply_multiframe_transforms(frame, frame_meta, opts, result)
-                    dst = _multiframe_output_path(src, dest_dir, ext, opts, i, frame_save.size)
-                    if opts.name_template is None:
-                        dst = dest_dir / f"{opts.prefix}{src.stem}{opts.suffix}.{str(i).zfill(pad_width)}{ext}"
+                    dst = _multiframe_output_path(
+                        src, dest_dir, ext, opts, i, frame_save.size, pad_width,
+                    )
                     if opts.skip_existing and dst.exists():
-                        written.append(dst)
+                        already_there.append(dst)
                         continue
                     if i == 1:
-                        _journal_transition(opts, src, "prepared", output=dst, result=result)
+                        _journal_transition(
+                            opts, src, "prepared", output=dst, temp=work_dir, result=result,
+                        )
                     if fmt_pil == "JPEG" and frame_save.mode in ("RGBA", "LA", "PA", "P", "CMYK"):
                         frame_save = frame_save.convert("RGB")
                     save_kwargs = _multiframe_save_kwargs(
                         frame_save, fmt_pil, frame_meta, opts, result, src,
                     )
-                    frame_save.save(str(dst), fmt_pil, **save_kwargs)
-                    written.append(dst)
-                result.dst = written[0] if written else None
-                result.size_after = sum(p.stat().st_size for p in written) if written else 0
-                result.success = bool(written)
-                if written:
-                    result.dimensions_out = _report_dimensions_from_path(written[0])
+                    temp = work_dir / f"{i}{ext}"
+                    _save_image(frame_save, temp, fmt_pil, save_kwargs, result)
+                    size = _verify_output(temp, frame_save.size)
+                    if result.dimensions_out is None:
+                        result.dimensions_out = size
+                    frames_ready.append((temp, dst))
+                if already_there:
+                    keep_reason = f"{len(already_there)} of {n} frames already existed"
+                elif len(frames_ready) != n:
+                    keep_reason = f"{len(frames_ready)} of {n} frames written"
                 result.warnings.append(
-                    f"multi-frame: exported {len(written)} frames as {pad_width}-digit sequence"
+                    f"multi-frame: exported {len(frames_ready) + len(already_there)} "
+                    f"frames as {pad_width}-digit sequence"
                 )
-                if result.dst:
-                    _journal_transition(
-                        opts, src, "validated", output=result.dst,
-                        outputs=written, result=result,
-                    )
             else:
                 frames = []
                 durations = []
@@ -4402,8 +5399,9 @@ def _convert_animated_or_sequence(
                     except (TypeError, ValueError, OverflowError):
                         duration = 100
                     durations.append(duration)
+                    frame_meta = dict(meta)
                     frames.append(
-                        _apply_multiframe_transforms(source_frame, dict(meta), opts, result)
+                        _apply_multiframe_transforms(source_frame, frame_meta, opts, result)
                     )
                 if fmt_pil == "PNG" and len({frame.mode for frame in frames}) > 1:
                     # Pillow's APNG writer requires compatible frame modes. GIF
@@ -4419,70 +5417,89 @@ def _convert_animated_or_sequence(
                         frame if frame.mode == output_mode else frame.convert(output_mode)
                         for frame in frames
                     ]
-                dst = dest_dir / f"{src.stem}{ext}"
-                if opts.name_template:
-                    dst = _multiframe_output_path(src, dest_dir, ext, opts, 1, frames[0].size)
-                else:
-                    dst = dest_dir / f"{opts.prefix}{src.stem}{opts.suffix}{ext}"
-                if opts.skip_existing and dst.exists():
+                dst = _multiframe_output_path(
+                    src, dest_dir, ext, opts, 1, frames[0].size, None,
+                )
+                if (opts.skip_existing and dst.exists()
+                        and not (in_place and _same_resolved_path(dst, src))):
                     result.skipped = True
                     result.dst = dst
                     result.size_after = dst.stat().st_size
                     result.elapsed = time.perf_counter() - t0
                     _journal_transition(opts, src, "skipped", output=dst, result=result)
                     return result
-                _journal_transition(opts, src, "prepared", output=dst, result=result)
+                _journal_transition(
+                    opts, src, "prepared", output=dst, temp=work_dir, result=result,
+                )
                 save_kwargs = {"save_all": True,
                                 "append_images": frames[1:] if len(frames) > 1 else [],
                                 "duration": durations or [100],
                                 "loop": img.info.get("loop", 0)}
                 save_kwargs.update(_multiframe_save_kwargs(
-                    frames[0], fmt_pil, meta, opts, result, src,
+                    frames[0], fmt_pil, frame_meta, opts, result, src,
                 ))
-                frames[0].save(str(dst), fmt_pil, **save_kwargs)
-                result.dst = dst
-                result.size_after = dst.stat().st_size
-                result.success = True
-                result.dimensions_out = tuple(map(int, frames[0].size))
+                temp = work_dir / f"animation{ext}"
+                frames[0].save(str(temp), fmt_pil, **save_kwargs)
+                result.dimensions_out = _verify_output(temp, frames[0].size)
+                frames_ready.append((temp, dst))
+                if len(frames) != n:
+                    keep_reason = f"{len(frames)} of {n} frames written"
+                else:
+                    keep_reason = _missing_frames(temp, frames)
                 result.warnings.append(f"multi-frame: animated {fmt_pil} with {len(frames)} frames")
-                _journal_transition(
-                    opts, src, "validated", output=dst,
-                    outputs=[dst], result=result,
-                )
-            if opts.only_if_smaller_pct is not None and opts.only_if_smaller_pct > 0:
-                threshold_ratio = (100.0 - opts.only_if_smaller_pct) / 100.0
-                if result.size_before > 0 and (result.size_after / result.size_before) > threshold_ratio:
-                    targets = written if extract_frames or fmt_pil not in ("WEBP", "GIF", "PNG") else [result.dst]
-                    for target in targets:
-                        try:
-                            if target:
-                                target.unlink()
-                        except OSError:
-                            pass
-                    result.dst = None
-                    result.success = False
-                    result.skipped = True
-                    result.warnings.append("only-if-smaller: multi-frame output discarded, keeping original")
-            if result.dst:
-                _finalize_metadata_report(
-                    result,
-                    _metadata_presence_from_path(result.dst),
-                    opts.preserve_metadata,
-                    src=src,
-                    dst=result.dst,
-                )
+
+        # The source is closed from here on, so Windows can move it.
+        result.size_after = sum(
+            path.stat().st_size for path in [temp for temp, _dst in frames_ready] + already_there
+        )
+        if (opts.only_if_smaller_pct is not None and opts.only_if_smaller_pct > 0
+                and frames_ready and result.size_before > 0
+                and result.size_after / result.size_before
+                > (100.0 - opts.only_if_smaller_pct) / 100.0):
+            result.skipped = True
+            result.warnings.append("only-if-smaller: multi-frame output discarded, keeping original")
+        elif frames_ready:
+            _finalize_metadata_report(
+                result,
+                _metadata_presence_from_path(frames_ready[0][0]),
+                opts.preserve_metadata,
+                src=src,
+            )
+            if len(frames_ready) == 1:
+                temp, dst = frames_ready[0]
+                published = [_commit_output(
+                    temp, dst, src, result, in_place=in_place, keep_reason=keep_reason,
+                    source_before=source_before,
+                )]
+            else:
+                for temp, _dst in frames_ready:
+                    _flush_to_disk(temp)
+                published = _publish_frames(frames_ready)
+            outputs = sorted(already_there + published)
+            result.dst = outputs[0]
+            result.success = True
+            result.elapsed = time.perf_counter() - t0
+            _settle_source(
+                opts, src, result, outputs, in_place=in_place, keep_reason=keep_reason,
+                source_before=source_before,
+            )
+        elif already_there:
+            result.dst = already_there[0]
+            result.skipped = True
     except Exception as e:
         result.error = f"multi-frame: {e}"
         if isinstance(e, DecodeResourceLimitError):
             result.error_code = e.error_code
         elif isinstance(e, OSError) and e.errno is not None:
             result.error_code = e.errno
+    finally:
+        _discard_temp_output(work_dir)
     result.elapsed = time.perf_counter() - t0
-    if result.success or result.skipped:
+    if result.skipped:
         _journal_record_result(opts, result)
-    elif result.error:
+    elif result.error and not result.success:
         _journal_transition(
-            opts, src, "failed", result=result,
+            opts, src, "failed", result=result, clear_temp=True,
             error=result.error, error_code=result.error_code,
         )
     return result
@@ -4519,93 +5536,100 @@ def _ingest_adjacent_sidecars(
                     meta["google_photos_sidecar"] = gp_data
                     result.warnings.append(f"sidecar-import: ingested Google Photos {gp_path.name}")
 
-                    if HAS_EXIFTOOL and "photoTakenTime" in gp_data:
-                        ts = gp_data["photoTakenTime"].get("timestamp")
-                        if ts:
-                            meta.setdefault("_gp_timestamp", int(ts))
-            except (json.JSONDecodeError, OSError, KeyError) as e:
+                    taken = gp_data.get("photoTakenTime")
+                    if isinstance(taken, dict) and taken.get("timestamp"):
+                        meta["_gp_timestamp"] = int(taken["timestamp"])
+            except (OSError, TypeError, ValueError) as e:
                 result.warnings.append(f"sidecar-import: failed to parse {gp_path.name} ({e})")
             break
 
     return meta
 
 
-def _apply_sidecar_metadata_via_exiftool(
-    src: Path, dst: Path, meta: dict, result: "ConvertResult",
-):
-    """Apply ingested sidecar metadata to output using ExifTool."""
-    if not HAS_EXIFTOOL:
-        return
+def _takeout_changes(
+    src: Path, dst: Path, meta: dict, result: "ConvertResult", *, keep_location: bool,
+) -> tuple[list[str], list[str]]:
+    """ExifTool arguments for a Google Photos sidecar, and what to report about them."""
+    from datetime import datetime, timezone
 
-    gp_ts = meta.get("_gp_timestamp")
-    if gp_ts:
+    takeout = meta.get("google_photos_sidecar") or {}
+    changes: list[str] = []
+    notes: list[str] = []
+
+    timestamp = meta.get("_gp_timestamp")
+    if timestamp is not None:
         try:
-            from datetime import datetime, timezone
-            dt = datetime.fromtimestamp(int(gp_ts), tz=timezone.utc)
-            date_str = dt.strftime("%Y:%m:%d %H:%M:%S")
-            proc = subprocess.run(
-                [EXIFTOOL_PATH, "-overwrite_original",
-                 f"-DateTimeOriginal={date_str}",
-                 f"-CreateDate={date_str}",
-                 str(dst)],
-                capture_output=True, text=True, timeout=15,
-            )
-            if proc.returncode == 0:
-                result.warnings.append(f"sidecar-apply: set DateTimeOriginal from Google Photos timestamp")
+            # Google stores UTC. The camera's own time is the local one people
+            # expect, so it always stays.
+            with _exiftool_source(src) as readable:
+                found = _run_exiftool(
+                    ["-j", "-DateTimeOriginal", readable, os.path.abspath(dst)], timeout=15,
+                )
+            if not any(entry.get("DateTimeOriginal") for entry in json.loads(found.stdout)):
+                taken = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+                date_str = taken.strftime("%Y:%m:%d %H:%M:%S")
+                changes += [
+                    f"-ExifIFD:DateTimeOriginal={date_str}", f"-ExifIFD:CreateDate={date_str}",
+                    "-ExifIFD:OffsetTimeOriginal=+00:00", "-ExifIFD:OffsetTimeDigitized=+00:00",
+                ]
+                notes.append("sidecar-apply: set DateTimeOriginal from Google Photos timestamp (UTC)")
         except Exception as e:
             result.warnings.append(f"sidecar-apply: Google Photos timestamp failed ({e})")
 
-    gp_data = meta.get("google_photos_sidecar", {})
-    gp_desc = gp_data.get("description")
-    if gp_desc and isinstance(gp_desc, str) and gp_desc.strip():
-        try:
-            proc = subprocess.run(
-                [EXIFTOOL_PATH, "-overwrite_original",
-                 f"-ImageDescription={gp_desc.strip()}",
-                 str(dst)],
-                capture_output=True, text=True, timeout=15,
-            )
-            if proc.returncode == 0:
-                result.warnings.append("sidecar-apply: set ImageDescription from Google Photos")
-        except Exception:
-            pass
+    description = takeout.get("description")
+    if isinstance(description, str) and description.strip():
+        changes.append(f"-ImageDescription={description.strip()}")
+        notes.append("sidecar-apply: set ImageDescription from Google Photos")
 
-    gp_geo = gp_data.get("geoData")
-    if gp_geo and isinstance(gp_geo, dict):
-        lat = gp_geo.get("latitude")
-        lon = gp_geo.get("longitude")
-        if lat is not None and lon is not None and (lat != 0.0 or lon != 0.0):
-            try:
-                lat_ref = "N" if lat >= 0 else "S"
-                lon_ref = "E" if lon >= 0 else "W"
-                proc = subprocess.run(
-                    [EXIFTOOL_PATH, "-overwrite_original",
-                     f"-GPSLatitude={abs(lat)}",
-                     f"-GPSLatitudeRef={lat_ref}",
-                     f"-GPSLongitude={abs(lon)}",
-                     f"-GPSLongitudeRef={lon_ref}",
-                     str(dst)],
-                    capture_output=True, text=True, timeout=15,
-                )
-                if proc.returncode == 0:
-                    result.warnings.append("sidecar-apply: set GPS from Google Photos geoData")
-            except Exception:
-                pass
+    location = takeout.get("geoData")
+    if keep_location and isinstance(location, dict):
+        try:
+            lat, lon = float(location["latitude"]), float(location["longitude"])
+        except (KeyError, TypeError, ValueError):
+            lat = lon = 0.0
+        if lat or lon:
+            changes += [
+                f"-GPSLatitude={abs(lat)}", f"-GPSLatitudeRef={'N' if lat >= 0 else 'S'}",
+                f"-GPSLongitude={abs(lon)}", f"-GPSLongitudeRef={'E' if lon >= 0 else 'W'}",
+            ]
+            notes.append("sidecar-apply: set GPS from Google Photos geoData")
+    return changes, notes
+
+
+def _write_companion(path: Path, write, result: "ConvertResult", done: str) -> None:
+    """Create a file that belongs to an output, leaving any existing one alone."""
+    taken = f"{path.name} already exists; left it as it is"
+    if path.exists():
+        result.warnings.append(taken)
+        return
+    temp = _new_temp_output(path.parent, path.suffix)
+    try:
+        write(temp)
+        result.warnings.append(done if _publish_as(temp, path) else taken)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _run_sidecar_hooks(
     src: Path, out_path: Path, meta: dict,
     result: "ConvertResult", emit_xmp_sidecar: bool, in_place: bool,
+    stripping: bool = False,
 ):
-    """Post-save sidecar generation: XMP, Live Photo .MOV, depth, HDR gain-map."""
+    """Post-save sidecar generation: XMP, Live Photo .MOV, depth, HDR gain-map.
+
+    ``stripping`` leaves out copies of files that still hold what the user
+    asked to remove.
+    """
     if emit_xmp_sidecar and meta.get("xmp"):
         xmp_path = out_path.with_suffix(out_path.suffix + ".xmp")
         try:
             xmp_payload = meta["xmp"]
             if isinstance(xmp_payload, str):
                 xmp_payload = xmp_payload.encode("utf-8")
-            xmp_path.write_bytes(xmp_payload)
-            result.warnings.append(f"xmp-sidecar: wrote {xmp_path.name}")
+            _write_companion(
+                xmp_path, lambda path: path.write_bytes(xmp_payload), result,
+                f"xmp-sidecar: wrote {xmp_path.name}",
+            )
         except OSError as e:
             result.warnings.append(f"xmp-sidecar failed: {e}")
 
@@ -4616,10 +5640,17 @@ def _run_sidecar_hooks(
         ]
         for mov in mov_candidates:
             if mov.exists():
+                if stripping:
+                    result.warnings.append(
+                        f"live-photo: {mov.name} wasn't copied, because it still has its metadata"
+                    )
+                    break
                 dst_mov = out_path.with_suffix(mov.suffix)
                 try:
-                    shutil.copy2(mov, dst_mov)
-                    result.warnings.append(f"live-photo: copied {mov.name} -> {dst_mov.name}")
+                    _write_companion(
+                        dst_mov, lambda path: shutil.copy2(mov, path), result,
+                        f"live-photo: copied {mov.name} -> {dst_mov.name}",
+                    )
                 except OSError as e:
                     result.warnings.append(f"live-photo: copy failed ({e})")
                 break
@@ -4641,34 +5672,39 @@ def _run_sidecar_hooks(
                         depth.mode, depth.size, bytes(depth.data),
                         "raw", depth.mode, depth.stride,
                     )
-                    depth_img.save(depth_path, "PNG", optimize=True)
-                    result.warnings.append(
-                        f"depth: saved {depth_path.name} ({depth.size[0]}x{depth.size[1]})"
+                    _write_companion(
+                        depth_path, lambda path: depth_img.save(path, "PNG", optimize=True),
+                        result,
+                        f"depth: saved {depth_path.name} ({depth.size[0]}x{depth.size[1]})",
                     )
                 except Exception as e:
                     result.warnings.append(f"depth: extract failed ({e})")
 
     if (HAS_EXIFTOOL and src.suffix.lower() in HEIC_EXTS and not in_place):
         try:
-            probe = subprocess.run(
-                [EXIFTOOL_PATH, "-j", "-GainMapHeadroom", "-HDRGainMap",
-                 "-HDRImage", "-HasHDR", str(src)],
-                capture_output=True, text=True, timeout=10,
+            probe = _run_exiftool(
+                ["-j", "-GainMapHeadroom", "-HDRGainMap", "-HDRImage", "-HasHDR",
+                 os.path.abspath(src)],
+                timeout=10,
             )
             if probe.returncode == 0 and probe.stdout:
-                import json as _json
-                meta_probe = _json.loads(probe.stdout)
+                meta_probe = json.loads(probe.stdout)
                 if meta_probe and any(
                     meta_probe[0].get(k) for k in
                     ("GainMapHeadroom", "HDRGainMap", "HasHDR", "HDRImage")
                 ):
+                    if stripping:
+                        result.warnings.append(
+                            "hdr-gainmap: the HDR layer was dropped, because a copy "
+                            "of the original would still have its metadata"
+                        )
+                        return
                     gainmap_sidecar = out_path.with_suffix(".gainmap.heic")
-                    if not gainmap_sidecar.exists():
-                        shutil.copy2(src, gainmap_sidecar)
-                    result.warnings.append(
+                    _write_companion(
+                        gainmap_sidecar, lambda path: shutil.copy2(src, path), result,
                         f"hdr-gainmap: ISO 21496-1 detected; archived "
                         f"original as {gainmap_sidecar.name} (libheif "
-                        f"cannot yet transcode gain maps)"
+                        f"cannot yet transcode gain maps)",
                     )
         except Exception as e:
             result.warnings.append(f"hdr-gainmap: detection failed ({e})")
@@ -4703,6 +5739,8 @@ def _convert_file_vips(
     )
     _journal_transition(journal_opts, src, "converting", result=result)
     temp_path: Path | None = None
+    keep_reason = ""
+    source_before = _file_fingerprint(src)
     try:
         fmt_key = str(fmt).lower()
         ext = VIPS_OUTPUT_EXTS.get(fmt_key)
@@ -4731,36 +5769,31 @@ def _convert_file_vips(
             _journal_transition(journal_opts, src, "skipped", output=out_path, result=result)
             return result
 
-        counter = 1
-        while out_path.exists() and not same_output_as_source:
-            out_path = dest_dir / f"{stem}_{counter}{ext}"
-            counter += 1
+        try:
+            with Image.open(str(src)) as img:
+                left_out = _pictures_left_out(img)
+        except Exception:
+            left_out = ""  # libvips reads a few types that Pillow can't
+        if left_out and in_place:
+            keep_reason = left_out
+        elif left_out:
+            result.warnings.append(f"not everything was converted: {left_out}")
 
-        write_path = out_path
-        if in_place:
-            fd, tmp_str = tempfile.mkstemp(
-                suffix=f".imgconverter.tmp{ext}", dir=str(out_path.parent),
-            )
-            os.close(fd)
-            temp_path = Path(tmp_str)
-            write_path = temp_path
-
+        temp_path = _new_temp_output(dest_dir, ext)
         _journal_transition(
             journal_opts, src, "prepared", output=out_path,
             temp=temp_path, result=result,
         )
-        ok, msg = _vips_convert(src, write_path, fmt_key, jpeg_quality)
+        ok, msg = _vips_convert(src, temp_path, fmt_key, jpeg_quality)
         if not ok:
             raise RuntimeError(msg)
         _check_decode_resource_budget(
             (1, 1), "L", 1, policy, vips_decode_started,
         )
-        if not write_path.exists() or write_path.stat().st_size == 0:
-            raise RuntimeError(f"Output file missing or empty: {write_path.name}")
+        if not temp_path.exists() or temp_path.stat().st_size == 0:
+            raise RuntimeError(f"Output file missing or empty: {temp_path.name}")
         try:
-            with Image.open(str(write_path)) as verify_img:
-                verify_img.verify()
-            with Image.open(str(write_path)) as verify_img:
+            with Image.open(str(temp_path)) as verify_img:
                 verify_img.load()
                 result.dimensions_out = tuple(map(int, verify_img.size))
         except Exception as e:
@@ -4771,14 +5804,14 @@ def _convert_file_vips(
             temp=temp_path, result=result,
         )
 
-        if in_place and temp_path is not None:
-            os.replace(str(temp_path), str(out_path))
-            temp_path = None
-
+        out_path = _commit_output(
+            temp_path, out_path, src, result,
+            in_place=in_place, keep_reason=keep_reason, source_before=source_before,
+        )
+        temp_path = None
         result.dst = out_path
         result.success = True
         result.size_after = out_path.stat().st_size
-        result.elapsed = time.perf_counter() - t0
         result.metadata_report = {
             "before": {kind: False for kind in METADATA_KINDS},
             "after": {kind: False for kind in METADATA_KINDS},
@@ -4787,29 +5820,10 @@ def _convert_file_vips(
         }
         result.warnings.append("backend: vips quality-only conversion; metadata and advanced transforms not applied")
         result.elapsed = time.perf_counter() - t0
-        source_delete_state = "not_requested"
-        if in_place:
-            source_delete_state = (
-                "not_needed" if _same_resolved_path(out_path, src) else "pending"
-            )
-        _journal_transition(
-            journal_opts, src, "committed", output=out_path,
-            result=result, source_delete=source_delete_state, clear_temp=True,
+        _settle_source(
+            journal_opts, src, result, [out_path],
+            in_place=in_place, keep_reason=keep_reason, source_before=source_before,
         )
-        if in_place and source_delete_state == "pending" and src.exists():
-            try:
-                src.unlink()
-                result.src_deleted = True
-                _journal_transition(
-                    journal_opts, src, "source_deleted", output=out_path,
-                    result=result, source_delete="deleted",
-                )
-            except OSError as e:
-                result.warnings.append(f"source delete failed after vips conversion: {e}")
-                _journal_transition(
-                    journal_opts, src, "committed", output=out_path,
-                    result=result, source_delete="failed",
-                )
         return result
     except Exception as e:
         result.error = str(e)
@@ -4828,11 +5842,7 @@ def _convert_file_vips(
             )
         return result
     finally:
-        if temp_path is not None:
-            try:
-                temp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        _discard_temp_output(temp_path)
 
 
 def convert_file(
@@ -4888,7 +5898,11 @@ def convert_file(
     avif_codec = opts.avif_codec
     png_lossy = opts.png_lossy
     backend = opts.backend
-    strip_fields = opts.strip_fields
+    strip_fields = opts.strip_fields or frozenset()
+    if "all" in strip_fields:
+        preserve_metadata = False
+    if not preserve_metadata:
+        strip_fields = frozenset({"all"})
     policy = _resource_policy_from_options(opts)
     _configure_heif_security_limit(policy.max_pixels)
     if backend == "vips":
@@ -4922,6 +5936,8 @@ def convert_file(
     img = None
     out_path = None
     temp_path = None
+    keep_reason = ""
+    source_before = _file_fingerprint(src)
 
     try:
         decode_started = time.perf_counter()
@@ -4938,6 +5954,7 @@ def convert_file(
             img, policy, started_at=decode_started,
         )
         result.dimensions_in = tuple(map(int, img.size))
+        left_out = _pictures_left_out(img)
 
         if preserve_metadata:
             meta = _ingest_adjacent_sidecars(src, meta, result)
@@ -4958,9 +5975,13 @@ def convert_file(
         if rotated is not None:
             img.close()
             img = rotated
-            # Refresh EXIF from the transposed image (orientation tag removed)
-            if "exif" in img.info:
-                meta["exif"] = img.info["exif"]
+        had_exif = "exif" in meta
+        meta = _output_metadata(meta, opts, result, groups=strip_fields)
+        # A block that couldn't be cleaned mustn't come back through ExifTool.
+        copy_tags = use_exiftool and ("exif" in meta or not had_exif)
+        # Set by every step below that changes a pixel. Rotation doesn't count:
+        # a lossless copy keeps the original pixels and their orientation tag.
+        pixels_changed = False
 
         # HDR tone mapping — detect PQ/HLG/wide-gamut source and apply curve
         # before subsequent sRGB / mode-flatten steps. Runs after EXIF-transpose
@@ -4970,6 +5991,7 @@ def convert_file(
             if hdr_kind:
                 old_img = img
                 img = _tone_map_hdr(img, tone_map)
+                pixels_changed = True
                 if old_img is not img:
                     old_img.close()
                 result.warnings.append(
@@ -5000,6 +6022,7 @@ def convert_file(
                     img = ImageCms.profileToProfile(
                         img, src_profile, dst_profile, outputMode="RGB",
                     )
+                    pixels_changed = True
                     if old_img is not img:
                         old_img.close()
                 # Replace the metadata ICC tag with the override.
@@ -5015,6 +6038,7 @@ def convert_file(
                 dst_profile = ImageCms.createProfile("sRGB")
                 old_img = img
                 img = ImageCms.profileToProfile(img, src_profile, dst_profile, outputMode="RGB")
+                pixels_changed = True
                 if old_img is not img:
                     old_img.close()
                 # Update ICC profile in metadata to sRGB
@@ -5024,6 +6048,7 @@ def convert_file(
                 result.warnings.append(f"sRGB conversion failed: {e}")
 
         # Resize if requested
+        size_before_resize = img.size
         if resize_mode == "max_dim" and resize_value > 0:
             w, h = img.size
             if max(w, h) > resize_value:
@@ -5042,12 +6067,14 @@ def convert_file(
             new_w = max(1, int(w * factor))
             new_h = max(1, int(h * factor))
             img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        pixels_changed = pixels_changed or img.size != size_before_resize
 
         # Editing layer (folded in from ImageForge) — adjustments, effects,
         # colored border. Applied after resize so effects match output pixels,
         # before canvas/watermark so those still sit on top.
         if _has_edits(opts):
             img = _apply_edits(img, opts, result)
+            pixels_changed = True
 
         # Canvas resize — pad to a fixed canvas with a background fill.
         if canvas:
@@ -5066,12 +6093,14 @@ def convert_file(
             else:
                 bg = bg_spec  # named color string — Pillow handles many
             img = _apply_canvas(img, canvas, bg)
+            pixels_changed = True
             result.warnings.append(f"canvas: padded to {canvas[0]}x{canvas[1]} on {bg_spec}")
 
         # Watermark — text or PNG overlay; applied after resize/canvas.
         if watermark:
             try:
                 img = _apply_watermark(img, watermark, policy)
+                pixels_changed = True
                 result.warnings.append(f"watermark: applied ({watermark.split('|')[0][:40]})")
             except DecodeResourceLimitError:
                 raise
@@ -5130,14 +6159,13 @@ def convert_file(
         no_processing = (
             resize_mode == "none"
             and not convert_to_srgb
-            and preserve_metadata
+            and not strip_fields
             and not watermark
             and canvas is None
             and tone_map == "none"
             and dpi is None
             and icc_override is None
             and not name_template
-            and not strip_fields
             and only_if_smaller_pct is None
             and quality_mode is None
             and not _has_edits(opts)
@@ -5149,66 +6177,6 @@ def convert_file(
             result.elapsed = time.perf_counter() - t0
             _journal_transition(opts, src, "skipped", result=result)
             return result
-
-        # Lossless recompress fast-path: JPEG -> JPEG via jpegoptim / jpegtran,
-        # pixel-bit-preserving. Bypasses the Pillow decode/encode chain entirely.
-        if (recompress_lossless and out_fmt == "JPEG" and src_ext in JPEG_EXTS
-                and HAS_JPEG_RECOMPRESS):
-            ext = ".jpg"
-            if in_place:
-                dest_dir = src.parent
-            else:
-                dest_dir = _structured_output_dir(src, output_dir, preserve_structure, base_dir)
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            stem_short = prefix + src.stem + suffix
-            out_path = dest_dir / (stem_short + ext)
-            same_output_as_source = in_place and _same_resolved_path(out_path, src)
-            if skip_existing and out_path.exists() and not same_output_as_source:
-                result.skipped = True
-                result.dst = out_path
-                result.size_after = out_path.stat().st_size
-                result.elapsed = time.perf_counter() - t0
-                _journal_transition(opts, src, "skipped", output=out_path, result=result)
-                return result
-            _journal_transition(opts, src, "prepared", output=out_path, result=result)
-            if same_output_as_source:
-                ok, tool = False, "same-path in-place recompress uses standard re-encode"
-            else:
-                ok, tool = _recompress_jpeg_lossless(src, out_path, not preserve_metadata)
-            if ok:
-                result.dst = out_path
-                result.size_after = out_path.stat().st_size
-                result.success = True
-                result.warnings.append(f"recompress: pixel-lossless via {tool}")
-                result.elapsed = time.perf_counter() - t0
-                source_delete_state = "not_requested"
-                if in_place:
-                    source_delete_state = (
-                        "not_needed" if _same_resolved_path(out_path, src) else "pending"
-                    )
-                _journal_transition(
-                    opts, src, "committed", output=out_path,
-                    result=result, source_delete=source_delete_state,
-                )
-                if in_place and source_delete_state == "pending" and src.exists():
-                    try:
-                        src.unlink()
-                        result.src_deleted = True
-                        _journal_transition(
-                            opts, src, "source_deleted", output=out_path,
-                            result=result, source_delete="deleted",
-                        )
-                    except OSError as e:
-                        result.warnings.append(f"source delete failed after recompress: {e}")
-                        _journal_transition(
-                            opts, src, "committed", output=out_path,
-                            result=result, source_delete="failed",
-                        )
-                return result
-            else:
-                result.warnings.append(
-                    f"recompress: {tool}; falling back to standard re-encode"
-                )
 
         ext_map = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "AVIF": ".avif", "TIFF": ".tiff", "JXL": ".jxl"}
         ext = getattr(plugin_encoder, "extension", None) if plugin_encoder is not None else ext_map.get(out_fmt, ".jpg")
@@ -5254,216 +6222,237 @@ def convert_file(
             _journal_transition(opts, src, "skipped", output=out_path, result=result)
             return result
 
-        # Handle name collisions
-        counter = 1
-        collision_dir = out_path.parent
-        while out_path.exists() and not same_output_as_source:
-            out_path = collision_dir / f"{stem}_{counter}{ext}"
-            counter += 1
+        if left_out and in_place:
+            keep_reason = left_out
+        elif left_out:
+            result.warnings.append(f"not everything was converted: {left_out}")
 
-        # Gather metadata
-        save_kwargs = {}
-        _active_strip = strip_fields or frozenset()
-        selective_strip_ok = True
-        if preserve_metadata and meta:
-            if "exif" in meta:
-                exif_data = meta["exif"]
-                if _active_strip and "all" not in _active_strip:
-                    exif_data = _strip_exif_fields(exif_data, _active_strip)
-                    if exif_data is None:
-                        selective_strip_ok = False
-                        result.warnings.append(
-                            "metadata: selective EXIF strip failed; EXIF omitted"
-                        )
-                if exif_data is not None:
-                    save_kwargs["exif"] = exif_data
-            if "icc_profile" in meta:
-                save_kwargs["icc_profile"] = meta["icc_profile"]
-            if "xmp" in meta and out_fmt in ("JPEG", "WEBP", "TIFF", "AVIF", "JXL"):
-                save_kwargs["xmp"] = meta["xmp"]
-            if (_active_strip and "all" not in _active_strip
-                    and selective_strip_ok):
-                result.warnings.append(
-                    f"metadata: selectively stripped {', '.join(sorted(_active_strip))}"
-                )
+        temp_path = _new_temp_output(out_path.parent, ext)
+        _journal_transition(
+            opts, src, "prepared", output=out_path, temp=temp_path, result=result,
+        )
 
-        # Format-specific options
-        if out_fmt == "JPEG":
-            # ICC-aware mode flattening — Pillow's blind .convert("RGB") on
-            # CMYK / LAB / wide-gamut RGB loses the embedded profile and
-            # produces the canonical iPhone "Display P3 → sRGB shift" bug
-            # (Apple Community 254814534, ImageMagick #4391).
-            if img.mode == "CMYK" and meta.get("icc_profile"):
-                try:
-                    src_p = ImageCms.ImageCmsProfile(io.BytesIO(meta["icc_profile"]))
-                    dst_p = ImageCms.createProfile("sRGB")
-                    img = ImageCms.profileToProfile(img, src_p, dst_p, outputMode="RGB")
-                    meta["icc_profile"] = ImageCms.ImageCmsProfile(dst_p).tobytes()
-                    save_kwargs["icc_profile"] = meta["icc_profile"]
-                except Exception as e:
-                    result.warnings.append(f"ICC-aware CMYK→RGB failed, falling back: {e}")
-                    img = img.convert("RGB")
-            elif img.mode == "CMYK":
-                # CMYK without ICC — use Pillow's built-in conversion (lossy but unavoidable).
-                img = img.convert("RGB")
-                result.warnings.append("CMYK input had no ICC profile; used naive K-channel conversion")
-            elif img.mode in ("RGBA", "LA", "PA", "P"):
-                img = img.convert("RGB")
-            save_kwargs["quality"] = jpeg_quality
-            save_kwargs["subsampling"] = 2 if chroma_subsampling else 0
-            save_kwargs["optimize"] = True
-            if progressive_jpeg:
-                save_kwargs["progressive"] = True
-        elif out_fmt == "PNG":
-            save_kwargs["optimize"] = True
-            save_kwargs["compress_level"] = png_compress_level
-        elif out_fmt == "WEBP":
-            if lossless_webp:
-                save_kwargs["lossless"] = True
-            else:
-                save_kwargs["quality"] = jpeg_quality
-            save_kwargs["method"] = 4
-        elif out_fmt == "TIFF":
-            if tiff_compression == "lzw":
-                save_kwargs["compression"] = "tiff_lzw"
-            elif tiff_compression == "deflate":
-                save_kwargs["compression"] = "tiff_deflate"
-            if _requires_bigtiff(img):
-                save_kwargs["big_tiff"] = True
-                result.warnings.append("tiff: using BigTIFF for >4 GB estimated output")
-        elif out_fmt == "AVIF":
-            save_kwargs["quality"] = jpeg_quality
-            save_kwargs["speed"] = avif_speed
-            if avif_codec and avif_codec != "auto":
-                save_kwargs["codec"] = avif_codec
-            # Pillow's AVIF encoder is 8-bit; warn instead of implying high
-            # bit-depth preservation for 10/12-bit HEIC sources.
-            bit_depth = meta.get("bit_depth")
-            if bit_depth and bit_depth > 8:
+        # Lossless recompress: JPEG to JPEG with the same pixels, through
+        # jpegoptim or jpegtran. Only possible while nothing changed the image.
+        encoded = False
+        expected_size = img.size
+        if recompress_lossless and out_fmt == "JPEG" and src_ext in JPEG_EXTS:
+            if pixels_changed or dpi or icc_override or quality_mode:
                 result.warnings.append(
-                    f"avif: Pillow AVIF output is 8-bit; source is {bit_depth}-bit. "
-                    "Use JPEG XL to preserve high bit depth."
+                    "recompress: not used, because other settings change the image"
                 )
-        elif out_fmt == "JXL":
-            save_kwargs["quality"] = jpeg_quality
-            save_kwargs["effort"] = 7
-            # Lossless JPEG -> JXL transcoding. libjxl's signature feature:
-            # bit-exact transcode with ~20 % size reduction, fully reversible
-            # (Wikipedia JXL, HN 35212522). pillow_jxl defaults to lossless
-            # JPEG reconstruction for JPEG sources; --lossless makes it
-            # explicit and logs a warning so users see the win.
-            if src.suffix.lower() in JPEG_EXTS:
-                save_kwargs["lossless_jpeg"] = True
-                result.warnings.append(
-                    "jxl: lossless JPEG reconstruction (bit-exact, reversible)"
-                )
-            # Wide-gamut / 10-bit preservation for HEIC source.
             else:
-                bit_depth = meta.get("bit_depth")
-                if bit_depth and bit_depth > 8:
-                    save_kwargs["bit_depth"] = bit_depth
+                encoded, tool = _recompress_jpeg_lossless(
+                    src, temp_path, not preserve_metadata, strip_fields,
+                )
+                if encoded:
+                    expected_size = result.dimensions_in
+                    result.warnings.append(f"recompress: pixel-lossless via {tool}")
+                elif in_place:
+                    # The original would be gone, so never settle for a lossy copy.
+                    _discard_temp_output(temp_path)
+                    temp_path = None
+                    result.skipped = True
+                    _keep_source(result, f"lossless recompress didn't run ({tool})")
+                    result.elapsed = time.perf_counter() - t0
+                    _journal_transition(
+                        opts, src, "skipped", result=result,
+                        source_delete="retained", clear_temp=True,
+                    )
+                    return result
+                else:
                     result.warnings.append(
-                        f"jxl: preserving {bit_depth}-bit depth from source HEIC"
+                        f"recompress: {tool}; falling back to standard re-encode"
                     )
 
-        # Optional DPI tag — JPEG/TIFF/PNG support dpi; ignore for others.
-        if dpi and out_fmt in ("JPEG", "PNG", "TIFF"):
-            save_kwargs["dpi"] = dpi
+        if not encoded:
+            if not preserve_metadata:
+                img = _drop_profile(img, meta, result)
+            save_kwargs = _metadata_save_args(out_fmt, meta)
 
-        # --quality-mode binary search: tune the quality kwarg to hit a size
-        # or PSNR target. Only meaningful for lossy formats with a quality knob.
-        if quality_mode and out_fmt in ("JPEG", "WEBP", "AVIF", "JXL"):
-            mode_name, target_val = quality_mode
-            best_q, best_sz, best_metric = _binary_search_quality(
-                img, out_fmt, target_val, mode_name, save_kwargs,
-            )
-            save_kwargs["quality"] = best_q
-            target_met = True
-            if mode_name == "target-kb" and best_sz > 0:
-                if best_sz / 1024.0 > target_val:
-                    target_met = False
-            elif mode_name in ("target-psnr", "target-ssimulacra2"):
-                if best_metric < target_val:
-                    target_met = False
-            msg = (
-                f"quality-mode {mode_name}: q={best_q}, "
-                f"size={best_sz}B, metric={best_metric:.2f}"
-            )
-            if not target_met:
-                msg += f" (target {target_val} not achieved at q={best_q})"
-            result.warnings.append(msg)
-        plugin_save_options = None
-        if plugin_encoder is not None:
-            plugin_save_options = dict(save_kwargs)
-            plugin_save_options.setdefault("quality", jpeg_quality)
-            plugin_save_options.update({
-                "fmt": out_fmt,
-                "extension": ext,
-                "preserve_metadata": preserve_metadata,
-                "source": str(src),
-            })
+            # Format-specific options
+            if out_fmt == "JPEG":
+                # ICC-aware mode flattening — Pillow's blind .convert("RGB") on
+                # CMYK / LAB / wide-gamut RGB loses the embedded profile and
+                # produces the canonical iPhone "Display P3 → sRGB shift" bug
+                # (Apple Community 254814534, ImageMagick #4391).
+                if img.mode == "CMYK" and meta.get("icc_profile"):
+                    try:
+                        src_p = ImageCms.ImageCmsProfile(io.BytesIO(meta["icc_profile"]))
+                        dst_p = ImageCms.createProfile("sRGB")
+                        img = ImageCms.profileToProfile(img, src_p, dst_p, outputMode="RGB")
+                        meta["icc_profile"] = ImageCms.ImageCmsProfile(dst_p).tobytes()
+                        save_kwargs["icc_profile"] = meta["icc_profile"]
+                    except Exception as e:
+                        result.warnings.append(f"ICC-aware CMYK→RGB failed, falling back: {e}")
+                        img = img.convert("RGB")
+                elif img.mode == "CMYK":
+                    # CMYK without ICC — use Pillow's built-in conversion (lossy but unavoidable).
+                    img = img.convert("RGB")
+                    result.warnings.append("CMYK input had no ICC profile; used naive K-channel conversion")
+                elif img.mode in ("RGBA", "LA", "PA", "P"):
+                    img = img.convert("RGB")
+                save_kwargs["quality"] = jpeg_quality
+                save_kwargs["subsampling"] = 2 if chroma_subsampling else 0
+                save_kwargs["optimize"] = True
+                if progressive_jpeg:
+                    save_kwargs["progressive"] = True
+            elif out_fmt == "PNG":
+                save_kwargs["optimize"] = True
+                save_kwargs["compress_level"] = png_compress_level
+            elif out_fmt == "WEBP":
+                if lossless_webp:
+                    save_kwargs["lossless"] = True
+                else:
+                    save_kwargs["quality"] = jpeg_quality
+                save_kwargs["method"] = 4
+            elif out_fmt == "TIFF":
+                if tiff_compression == "lzw":
+                    save_kwargs["compression"] = "tiff_lzw"
+                elif tiff_compression == "deflate":
+                    save_kwargs["compression"] = "tiff_deflate"
+                if _requires_bigtiff(img):
+                    save_kwargs["big_tiff"] = True
+                    result.warnings.append("tiff: using BigTIFF for >4 GB estimated output")
+            elif out_fmt == "AVIF":
+                save_kwargs["quality"] = jpeg_quality
+                save_kwargs["speed"] = avif_speed
+                if avif_codec and avif_codec != "auto":
+                    save_kwargs["codec"] = avif_codec
+                # Pillow's AVIF encoder is 8-bit; warn instead of implying high
+                # bit-depth preservation for 10/12-bit HEIC sources.
+                bit_depth = meta.get("bit_depth")
+                if bit_depth and bit_depth > 8:
+                    result.warnings.append(
+                        f"avif: Pillow AVIF output is 8-bit; source is {bit_depth}-bit. "
+                        "Use JPEG XL to preserve high bit depth."
+                    )
+            elif out_fmt == "JXL":
+                save_kwargs["quality"] = jpeg_quality
+                save_kwargs["effort"] = 7
+                # Lossless JPEG -> JXL transcoding. libjxl's signature feature:
+                # bit-exact transcode with ~20 % size reduction, fully reversible
+                # (Wikipedia JXL, HN 35212522). pillow_jxl defaults to lossless
+                # JPEG reconstruction for JPEG sources; --lossless makes it
+                # explicit and logs a warning so users see the win.
+                if src.suffix.lower() in JPEG_EXTS:
+                    save_kwargs["lossless_jpeg"] = True
+                    result.warnings.append(
+                        "jxl: lossless JPEG reconstruction (bit-exact, reversible)"
+                    )
+                # Wide-gamut / 10-bit preservation for HEIC source.
+                else:
+                    bit_depth = meta.get("bit_depth")
+                    if bit_depth and bit_depth > 8:
+                        save_kwargs["bit_depth"] = bit_depth
+                        result.warnings.append(
+                            f"jxl: preserving {bit_depth}-bit depth from source HEIC"
+                        )
 
-        # Atomic write: use temp file for in-place mode
-        if in_place:
-            fd, tmp_str = tempfile.mkstemp(
-                suffix=".imgconverter.tmp", dir=str(out_path.parent),
-            )
-            os.close(fd)
-            temp_path = Path(tmp_str)
-            _journal_transition(
-                opts, src, "prepared", output=out_path,
-                temp=temp_path, result=result,
-            )
+            # Optional DPI tag — JPEG/TIFF/PNG support dpi; ignore for others.
+            if dpi and out_fmt in ("JPEG", "PNG", "TIFF"):
+                save_kwargs["dpi"] = dpi
+
+            # From here on the encoders only see what save_kwargs hands them.
+            _forget_image_info(img)
+
+            # --quality-mode binary search: tune the quality kwarg to hit a size
+            # or PSNR target. Only meaningful for lossy formats with a quality knob.
+            if quality_mode and out_fmt in ("JPEG", "WEBP", "AVIF", "JXL"):
+                mode_name, target_val = quality_mode
+                best_q, best_sz, best_metric = _binary_search_quality(
+                    img, out_fmt, target_val, mode_name, save_kwargs,
+                )
+                save_kwargs["quality"] = best_q
+                target_met = True
+                if mode_name == "target-kb" and best_sz > 0:
+                    if best_sz / 1024.0 > target_val:
+                        target_met = False
+                elif mode_name in ("target-psnr", "target-ssimulacra2"):
+                    if best_metric < target_val:
+                        target_met = False
+                msg = (
+                    f"quality-mode {mode_name}: q={best_q}, "
+                    f"size={best_sz}B, metric={best_metric:.2f}"
+                )
+                if not target_met:
+                    msg += f" (target {target_val} not achieved at q={best_q})"
+                result.warnings.append(msg)
+            plugin_save_options = None
+            if plugin_encoder is not None:
+                plugin_save_options = dict(save_kwargs)
+                plugin_save_options.setdefault("quality", jpeg_quality)
+                plugin_save_options.update({
+                    "fmt": out_fmt,
+                    "extension": ext,
+                    "preserve_metadata": preserve_metadata,
+                    "source": str(src),
+                })
+
             if plugin_encoder is not None:
                 plugin_encoder.save(img, temp_path, dict(plugin_save_options or {}))
                 result.warnings.append(f"plugin encoder: {out_fmt}")
             else:
-                img.save(str(temp_path), out_fmt, **save_kwargs)
-        else:
-            _journal_transition(opts, src, "prepared", output=out_path, result=result)
-            if plugin_encoder is not None:
-                plugin_encoder.save(img, out_path, dict(plugin_save_options or {}))
-                result.warnings.append(f"plugin encoder: {out_fmt}")
-            else:
-                img.save(str(out_path), out_fmt, **save_kwargs)
+                _save_image(img, temp_path, out_fmt, save_kwargs, result)
 
-        # pngquant lossy optimization — 50-80% size reduction via quantization.
-        if png_lossy and out_fmt == "PNG" and PNGQUANT_PATH:
-            target = temp_path if in_place else out_path
-            try:
-                proc = subprocess.run(
-                    [PNGQUANT_PATH, "--force", "--output", str(target), "--quality=65-80",
-                     "--skip-if-larger", str(target)],
-                    capture_output=True, text=True, timeout=60,
+            # pngquant lossy optimization — 50-80% size reduction via quantization.
+            if png_lossy and out_fmt == "PNG" and PNGQUANT_PATH:
+                try:
+                    proc = _run_tool(
+                        [PNGQUANT_PATH, "--force", "--output", temp_path.name,
+                         "--quality=65-80", "--skip-if-larger", temp_path.name],
+                        timeout=60, cwd=temp_path.parent,
+                    )
+                    if proc.returncode == 0:
+                        result.warnings.append("png: pngquant lossy optimization applied")
+                    elif proc.returncode == 99:
+                        result.warnings.append("png: pngquant skipped (output not smaller)")
+                except Exception as e:
+                    result.warnings.append(f"pngquant failed: {e}")
+
+        # ExifTool pass: maker notes, IPTC and whatever else Pillow can't carry,
+        # plus values from a Google Photos sidecar. One run for all of it.
+        tagged = False
+        if HAS_EXIFTOOL and preserve_metadata:
+            copy_tags = copy_tags and not encoded
+            changes, notes = [], []
+            if meta.get("google_photos_sidecar"):
+                changes, notes = _takeout_changes(
+                    src, temp_path, meta, result, keep_location="gps" not in strip_fields,
                 )
-                if proc.returncode == 0:
-                    result.warnings.append("png: pngquant lossy optimization applied")
-                elif proc.returncode == 99:
-                    result.warnings.append("png: pngquant skipped (output not smaller)")
-            except Exception as e:
-                result.warnings.append(f"pngquant failed: {e}")
+            if copy_tags or changes:
+                tagged, msg = _run_exiftool_copy(
+                    src, temp_path, strip_fields, copy=copy_tags, dpi=dpi, changes=changes,
+                )
+                if tagged:
+                    if copy_tags:
+                        result.warnings.append(f"metadata: exiftool tag-copy ok ({msg})")
+                    result.warnings += notes
+                else:
+                    result.warnings.append(
+                        f"metadata: exiftool failed ({msg}); Pillow fallback applied"
+                    )
 
-        # Validate output file integrity. Image.verify() only checks the header;
-        # pair it with a re-open + size-match so a truncated encode is detected.
-        check_path = temp_path if in_place else out_path
-        if not check_path.exists() or check_path.stat().st_size == 0:
-            raise RuntimeError(f"Output file missing or empty: {check_path.name}")
-        try:
-            if plugin_encoder is not None:
-                result.warnings.append("plugin output: skipped Pillow integrity decode")
-            else:
-                with Image.open(str(check_path)) as verify_img:
-                    verify_img.verify()
-                with Image.open(str(check_path)) as decoded:
-                    dw, dh = decoded.size
-                    result.dimensions_out = (int(dw), int(dh))
-                    sw, sh = img.size
-                    if abs(dw - sw) > 1 or abs(dh - sh) > 1:
-                        raise RuntimeError(
-                            f"Output size {decoded.size} != source size {img.size}"
-                        )
-        except Exception as ve:
-            raise RuntimeError(f"Output validation failed: {ve}")
+        # Decode the finished file completely, after everything that writes to it.
+        if plugin_encoder is not None:
+            if not temp_path.exists() or temp_path.stat().st_size == 0:
+                raise RuntimeError(f"Output file missing or empty: {temp_path.name}")
+            try:
+                result.dimensions_out = _verify_output(temp_path, expected_size)
+            except RuntimeError:
+                # A plugin's own format may be one that only the plugin can read.
+                result.warnings.append("plugin output: couldn't be opened to check it")
+                keep_reason = keep_reason or "the plugin's output couldn't be checked"
+        else:
+            try:
+                result.dimensions_out = _verify_output(temp_path, expected_size)
+            except RuntimeError:
+                if not (tagged and _undo_exiftool(temp_path)):
+                    raise
+                result.dimensions_out = _verify_output(temp_path, expected_size)
+                result.warnings.append(
+                    "metadata: ExifTool damaged the file, so its changes were undone"
+                )
 
         _journal_transition(
             opts, src, "validated", output=out_path,
@@ -5476,57 +6465,31 @@ def convert_file(
         # avif, tiff). Failures don't fail the convert — just log a WARN.
         if FFPROBE_PATH and out_fmt in ("JPEG", "PNG", "WEBP", "AVIF", "TIFF"):
             try:
-                pr = subprocess.run(
+                pr = _run_tool(
                     [FFPROBE_PATH, "-v", "error", "-select_streams", "v:0",
                      "-show_entries", "stream=width,height", "-of", "csv=p=0",
-                     str(check_path)],
-                    capture_output=True, text=True, timeout=10,
+                     temp_path],
+                    timeout=10,
                 )
                 if pr.returncode == 0 and pr.stdout.strip():
                     dims = pr.stdout.strip().split(",")
                     if len(dims) >= 2:
                         ffw, ffh = int(dims[0]), int(dims[1])
-                        if (ffw, ffh) != img.size:
+                        if (ffw, ffh) != expected_size:
                             result.warnings.append(
                                 f"validator: ffprobe disagrees on dims "
-                                f"({ffw}x{ffh} vs Pillow {img.size})"
+                                f"({ffw}x{ffh} vs Pillow {expected_size})"
                             )
             except Exception:
                 pass
 
-        # ExifTool tag-copy pass — recovers MakerNotes / GPS sub-IFDs / IPTC
-        # / sidecar XMP that Pillow drops. Runs against the temp file so an
-        # ExifTool failure can't corrupt the live output. Skipped when the
-        # caller asked to strip metadata or explicitly opted out.
-        if use_exiftool and HAS_EXIFTOOL and preserve_metadata:
-            tagcopy_target = temp_path if in_place else out_path
-            ok, msg = _run_exiftool_copy(src, tagcopy_target,
-                                         strip_groups=_active_strip)
-            if ok:
-                result.warnings.append(f"metadata: exiftool tag-copy ok ({msg})")
-            else:
-                result.warnings.append(
-                    f"metadata: exiftool failed ({msg}); Pillow fallback applied"
-                )
-
-        # only-if-smaller: check BEFORE in-place rename to avoid
-        # destroying the source when the output doesn't meet the threshold.
-        pending_out = temp_path if (in_place and temp_path) else out_path
-        pending_size = pending_out.stat().st_size if pending_out.exists() else 0
+        # only-if-smaller: decided before the output gets its real name.
+        pending_size = temp_path.stat().st_size
         if only_if_smaller_pct is not None and only_if_smaller_pct > 0:
             threshold_ratio = (100.0 - only_if_smaller_pct) / 100.0
             if result.size_before > 0 and pending_size > 0 and (pending_size / result.size_before) > threshold_ratio:
-                if temp_path and temp_path.exists():
-                    try:
-                        temp_path.unlink()
-                    except OSError:
-                        pass
-                    temp_path = None
-                elif out_path.exists() and not _same_resolved_path(out_path, src):
-                    try:
-                        out_path.unlink()
-                    except OSError:
-                        pass
+                _discard_temp_output(temp_path)
+                temp_path = None
                 result.dst = None
                 result.success = False
                 result.skipped = True
@@ -5540,22 +6503,24 @@ def convert_file(
                 _journal_transition(opts, src, "deferred", result=result)
                 return result
 
-        # Atomic rename for in-place mode
-        if in_place:
-            os.replace(str(temp_path), str(out_path))
-            temp_path = None  # Rename succeeded, no temp to clean
+        _finalize_metadata_report(
+            result,
+            _metadata_presence_from_path(temp_path),
+            preserve_metadata,
+            src=src,
+        )
 
+        # Windows won't move a file that's still open.
+        img.close()
+        out_path = _commit_output(
+            temp_path, out_path, src, result,
+            in_place=in_place, keep_reason=keep_reason, source_before=source_before,
+        )
+        _discard_temp_output(temp_path)
+        temp_path = None
         result.dst = out_path
         result.size_after = pending_size
         result.success = True
-
-        _finalize_metadata_report(
-            result,
-            _metadata_presence_from_path(out_path),
-            preserve_metadata,
-            src=src,
-            dst=out_path,
-        )
 
         # Optional quality verification — butteraugli / ffmpeg-quality-metrics.
         # Cheap shell-out; only runs when caller asked for it.
@@ -5563,37 +6528,16 @@ def convert_file(
         # so the GUI/CLI pass it via the result.warnings post-write
         # block; see post-loop verify in _run_cli.
 
-        _run_sidecar_hooks(src, out_path, meta, result, emit_xmp_sidecar, in_place)
-
-        if preserve_metadata and meta.get("google_photos_sidecar"):
-            _apply_sidecar_metadata_via_exiftool(src, out_path, meta, result)
-
-        result.elapsed = time.perf_counter() - t0
-        source_delete_state = "not_requested"
-        if in_place:
-            source_delete_state = (
-                "not_needed" if _same_resolved_path(out_path, src) else "pending"
-            )
-        _journal_transition(
-            opts, src, "committed", output=out_path,
-            result=result, source_delete=source_delete_state, clear_temp=True,
+        _run_sidecar_hooks(
+            src, out_path, meta, result, emit_xmp_sidecar, in_place,
+            stripping=bool(strip_fields),
         )
 
-        # In-place mode: delete the original after successful conversion
-        if in_place and result.success and source_delete_state == "pending" and src.exists():
-            try:
-                src.unlink()
-                result.src_deleted = True
-                _journal_transition(
-                    opts, src, "source_deleted", output=out_path,
-                    result=result, source_delete="deleted",
-                )
-            except OSError as e:
-                result.warnings.append(f"source delete failed after conversion: {e}")
-                _journal_transition(
-                    opts, src, "committed", output=out_path,
-                    result=result, source_delete="failed",
-                )
+        result.elapsed = time.perf_counter() - t0
+        _settle_source(
+            opts, src, result, [out_path],
+            in_place=in_place, keep_reason=keep_reason, source_before=source_before,
+        )
 
     except Exception as e:
         result.error = str(e)
@@ -5605,25 +6549,16 @@ def convert_file(
             result.error_code = e.errno
         result.elapsed = time.perf_counter() - t0
         if result.success:
+            if in_place and not (result.src_replaced or result.src_kept_reason):
+                _keep_source(result, f"a later step failed: {e}")
             _journal_record_result(opts, result)
         else:
             _journal_transition(
                 opts, src, "failed", output=out_path, temp=temp_path,
                 result=result, error=result.error, error_code=result.error_code,
             )
-        # Clean up temp file on failure
-        if temp_path and temp_path.exists():
-            try:
-                temp_path.unlink()
-            except OSError:
-                pass
-        # Clean up partial output on failure
-        if (out_path and out_path.exists() and not result.success
-                and not _same_resolved_path(out_path, src)):
-            try:
-                out_path.unlink()
-            except OSError:
-                pass
+        # Nothing has a real name until it's finished, so only temp files go.
+        _discard_temp_output(temp_path)
     finally:
         if img is not None:
             try:
@@ -5817,9 +6752,13 @@ class ConvertWorker(QThread):
                     self.progress.emit(done, total)
                     self.file_done.emit(r)
                     if r.success:
-                        self.log.emit(f"[OK*] {f.name}: {r.warnings[-1] if r.warnings else 'ok'}")
+                        self.log.emit(f"[OK*] {f.name} -> {r.dst.name}{_source_note(r)}")
+                    elif r.skipped:
+                        self.log.emit(f"[SKIP*] {f.name}")
                     else:
                         self.log.emit(f"[FAIL*] {f.name}: {r.error}")
+                    for warn in r.warnings:
+                        self.log.emit(f"[WARN] {f.name}: {warn}")
                 animated_set = set(animated_files)
                 self.files = [f for f in self.files if f not in animated_set]
                 total = len(self.files) + done
@@ -5882,15 +6821,14 @@ class ConvertWorker(QThread):
                     self.file_done.emit(result)
 
                     if result.skipped:
-                        self.log.emit(f"[SKIP] {result.src.name} — output already exists")
+                        self.log.emit(f"[SKIP] {result.src.name}")
                     elif result.success:
                         saved = result.size_before - result.size_after
                         pct = (saved / result.size_before * 100) if result.size_before else 0
-                        deleted_tag = "  [source deleted]" if result.src_deleted else ""
                         self.log.emit(
                             f"[OK] {result.src.name} -> {result.dst.name}  "
                             f"({_fmt_size(result.size_before)} -> {_fmt_size(result.size_after)}, "
-                            f"{pct:+.1f}%)  [{result.elapsed:.2f}s]{deleted_tag}"
+                            f"{pct:+.1f}%)  [{result.elapsed:.2f}s]{_source_note(result)}"
                         )
                     else:
                         self.log.emit(f"[FAIL] {result.src.name}: {result.error}")
@@ -13632,7 +14570,10 @@ class MainWindow(QMainWindow):
         self._set_workflow_state(self.tr("Converting"), self.tr("Converting batch..."))
 
         if in_place:
-            self._log("In-place mode: converted files saved next to originals, source files will be deleted")
+            self._log(
+                "In-place mode: converted files are saved next to the originals, and the "
+                f"originals move to the {TRASH_NAME}"
+            )
 
         edit_values = self._gui_edit_values()
         gui_opts = ConvertOptions(
@@ -13823,7 +14764,8 @@ class MainWindow(QMainWindow):
         ok = sum(1 for r in results if r.success)
         skipped = sum(1 for r in results if r.skipped)
         fail = sum(1 for r in results if not r.success and not r.skipped)
-        deleted = sum(1 for r in results if r.src_deleted)
+        trashed = sum(1 for r in results if r.src_deleted or r.src_replaced)
+        kept = sum(1 for r in results if r.src_kept_reason)
         total_time = sum(r.elapsed for r in results)
         wall_time = time.perf_counter() - self._convert_start_time - self._paused_total
         saved = sum(r.size_before - r.size_after for r in results if r.success)
@@ -13833,8 +14775,10 @@ class MainWindow(QMainWindow):
             parts.append(self.tr("{} skipped").format(skipped))
         if fail:
             parts.append(self.tr("{} failed").format(fail))
-        if deleted:
-            parts.append(self.tr("{} sources deleted").format(deleted))
+        if trashed:
+            parts.append(self.tr("{} originals in the {}").format(trashed, TRASH_NAME))
+        if kept:
+            parts.append(self.tr("{} originals kept").format(kept))
         summary = self.tr(
             "{}: {}. Space {}: {}. Wall time: {} ({} processing)"
         ).format(
@@ -14383,7 +15327,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("-q", "--quality", type=int, default=92, help="JPEG/WebP quality 50-100 (default: 92)")
     p.add_argument("-w", "--workers", type=int, default=min(os.cpu_count() or 4, 8),
                    help="Parallel worker count (default: min(cpu_count, 8))")
-    p.add_argument("--in-place", action="store_true", help="Convert next to originals, delete source")
+    p.add_argument("--in-place", action="store_true", help=f"Convert next to originals and move each original to the {TRASH_NAME}")
     p.add_argument("--recursive", action="store_true", default=True, dest="recursive",
                    help="Scan subdirectories (default)")
     p.add_argument("--no-recursive", action="store_false", dest="recursive",
@@ -15238,8 +16182,8 @@ def _journal_record_result(opts: ConvertOptions | None, result: ConvertResult) -
     if result.success and opts and opts.in_place:
         if result.src_deleted:
             source_delete = "deleted"
-        elif any("source delete failed" in warning for warning in result.warnings):
-            source_delete = "failed"
+        elif result.src_replaced:
+            source_delete = "replaced"
         else:
             source_delete = "retained"
     _journal_transition(
@@ -15496,6 +16440,8 @@ def _watch_directory(args, input_dir: Path, output_dir: Path,
     watch_cancelled = False
 
     def _is_output_path(path: Path) -> bool:
+        if _is_temp_output(path):
+            return True
         return not in_place and output_is_inside_input and _path_is_within(path, output_root)
 
     try:
@@ -16235,23 +17181,21 @@ def _execute_when_done(action: str):
         sys.exit(EXIT_OK)
     if action == "sleep":
         if platform.system() == "Windows":
-            subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
-                           capture_output=True)
+            _run_tool(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
         elif platform.system() == "Darwin":
-            subprocess.run(["pmset", "sleepnow"], capture_output=True)
+            _run_tool(["pmset", "sleepnow"])
         else:
-            subprocess.run(["systemctl", "suspend"], capture_output=True)
+            _run_tool(["systemctl", "suspend"])
     elif action == "shutdown":
         if platform.system() == "Windows":
-            subprocess.run(["shutdown", "/s", "/t", "60", "/c",
-                            "ImgConverter: shutting down after batch conversion. "
-                            "Run 'shutdown /a' to cancel."], capture_output=True)
+            _run_tool(["shutdown", "/s", "/t", "60", "/c",
+                       "ImgConverter: shutting down after batch conversion. "
+                       "Run 'shutdown /a' to cancel."])
         elif platform.system() == "Darwin":
-            subprocess.run(["osascript", "-e",
-                            'tell application "System Events" to shut down'],
-                           capture_output=True)
+            _run_tool(["osascript", "-e",
+                       'tell application "System Events" to shut down'])
         else:
-            subprocess.run(["systemctl", "poweroff"], capture_output=True)
+            _run_tool(["systemctl", "poweroff"])
 
 
 class DedupUnavailableError(ImportError):
@@ -16785,10 +17729,12 @@ def _run_cli(args):
                     print(f"[SKIP*] {f.name}")
                 elif r.success:
                     ok_count += 1
-                    print(f"[OK*] {f.name}: {r.warnings[-1]}")
+                    print(f"[OK*] {f.name} -> {r.dst.name}{_source_note(r)}")
                 else:
                     fail_count += 1
                     print(f"[FAIL*] {f.name}: {r.error}")
+                for warn in r.warnings:
+                    print(f"[WARN] {f.name}: {warn}")
                 all_results.append(r)
                 _emit_progress("file_done", {
                     "file": str(r.src),
@@ -16922,11 +17868,10 @@ def _run_cli(args):
                     ok_count += 1
                     saved = result.size_before - result.size_after
                     pct = (saved / result.size_before * 100) if result.size_before else 0
-                    deleted_tag = "  [source deleted]" if result.src_deleted else ""
                     print(
                         f"[OK] ({done_count}/{total}) {result.src.name} -> {result.dst.name}  "
                         f"({_fmt_size(result.size_before)} -> {_fmt_size(result.size_after)}, "
-                        f"{pct:+.1f}%)  [{result.elapsed:.2f}s]{deleted_tag}"
+                        f"{pct:+.1f}%)  [{result.elapsed:.2f}s]{_source_note(result)}"
                     )
                 else:
                     fail_count += 1
@@ -16951,7 +17896,7 @@ def _run_cli(args):
                 if result.success and not result.skipped:
                     done_paths.add(str(result.src))
                     if getattr(args, "verify_quality", False):
-                        qline = _verify_quality(result.src, result.dst)
+                        qline = _verify_quality(result.src_trash_path or result.src, result.dst)
                         if qline:
                             print(f"[verify] {result.src.name}: {qline}")
                             result.warnings.append(f"verify: {qline}")
@@ -16962,7 +17907,7 @@ def _run_cli(args):
                                 "version": APP_VERSION,
                                 "timestamp": int(time.time()),
                                 "src": str(result.src),
-                                "src_hash": _file_sha256(result.src) if not result.src_deleted else "deleted",
+                                "src_hash": _file_sha256(_original_file(result)) if _original_file(result) else "deleted",
                                 "dst_hash": _file_sha256(result.dst) if result.dst and result.dst.exists() else "",
                                 "preset": {
                                     "format": args.format,
@@ -17003,7 +17948,7 @@ def _run_cli(args):
                                 "INSERT OR REPLACE INTO seen "
                                 "(src_hash, preset_hash, dst_hash, dst_size, ts) "
                                 "VALUES (?, ?, ?, ?, ?)",
-                                (_file_sha256(result.src) if not result.src_deleted else "",
+                                (_file_sha256(_original_file(result)) if _original_file(result) else "",
                                  cache_preset_key,
                                  _file_sha256(result.dst) if result.dst and result.dst.exists() else "",
                                  result.size_after, int(time.time())),
@@ -17064,6 +18009,16 @@ def _run_cli(args):
     summary_label = "Cancelled" if interrupted else "Done"
     print(f"\n{summary_label}: {ok_count} converted, {fail_count} failed, "
           f"{skip_count} skipped in {wall_time:.0f}s ({speed:.1f} files/sec)")
+    trashed_count = sum(1 for r in all_results if r.src_deleted or r.src_replaced)
+    kept_results = [r for r in all_results if r.src_kept_reason]
+    if trashed_count:
+        print(f"Originals: {trashed_count} moved to the {TRASH_NAME}")
+    if kept_results:
+        print(f"Originals: {len(kept_results)} kept")
+        for r in kept_results[:20]:
+            print(f"  {r.src.name}: {r.src_kept_reason}")
+        if len(kept_results) > 20:
+            print(f"  ... and {len(kept_results) - 20} more")
     _emit_progress("batch_done", {
         "ok": ok_count, "failed": fail_count, "skipped": skip_count,
         "cancelled": interrupted,
@@ -17125,6 +18080,8 @@ def _run_cli(args):
                     "size_out": r.size_after,
                     "elapsed": r.elapsed,
                     "src_deleted": r.src_deleted,
+                    "src_replaced": r.src_replaced,
+                    "src_kept_reason": r.src_kept_reason or None,
                     "metadata": r.metadata_report,
                     "error": _redact_report_message(r.error, (r.src, r.dst)) or None,
                     "error_code": r.error_code,

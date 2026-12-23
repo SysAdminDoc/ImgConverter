@@ -1,0 +1,441 @@
+"""What metadata an output carries, with and without ExifTool on the machine.
+
+Every test takes the ``exiftool`` fixture, which runs it twice: once with the
+real program and once as if it weren't installed.
+"""
+import io
+import json
+import struct
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image, ImageCms
+
+import imgconverter
+from imgconverter import HAS_AVIF, HAS_JXL, ConvertOptions, convert_file
+
+FORMATS = ["jpeg", "png", "webp", "tiff"]
+FORMATS += ["avif"] if HAS_AVIF else []
+FORMATS += ["jxl"] if HAS_JXL else []
+
+SERIAL, OWNER, LENS = "SN778899", "Pat Q. Owner", "SecretLens 50mm"
+XMP_SERIAL, SOFTWARE = "XSN445566", "SecretRaw 9.1"
+CITY, XMP_CITY = "Smalltownville", "Hiddenburg"
+CAPTION, COPYRIGHT = "Sunset over water", "Copyright 2026 Pat"
+XMP = f"""<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/"
+ xmlns:tiff="http://ns.adobe.com/tiff/1.0/" xmlns:aux="http://ns.adobe.com/exif/1.0/aux/"
+ xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"
+ xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+ xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
+ exif:GPSLatitude="52,13.5N" tiff:Orientation="6" tiff:Model="Secret X100"
+ aux:SerialNumber="{XMP_SERIAL}" xmp:CreatorTool="{SOFTWARE}" photoshop:City="{XMP_CITY}">
+<exif:GPSLongitude>4,54.2E</exif:GPSLongitude>
+<Iptc4xmpExt:LocationShown><rdf:Bag><rdf:li rdf:parseType="Resource">
+<exif:GPSLatitude>52,13.5N</exif:GPSLatitude><Iptc4xmpExt:City>{XMP_CITY}</Iptc4xmpExt:City>
+</rdf:li></rdf:Bag></Iptc4xmpExt:LocationShown>
+<dc:rights><rdf:Alt><rdf:li xml:lang="x-default">{COPYRIGHT}</rdf:li></rdf:Alt></dc:rights>
+</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>""".encode()
+TAKEOUT = {
+    "title": "photo.jpg", "description": "Oma's café 日本 🎉\nsecond line",
+    "photoTakenTime": {"timestamp": "1718712000"},
+    "geoData": {"latitude": 48.8584, "longitude": -2.2945},
+}
+
+
+@pytest.fixture(autouse=True)
+def _no_ffprobe(monkeypatch):
+    monkeypatch.setattr(imgconverter, "FFPROBE_PATH", None)
+
+
+@pytest.fixture(params=["with-exiftool", "without-exiftool"])
+def exiftool(request, monkeypatch) -> bool:
+    if request.param == "with-exiftool":
+        if not imgconverter.HAS_EXIFTOOL:
+            pytest.skip("ExifTool isn't installed")
+        return True
+    monkeypatch.setattr(imgconverter, "HAS_EXIFTOOL", False)
+    return False
+
+
+@pytest.fixture
+def needs_exiftool():
+    if not imgconverter.HAS_EXIFTOOL:
+        pytest.skip("ExifTool isn't installed")
+
+
+def full_exif(orientation=6, date="2026:05:01 14:00:00") -> bytes:
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    exif[0x010F], exif[0x0110], exif[0x0131] = "SecretMake", "Secret X100", SOFTWARE
+    exif[0x8298], exif[0x010E] = COPYRIGHT, CAPTION
+    details = exif.get_ifd(0x8769)
+    if date:
+        details[0x9003] = date
+    details[0xA430], details[0xA431], details[0xA434] = OWNER, SERIAL, LENS
+    details[0x927C] = b"SECRETNOTE\0" + SERIAL.encode()
+    exif[0x8769] = details
+    exif[0x8825] = {1: "N", 2: (52.0, 13.0, 30.0), 3: "E", 4: (4.0, 54.0, 12.0)}
+    return exif.tobytes()
+
+
+def iptc_block() -> bytes:
+    """A Photoshop segment with a caption and a city."""
+    records = b"".join(
+        b"\x1c\x02" + bytes([number]) + struct.pack(">H", len(text)) + text.encode()
+        for number, text in ((120, CAPTION), (90, CITY))
+    )
+    padding = b"\0" * (len(records) % 2)
+    return b"Photoshop 3.0\0" + b"8BIM\x04\x04\0\0" + struct.pack(">I", len(records)) + records + padding
+
+
+def picture(size=(120, 80)) -> Image.Image:
+    return Image.linear_gradient("L").resize(size).convert("RGB")
+
+
+def build_jpeg(path, *, profile=None, orientation=6, date="2026:05:01 14:00:00"):
+    buffer = io.BytesIO()
+    picture().save(
+        buffer, "JPEG", quality=92, exif=full_exif(orientation, date), xmp=XMP,
+        comment=f"taken by {OWNER}", icc_profile=profile or srgb_profile(),
+    )
+    block = iptc_block()
+    segment = b"\xff\xed" + struct.pack(">H", len(block) + 2) + block
+    data = buffer.getvalue()
+    # After the first segment, the way cameras and Photoshop place it.
+    first = 2 + 2 + struct.unpack_from(">H", data, 4)[0]
+    path.write_bytes(data[:first] + segment + data[first:])
+    return path
+
+
+def srgb_profile() -> bytes:
+    return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+
+def wide_profile() -> bytes:
+    """Display P3 primaries in a copy of the sRGB profile."""
+    data = bytearray(srgb_profile())
+    data[:] = bytes(data).replace("sRGB built-in".encode("utf-16-be"), "P3 test space".encode("utf-16-be"))
+    primaries = {
+        b"rXYZ": (0.51512, 0.24120, -0.00105), b"gXYZ": (0.29198, 0.69225, 0.04189),
+        b"bXYZ": (0.15710, 0.06657, 0.78407),
+    }
+    for index in range(struct.unpack_from(">I", data, 128)[0]):
+        name, offset, _size = struct.unpack_from(">4sII", data, 132 + 12 * index)
+        if name in primaries:
+            struct.pack_into(">3i", data, offset + 8, *(round(v * 65536) for v in primaries[name]))
+    return bytes(data)
+
+
+def read_tags(paths) -> dict:
+    """All tags ExifTool finds, by file name. Runs outside the code under test."""
+    lines = ["-charset", "filename=UTF8", "-j", "-a", "-G1", "-struct", "-ee", "-n", *map(str, paths)]
+    done = subprocess.run(
+        [imgconverter.EXIFTOOL_PATH, "-@", "-"], input="\n".join(lines).encode() + b"\n",
+        capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    entries = json.loads(done.stdout.decode("utf-8"))
+    return {entry["SourceFile"].replace("\\", "/").rsplit("/", 1)[-1]: entry for entry in entries}
+
+
+def option_values(strip: str) -> dict:
+    if strip == "all":
+        return {"preserve_metadata": False}
+    return {"strip_fields": frozenset(strip.split("+"))}
+
+
+LOCATION_TEXT = (CITY, XMP_CITY, "52,13.5N", "4,54.2E")
+DEVICE_TEXT = (SERIAL, XMP_SERIAL, OWNER, LENS, SOFTWARE, "SecretMake", "Secret X100", "SECRETNOTE")
+
+
+def leftovers(path, strip: str) -> list[str]:
+    """Look for stripped values in the raw file, whatever tag they might sit in."""
+    data = path.read_bytes()
+    texts = {
+        "gps": LOCATION_TEXT, "device": DEVICE_TEXT,
+        "gps+device": LOCATION_TEXT + DEVICE_TEXT,
+        "all": LOCATION_TEXT + DEVICE_TEXT + (CAPTION, COPYRIGHT),
+    }[strip]
+    if strip == "device":
+        texts = tuple(text for text in texts if text != OWNER)  # the comment stays
+    if strip == "gps+device":
+        texts = tuple(text for text in texts if text != OWNER)
+    found = [text for text in texts if text.encode() in data]
+    with Image.open(path) as image:
+        exif = image.getexif()
+        if "gps" in strip or strip == "all":
+            found += ["GPS block"] if 0x8825 in exif else []
+        details = exif.get_ifd(0x8769)
+        if "device" in strip or strip == "all":
+            found += [hex(tag) for tag in imgconverter.DEVICE_EXIF_TAGS if tag in exif or tag in details]
+    return found
+
+
+@pytest.mark.parametrize("strip", ["all", "gps", "device", "gps+device"])
+def test_stripped_metadata_is_gone_in_every_format(tmp_path, exiftool, strip):
+    src = build_jpeg(tmp_path / "photo.jpg")
+    (tmp_path / "photo.jpg.json").write_text(json.dumps(TAKEOUT), encoding="utf-8")
+    (tmp_path / "photo.mov").write_bytes(b"video with " + CITY.encode())
+    out = tmp_path / "out"
+    outputs = []
+    for fmt in FORMATS:
+        result = convert_file(src, out / fmt, opts=ConvertOptions(
+            fmt=fmt, emit_xmp_sidecar=True, dpi=(300, 300), **option_values(strip),
+        ))
+        assert result.success, result.error
+        outputs.append(result.dst.replace(out / f"{fmt}-photo{result.dst.suffix}"))
+        assert not (out / fmt / "photo.mov").exists()
+        sidecar = out / fmt / f"photo{result.dst.suffix}.xmp"
+        if strip == "all":
+            assert not sidecar.exists()
+        else:
+            text = sidecar.read_bytes().decode()
+            assert COPYRIGHT in text
+            assert not [value for value in (LOCATION_TEXT if "gps" in strip else ()) if value in text]
+            assert not [value for value in (DEVICE_TEXT if "device" in strip else ()) if value in text]
+    assert {path.name: leftovers(path, strip) for path in outputs} == {
+        path.name: [] for path in outputs
+    }
+    if not exiftool:
+        return
+    unwanted = {
+        "gps": ("GPS", "Latitude", "Longitude", ":City"),
+        "device": ("Make", "Model", "Serial", "Lens", "Owner", "MakerNote", "CreatorTool"),
+    }
+    unwanted["gps+device"] = unwanted["gps"] + unwanted["device"]
+    unwanted["all"] = unwanted["gps+device"] + ("XMP", "IPTC", "Comment", "Description", "Copyright")
+    for name, tags in read_tags(outputs).items():
+        # The ICC header names the screen type its profile is for, not the camera.
+        bad = [tag for tag in tags if not tag.startswith("ICC-header:")
+               and any(word in tag for word in unwanted[strip])]
+        assert not bad, (name, bad)
+        if strip == "gps":
+            assert tags["IFD0:Make"] == "SecretMake" and tags["ExifIFD:SerialNumber"] == SERIAL, name
+
+
+@pytest.mark.parametrize("strip", ["all", "gps"])
+@pytest.mark.parametrize("kind", ["PNG", "WEBP", "TIFF", "HEIF"])
+def test_stripping_works_for_every_kind_of_source(tmp_path, exiftool, kind, strip):
+    suffix = {"PNG": ".png", "WEBP": ".webp", "TIFF": ".tif", "HEIF": ".heic"}[kind]
+    src = tmp_path / f"photo{suffix}"
+    arguments = {"exif": full_exif(1)}
+    if kind == "PNG":
+        from PIL.PngImagePlugin import PngInfo
+        text = PngInfo()
+        text.add_itxt("XML:com.adobe.xmp", XMP.decode())
+        arguments["pnginfo"] = text
+    else:
+        arguments["xmp"] = XMP
+    picture().save(src, kind, **arguments)
+    for fmt in ("jpeg", "png", "jxl" if HAS_JXL else "webp"):
+        result = convert_file(src, tmp_path / fmt, opts=ConvertOptions(
+            fmt=fmt, resize_mode="scale", resize_value=50, **option_values(strip)))
+        assert result.success, result.error
+        assert leftovers(result.dst, strip) == [], fmt
+
+
+@pytest.mark.parametrize("strip", ["all", "gps", "device"])
+def test_animation_frames_and_pages_are_stripped(tmp_path, exiftool, strip):
+    src = tmp_path / "loop.webp"
+    frames = [picture().rotate(angle) for angle in (0, 90)]
+    frames[0].save(src, save_all=True, append_images=frames[1:], duration=50, exif=full_exif(1), xmp=XMP)
+    options = option_values(strip)
+    whole = imgconverter._convert_animated_or_sequence(
+        src, tmp_path / "whole", "png", False, opts=ConvertOptions(fmt="png", **options))
+    pages = imgconverter._convert_animated_or_sequence(
+        src, tmp_path / "pages", "jpeg", True, opts=ConvertOptions(fmt="jpeg", **options))
+    assert whole.success and pages.success, (whole.error, pages.error)
+    for path in [whole.dst, *(tmp_path / "pages").glob("*.jpg")]:
+        assert leftovers(path, strip) == [], path.name
+
+
+def test_gps_strip_keeps_everything_else(tmp_path, exiftool):
+    src = build_jpeg(tmp_path / "photo.jpg", profile=wide_profile())
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(
+        fmt="jpeg", strip_fields=frozenset({"gps"})))
+    assert result.success, result.error
+    with Image.open(result.dst) as image:
+        assert image.info["icc_profile"] == wide_profile()
+        exif = image.getexif()
+        assert exif[0x8298] == COPYRIGHT and exif[0x010F] == "SecretMake"
+        assert COPYRIGHT.encode() in image.info["xmp"]
+
+
+def test_unreadable_xmp_is_left_out_when_stripping(tmp_path, exiftool):
+    src = tmp_path / "photo.jpg"
+    picture().save(src, xmp=b"<x:xmpmeta GPSLatitude='52,13.5N'")
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(
+        fmt="webp", strip_fields=frozenset({"gps"})))
+    assert result.success, result.error
+    assert b"52,13.5N" not in result.dst.read_bytes()
+    assert any("XMP block couldn't be cleaned" in warning for warning in result.warnings)
+
+
+@pytest.mark.parametrize("strip", ["all", "gps", "device"])
+def test_lossless_recompress_strips_without_touching_pixels(tmp_path, monkeypatch, strip):
+    src = build_jpeg(tmp_path / "photo.jpg", profile=wide_profile())
+    # A motion photo keeps its video, location included, behind the picture.
+    src.write_bytes(src.read_bytes() + b"MotionPhoto_Data" + CITY.encode())
+    monkeypatch.setattr(imgconverter, "HAS_EXIFTOOL", False)
+    monkeypatch.setattr(imgconverter, "JPEGOPTIM_PATH", "jpegoptim")
+    monkeypatch.setattr(
+        imgconverter, "_run_tool", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout="", stderr=""))
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(
+        fmt="jpeg", recompress_lossless=True, **option_values(strip)))
+    assert result.success, result.error
+    assert any("pixel-lossless" in warning for warning in result.warnings)
+    assert leftovers(result.dst, strip) == []
+    with Image.open(src) as before, Image.open(result.dst) as after:
+        assert before.tobytes() == after.tobytes()
+        # Same stored pixels, so the rotation has to survive.
+        assert after.getexif()[0x0112] == 6
+        assert after.info["icc_profile"] == wide_profile()
+
+
+@pytest.mark.parametrize("source", ["jpeg", "tiff", "sidecar"])
+def test_outputs_are_upright_once(tmp_path, exiftool, source):
+    if source == "jpeg":
+        src = build_jpeg(tmp_path / "photo.jpg")
+        size = (80, 120)
+    elif source == "tiff":
+        src, size = tmp_path / "photo.tif", (80, 120)
+        picture().save(src, exif=full_exif(6))
+    else:
+        # The sidecar's rotation describes the RAW file it came from.
+        src, size = tmp_path / "photo.bmp", (120, 80)
+        picture().save(src)
+        (tmp_path / "photo.xmp").write_bytes(XMP)
+    outputs = []
+    for fmt in FORMATS:
+        result = convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt=fmt, dpi=(300, 300)))
+        assert result.success, result.error
+        with Image.open(result.dst) as image:
+            assert image.size == size, fmt
+            assert image.getexif().get(0x0112, 1) == 1, fmt
+            assert b"tiff:Orientation" not in result.dst.read_bytes(), fmt
+        outputs.append(result.dst)
+    if exiftool:
+        for name, tags in read_tags(outputs).items():
+            rotations = {value for tag, value in tags.items() if tag.endswith(":Orientation")}
+            assert rotations <= {1}, (name, rotations)
+
+
+def test_exiftool_does_not_restore_the_old_color_profile(tmp_path, needs_exiftool):
+    src = build_jpeg(tmp_path / "photo.jpg", profile=wide_profile())
+    for fmt in ("jpeg", "png", "tiff"):
+        result = convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt=fmt, convert_to_srgb=True))
+        assert result.success, result.error
+        with Image.open(result.dst) as image:
+            assert image.info["icc_profile"] != wide_profile(), fmt
+
+
+def test_exiftool_copy_leaves_tiff_layout_alone(tmp_path, needs_exiftool):
+    src = tmp_path / "scan.tif"
+    picture().save(src, compression="jpeg", tiffinfo={0x010F: "Acme"})
+    for compression in ("lzw", "deflate"):
+        result = convert_file(src, tmp_path / compression, opts=ConvertOptions(
+            fmt="tiff", tiff_compression=compression, resize_mode="scale", resize_value=50))
+        assert result.success, result.error
+        with Image.open(result.dst) as image:
+            image.load()
+            assert image.size == (60, 40)
+
+
+def test_exiftool_keeps_maker_notes_gps_and_iptc(tmp_path, needs_exiftool):
+    src = build_jpeg(tmp_path / "photo.jpg")
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt="jpeg", dpi=(300, 300)))
+    assert result.success, result.error
+    tags = read_tags([result.dst])["photo.jpg"]
+    assert tags["IFD0:XResolution"] == 300
+    assert tags["GPS:GPSLatitude"] == pytest.approx(52.225)
+    assert tags["IPTC:City"] == CITY and tags["IPTC:Caption-Abstract"] == CAPTION
+    with Image.open(result.dst) as image:
+        assert image.getexif().get_ifd(0x8769)[0x927C].startswith(b"SECRETNOTE")
+
+
+@pytest.mark.parametrize("name", ["фото 日本.jpg", "100%free.jpg", "50%.jpg", "[1] a,b.jpg"])
+def test_exiftool_copy_reads_any_file_name(tmp_path, needs_exiftool, name):
+    folder = tmp_path / "café 100%done"
+    folder.mkdir()
+    src = build_jpeg(folder / name)
+    result = convert_file(src, folder / "out", opts=ConvertOptions(fmt="jpeg", dpi=(300, 300)))
+    assert result.success, result.error
+    assert any("exiftool tag-copy ok" in warning for warning in result.warnings), result.warnings
+    assert read_tags([result.dst])[result.dst.name]["IPTC:City"] == CITY
+
+
+def test_output_is_restored_when_exiftool_breaks_it(tmp_path, monkeypatch):
+    src = build_jpeg(tmp_path / "photo.jpg")
+
+    def broken_copy(_src, dst, *_args, **_kwargs):
+        dst.rename(dst.with_name(dst.name + "_original"))
+        dst.write_bytes(b"\xff\xd8 not a picture")
+        return True, "metadata copied"
+
+    monkeypatch.setattr(imgconverter, "HAS_EXIFTOOL", True)
+    monkeypatch.setattr(imgconverter, "_run_exiftool_copy", broken_copy)
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt="jpeg", dpi=(300, 300)))
+    assert result.success, result.error
+    with Image.open(result.dst) as image:
+        image.load()
+    assert any("changes were undone" in warning for warning in result.warnings)
+    assert [path.name for path in (tmp_path / "out").iterdir()] == ["photo.jpg"]
+
+
+def test_takeout_keeps_the_camera_time_and_fills_a_missing_one(tmp_path, needs_exiftool):
+    kept = build_jpeg(tmp_path / "kept.jpg")
+    missing = build_jpeg(tmp_path / "missing.jpg", date=None)
+    outputs = []
+    for src in (kept, missing):
+        src.with_name(src.name + ".json").write_text(json.dumps(TAKEOUT), encoding="utf-8")
+        result = convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt="jpeg", dpi=(300, 300)))
+        assert result.success, result.error
+        outputs.append(result.dst)
+    tags = read_tags(outputs)
+    assert tags["kept.jpg"]["ExifIFD:DateTimeOriginal"] == "2026:05:01 14:00:00"
+    assert "ExifIFD:OffsetTimeOriginal" not in tags["kept.jpg"]
+    assert tags["missing.jpg"]["ExifIFD:DateTimeOriginal"] == "2024:06:18 12:00:00"
+    assert tags["missing.jpg"]["ExifIFD:OffsetTimeOriginal"] == "+00:00"
+    assert tags["kept.jpg"]["IFD0:ImageDescription"].replace("\r\n", "\n") == TAKEOUT["description"]
+    assert tags["kept.jpg"]["GPS:GPSLatitude"] == pytest.approx(48.8584)
+
+
+@pytest.mark.parametrize("sidecar", [
+    {"title": "x", "photoTakenTime": "yesterday"},
+    {"title": "x", "photoTakenTime": {"timestamp": "soon"}},
+    {"title": "x", "geoData": {"latitude": "north", "longitude": None}},
+])
+def test_odd_takeout_values_do_not_stop_a_conversion(tmp_path, exiftool, sidecar):
+    src = tmp_path / "photo.png"
+    picture().save(src)
+    (tmp_path / "photo.png.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    assert convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt="jpeg")).success
+
+
+def test_old_thumbnail_is_not_carried_over(tmp_path, exiftool):
+    """The stored preview shows the picture before a crop, blur or watermark."""
+    thumb = io.BytesIO()
+    picture((40, 30)).save(thumb, "JPEG")
+    data = bytearray(full_exif(1)[6:])
+    (first,) = struct.unpack_from("<I" if data[:2] == b"II" else ">I", data, 4)
+    order = "<" if data[:2] == b"II" else ">"
+    (count,) = struct.unpack_from(order + "H", data, first)
+    second = len(data) + len(data) % 2
+    data += bytes(second - len(data))
+    struct.pack_into(order + "I", data, first + 2 + 12 * count, second)
+    data += struct.pack(order + "H", 3)
+    data += struct.pack(order + "HHIHH", 0x0103, 3, 1, 6, 0)
+    data += struct.pack(order + "HHII", 0x0201, 4, 1, second + 2 + 36 + 4)
+    data += struct.pack(order + "HHII", 0x0202, 4, 1, len(thumb.getvalue()))
+    data += struct.pack(order + "I", 0) + thumb.getvalue()
+    src = tmp_path / "photo.jpg"
+    picture().save(src, exif=b"Exif\0\0" + bytes(data))
+    assert thumb.getvalue()[-200:] in src.read_bytes()
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(
+        fmt="jpeg", resize_mode="scale", resize_value=50))
+    assert result.success, result.error
+    assert thumb.getvalue()[-200:] not in result.dst.read_bytes()
+    with Image.open(result.dst) as image:
+        assert image.getexif()[0x8298] == COPYRIGHT

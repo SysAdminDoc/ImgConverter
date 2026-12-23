@@ -84,8 +84,8 @@ Run `imgconverter --install-deps` to install all required + optional Python pack
 - **Crash-recoverable batch journal** — CLI batches atomically persist per-file conversion states and hashed source/output evidence, so `--resume` retries incomplete work and validates committed artifacts without storing absolute source paths
 - **CLI mode** — headless conversion via `--input` flag with full feature parity (all GUI options exposed as flags)
 - **Plugin trust manager** — GUI inventory for trusted, changed, missing, and untrusted file or package entry-point plugins without executing them; v1 API and network/storage declarations are reviewed alongside the hash
-- **In-place conversion** — convert next to the original and delete the source file
-- **Atomic writes** — in-place mode uses temp file + atomic rename for crash-safe conversion
+- **In-place conversion**: convert next to the original, then move the original to the Recycle Bin
+- **Safe writes**: every output is written to a temp file and fully decoded before it gets its real name. Nothing is ever overwritten; a taken name gets a number
 - **Output validation** — verifies file exists, size > 0, and passes integrity check before accepting
 - **Disk space pre-check** — blocks conversion if estimated output exceeds available space, warns at 80%
 - **Strip metadata** — option to remove all EXIF/ICC/XMP from output files
@@ -156,7 +156,7 @@ Before publishing a local release candidate, run `python packaging/release_gate.
 4. Select the contextual **Convert N images** action in the anchored action dock
 5. Expand **Advanced options** or **Input format filters** only when the workflow needs them; output defaults to `source/converted/`
 
-Toggle **"Convert in place after verified output"** to save output next to each source file and delete the original after validation succeeds.
+Toggle **"Convert in place after verified output"** to save output next to each source file. Once an output is written and checked, its original moves to the Recycle Bin. An original stays put when not every page or frame was written, or when it can't be moved to the Recycle Bin, and the summary says so.
 
 ### GUI localization
 
@@ -192,7 +192,7 @@ python imgconverter.py --files ./IMG_001.heic ./render.png -o ./output -f webp
 # Dry run — list files that would be converted
 python imgconverter.py --input ./photos --dry-run
 
-# In-place conversion (saves next to originals, deletes source)
+# In-place conversion (saves next to originals, originals go to the Recycle Bin)
 python imgconverter.py --input ./photos --in-place
 
 # Strip metadata and resize
@@ -242,14 +242,14 @@ python imgconverter.py --history
 | `-f`, `--format` | Output format: `auto`, `jpeg`, `png`, `webp`, `avif`, `tiff`, `jxl`, or a trusted plugin encoder format |
 | `-q`, `--quality` | JPEG/WebP quality 50–100 (default: 92) |
 | `-w`, `--workers` | Parallel worker count (default: min(cpu_count, 8)) |
-| `--in-place` | Convert next to originals, delete source |
+| `--in-place` | Convert next to originals and move each original to the Recycle Bin |
 | `--recursive` | Scan subdirectories (default) |
 | `--no-recursive` | Only scan top-level directory |
 | `--dry-run` | List files and exit without converting |
 | `--proof N` | Convert N representative files to a temp folder, report size deltas, then exit |
-| `--strip-metadata` | Remove all EXIF/ICC/XMP from output |
-| `--strip-gps` | Strip GPS/location data while preserving copyright and color profiles |
-| `--strip-device` | Strip camera make/model/serial numbers (combine with `--strip-gps` for full privacy) |
+| `--strip-metadata` | Remove all metadata from output. Colors are converted to sRGB first, since the color profile goes too |
+| `--strip-gps` | Strip GPS data and place names while preserving copyright and color profiles |
+| `--strip-device` | Strip camera make, model, lens, serial numbers and owner (combine with `--strip-gps` for full privacy) |
 | `--resize` | Resize images, e.g. `max_dim:1920` or `scale:50` |
 | `--skip-existing` | Skip files where output already exists |
 | `--progressive` | Save JPEGs as progressive |

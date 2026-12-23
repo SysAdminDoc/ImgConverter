@@ -4441,6 +4441,34 @@ class TestVipsBackend:
         assert result.dst.suffix == ".jpg"
         assert result.dst.stat().st_size > 0
 
+    def test_vips_reports_the_savers_it_has(self):
+        """The check used to call a pyvips function that doesn't exist."""
+        import imgconverter
+        if not imgconverter.HAS_VIPS:
+            pytest.skip("pyvips not installed")
+        available = {fmt: imgconverter._vips_format_available(fmt) for fmt in ("jpeg", "png", "webp", "tiff")}
+        assert available == {"jpeg": True, "png": True, "webp": True, "tiff": True}
+        assert not imgconverter._vips_format_available("bmp")
+
+    def test_vips_bakes_rotation_and_color_before_stripping(self, tmp_workdir):
+        import imgconverter
+        if not imgconverter.HAS_VIPS:
+            pytest.skip("pyvips not installed")
+        from PIL import ImageCms
+        src = tmp_workdir / "sideways.jpg"
+        img = Image.new("RGB", (40, 20), (200, 30, 30))
+        exif = img.getexif()
+        exif[0x0112] = 6
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        img.save(src, quality=95, exif=exif.tobytes(), icc_profile=profile)
+        result = convert_file(src, tmp_workdir / "out", fmt="png", backend="vips",
+                              preserve_metadata=False)
+        assert result.success, result.error
+        with Image.open(result.dst) as out:
+            assert out.size == (20, 40)
+            assert not out.info.get("icc_profile") and not dict(out.getexif())
+            assert all(abs(a - b) < 12 for a, b in zip(out.convert("RGB").getpixel((10, 20)), (200, 30, 30)))
+
     def test_vips_rejects_metadata_preserve(self, rgb_image, tmp_workdir):
         from imgconverter import HAS_VIPS
         if not HAS_VIPS:
@@ -4464,6 +4492,12 @@ class TestVipsBackend:
             @staticmethod
             def new_from_file(_path, **_kwargs):
                 return FakeImage()
+
+            def autorot(self):
+                return self
+
+            def get_fields(self):
+                return []
 
             def write_to_file(self, _path, **kwargs):
                 captured.update(kwargs)

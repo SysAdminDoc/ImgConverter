@@ -4,6 +4,35 @@ All notable changes to ImgConverter will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- In-place originals go to the Recycle Bin (Trash on macOS and Linux). When a file can't be moved there, it stays where it is and the summary lists it.
+- `--use-processes` needs about 740 MB less memory per worker.
+- Batches with ExifTool run about five times faster, because one ExifTool process handles many files. No console windows flash up for helper programs.
+
+### Fixed
+
+- In-place runs could lose photos. Workers that wanted the same output name overwrote each other, and both originals were then deleted. Every output now claims its own name.
+- Multi-page TIFF, HEIC bursts, animations and stereo photos kept only their first picture in an in-place run while the source was deleted. The source now stays, and the result says "kept original: 1 of 3 frames written".
+- Lossless recompress, animated output, page exports and the libvips backend no longer write over other files or their own source. Every path writes a temp file, decodes it completely, and only then gives it a real name.
+- In-place lossless recompress keeps the original when no optimizer is installed. It used to re-encode it with quality loss.
+- Lossless recompress steps aside when you also resize or edit the image. It used to ignore the edits.
+- Page exports with a template that has no `{seq}` get a page number. They used to end up as one file.
+- The libvips backend refused every format because of a wrong library call. It works again, turns photos the right way up and keeps their colors.
+- An existing `.xmp`, Live Photo video or depth map next to an output isn't overwritten anymore.
+- A crash or power failure during an in-place run can't leave a photo without its name or with an empty file anymore.
+- In-place runs keep the source when an icon file holds several sizes, when an animation lost frames, or when a plugin's output can't be opened to check it. Phone photos with an HDR gain map count as one picture.
+- The libvips backend refuses cut-off files instead of filling the missing part with gray, handles large rotated photos, and closes WebP sources so they can be moved.
+- Exported pages get normal file permissions. On Windows with Python 3.13 only the current user could open them.
+- Photos with camera or GPS details couldn't be saved as LZW or Deflate TIFF ("Error setting from dictionary"). They can now, and the details are kept.
+- `--strip-metadata`, `--strip-gps` and `--strip-device` now remove what they name in every format. JPEG XL kept GPS and serial numbers, XMP kept its own copy of the location, and a Google Photos sidecar put it back. Live Photo videos and HDR originals aren't copied along when you strip.
+- Colors stay right with `--strip-metadata`. The image is converted to sRGB before its color profile is dropped.
+- Outputs made with ExifTool installed no longer carry a "Rotate 180" tag, and `--srgb` no longer gets the old color profile back.
+- ExifTool also reads photos whose name has characters outside the system's language, or a percent sign.
+- If ExifTool damages an output, its changes are undone. The finished file is checked after ExifTool ran.
+- Google Photos sidecars never replace the camera's own capture time. A missing time is written with its UTC offset.
+- `--recompress` strips metadata as asked, keeps the rotation, and works on read-only files and in folders with non-English names.
+
 ## [v3.9.3] — 2026-08-12
 
 ### Changed

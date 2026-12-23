@@ -161,15 +161,17 @@ def test_exiftool_copy_resets_orientation_after_pixel_transpose(tmp_workdir, mon
     monkeypatch.setattr(imgconverter, "HAS_EXIFTOOL", True)
     monkeypatch.setattr(imgconverter, "EXIFTOOL_PATH", "exiftool")
 
-    def fake_run(command, **_kwargs):
-        calls.append(command)
+    def fake_run(arguments, **_kwargs):
+        calls.append(arguments)
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(imgconverter.subprocess, "run", fake_run)
+    monkeypatch.setattr(imgconverter, "_run_exiftool", fake_run)
     ok, _message = imgconverter._run_exiftool_copy(src, dst)
 
     assert ok
-    assert "-IFD0:Orientation=1" in calls[0]
+    # Without the "#" ExifTool matches "1" against its text values and stores
+    # "Rotate 180".
+    assert "-IFD0:Orientation#=1" in calls[0]
 
 
 def test_verify_quality_uses_distorted_then_reference_and_nested_metrics(tmp_workdir, monkeypatch):
