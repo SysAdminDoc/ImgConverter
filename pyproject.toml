@@ -7,7 +7,7 @@ name = "imgconverter"
 version = "3.9.3"
 description = "Universal image batch converter (PyQt6 GUI + CLI) with metadata, ICC, and HDR fidelity."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "SysAdminDoc" }]
 keywords = [
@@ -22,18 +22,18 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Multimedia :: Graphics",
     "Topic :: Multimedia :: Graphics :: Graphics Conversion",
 ]
 dependencies = [
-    # Floors pinned to close the documented CVE matrix in RESEARCH.md.
-    "Pillow>=12.2.0",
-    "pillow-heif>=1.4.0",
+    # Older versions have known security holes, see DEP_FLOORS in imgconverter.py.
+    "Pillow>=13.0.0",
+    "pillow-heif>=1.9.0",
     "PyQt6>=6.10",
 ]
 

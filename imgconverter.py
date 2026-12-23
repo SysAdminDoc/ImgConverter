@@ -75,11 +75,12 @@ DEFAULT_MAX_FRAMES = 256
 DEFAULT_MAX_DECODE_SECONDS = 0.0  # disabled unless explicitly requested
 ERROR_CODE_RESOURCE_LIMIT = 1001
 
-# Dependency floors — see requirements.txt / RESEARCH.md for CVE rationale.
-# Older versions of these expose users to known libheif / libjxl / Pillow RCEs.
+# Dependency floors. Pillow 13.0 closes the critical advisories against 12.x
+# (https://github.com/python-pillow/Pillow/security/advisories), and
+# pillow-heif 1.9.0 is the first with libheif 1.23.7, a security release.
 DEP_FLOORS = {
-    "PIL":          ("Pillow",             "12.2.0"),
-    "pillow_heif":  ("pillow-heif",        "1.4.0"),
+    "PIL":          ("Pillow",             "13.0.0"),
+    "pillow_heif":  ("pillow-heif",        "1.9.0"),
     "PyQt6":        ("PyQt6",              "6.10"),
     "rawpy":        ("rawpy",              "0.27.0"),    # optional
     "pillow_jxl":   ("pillow-jxl-plugin",  "1.3.6"),     # optional
@@ -203,8 +204,8 @@ def _warn_below_floor():
             if Version(installed) < Version(floor):
                 print(
                     f"[imgconverter] WARNING: {pkg} {installed} is below the documented "
-                    f"floor of {floor}. Older versions have known CVEs — see "
-                    f"RESEARCH.md. Run: imgconverter --install-deps",
+                    f"floor of {floor}. Older versions have known security holes. "
+                    f"Run: imgconverter --install-deps",
                     file=sys.stderr,
                 )
         except Exception:
@@ -1536,14 +1537,8 @@ def _discover_entrypoint_plugins() -> list[dict]:
     """Discover packages advertising ``imgconverter.plugins`` entry points."""
     results: list[dict] = []
     try:
-        if sys.version_info >= (3, 12):
-            from importlib.metadata import entry_points
-            eps = entry_points(group="imgconverter.plugins")
-        else:
-            from importlib.metadata import entry_points
-            all_eps = entry_points()
-            eps = all_eps.get("imgconverter.plugins", [])
-        for ep in eps:
+        from importlib.metadata import entry_points
+        for ep in entry_points(group="imgconverter.plugins"):
             pkg = ep.dist.name if ep.dist else "unknown"
             ver = ep.dist.version if ep.dist else "0"
             results.append({
@@ -4928,7 +4923,7 @@ def _tone_map_hdr(img: "Image.Image", curve: str) -> "Image.Image":
         out = np.clip(out, 0.0, 1.0)
     else:
         out = np.clip(arr, 0.0, 1.0)
-    return Image.fromarray((out * 255.0).round().astype(np.uint8), mode="RGB")
+    return Image.fromarray((out * 255.0).round().astype(np.uint8))
 
 
 def _psnr(a: "Image.Image", b: "Image.Image") -> float:

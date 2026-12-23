@@ -15,6 +15,7 @@ All notable changes to ImgConverter will be documented in this file.
 - Batches with ExifTool run about five times faster, because one ExifTool process handles many files. No console windows flash up for helper programs.
 - A run that finds no photos to convert exits with code 2 and says so. It used to exit with 0, which looked like success.
 - `--watch` remembers what it converted. After a restart it only handles new and edited files, and no longer makes numbered duplicates of everything in the folder.
+- Needs Python 3.11 or newer, Pillow 13 and pillow-heif 1.9.0. Older Pillow and libheif versions have known security holes, two of them critical.
 
 ### Fixed
 

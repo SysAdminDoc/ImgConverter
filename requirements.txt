@@ -1,10 +1,10 @@
-# ImgConverter runtime dependencies — pinned floors.
-# Floors close the libheif/libjxl/Pillow CVE matrix documented in RESEARCH.md.
-# Newer versions are fine; *older* versions of these are not.
+# ImgConverter runtime dependencies, for Python 3.11 and newer.
+# Newer versions are fine. Older ones have known security holes, see DEP_FLOORS
+# in imgconverter.py.
 #
 # Required:
-Pillow>=12.2.0
-pillow-heif>=1.4.0
+Pillow>=13.0.0
+pillow-heif>=1.9.0
 PyQt6>=6.10
 
 # Optional — install only if you need that format family:

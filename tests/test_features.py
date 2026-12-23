@@ -767,18 +767,21 @@ class TestI18nFormatting:
 class TestDependencyFloors:
     """Verify documented dependency floors stay synced across install paths."""
 
-    def test_pillow_floor_synced(self):
+    def test_required_floors_synced(self):
         import imgconverter
 
         root = Path(__file__).resolve().parents[1]
-        floor = imgconverter.DEP_FLOORS["PIL"][1]
-        assert floor == "12.2.0"
-        assert f"Pillow>={floor}" in (root / "requirements.txt").read_text(encoding="utf-8")
-
-        pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        assert f"Pillow>={floor}" in pyproject["project"]["dependencies"]
-        conda_recipe = root / "packaging" / "conda-forge" / "meta.yaml"
-        assert f"pillow >={floor}" in conda_recipe.read_text(encoding="utf-8")
+        requirements = (root / "requirements.txt").read_text(encoding="utf-8")
+        project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        conda = (root / "packaging" / "conda-forge" / "meta.yaml").read_text(encoding="utf-8")
+        assert imgconverter.DEP_FLOORS["PIL"][1] == "13.0.0"
+        assert imgconverter.DEP_FLOORS["pillow_heif"][1] == "1.9.0"
+        for module in imgconverter.REQUIRED_DEPS:
+            package, floor = imgconverter.DEP_FLOORS[module]
+            assert f"\n{package}>={floor}\n" in requirements
+            assert f"{package}>={floor}" in project["dependencies"]
+            assert f"- {package.lower()} >={floor}\n" in conda
+        assert conda.count(f"- python {project['requires-python']}\n") == 2
 
 
 class TestPyInstallerGuards:
