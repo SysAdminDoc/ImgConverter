@@ -128,6 +128,28 @@ def test_an_unexpected_error_is_logged_without_folder_names(crash_logs, capsys):
     assert "Jane" not in shown[0][0]
 
 
+@pytest.mark.parametrize("message", [
+    r"""[WinError 3] can't find: "D:\\Bob's Photos\\Secret Trip\\x.jpg" """,
+    r"cannot read 'D:\Bob's Photos\Secret Trip\x.jpg'",
+    r"cannot read D:\Bob's Photos\Secret Trip\x.jpg",
+    r"no access: 'D:\Bob Smith\Secret Trip'",
+    r"no access to \\nas\Bob\Secret Trip: denied",
+    r"moved 'D:\Bob\Secret\x.jpg' -> 'E:\Bob Smith\Secret Trip'",
+])
+def test_folder_names_never_reach_a_crash_log(message):
+    text = imgconverter._redact_traceback(message)
+    assert not any(private in text for private in ("Bob", "Photos", "Secret", "Trip", "Smith", "nas")), text
+    assert ("x.jpg" in message) == ("x.jpg" in text), text
+
+
+def test_a_percent_sign_in_a_preset_name(monkeypatch):
+    """Windows and Linux file managers read %1 and %F, and turn %% back into %."""
+    for system, selection in (("Windows", '"%1"'), ("Linux", "%F")):
+        monkeypatch.setattr(imgconverter.platform, "system", lambda: system)
+        command = imgconverter._shell_commands("50% size")[0]
+        assert "50%% size" in command and command.endswith(f" {selection}")
+
+
 def test_a_repeated_error_is_logged_once_and_old_logs_go(crash_logs, capsys):
     shown = []
     imgconverter._install_crash_handler(lambda error, path: shown.append(path))

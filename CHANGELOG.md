@@ -87,6 +87,14 @@ All notable changes to ImgConverter will be documented in this file.
 - File name templates can't hide or mix up results anymore. `{date:%H:%M}` wrote the photo into an invisible part of an empty file, and `Scan 2026.01.05` lost its last part. Characters Windows doesn't allow become a hyphen, also in the prefix and suffix, and the extension is always added at the end.
 - `{fmt}` in a template gives the real format when you convert with Auto, and `{rel_dir}/{stem}` no longer warns about files right in the source folder.
 - Files are opened only as the type their extension stands for. A renamed EPS, TGA or other picture the app doesn't support is refused, so Ghostscript never runs on one. When the file is really another supported type, the message names it and says what to rename it to: "content doesn't match .jpg: it's a WebP file. Rename it to .webp to convert it".
+- Gray TIFFs with 32-bit or fractional values no longer come out nearly black when a few pixels are brighter than white or the picture is resized.
+- Animated GIFs and APNGs with clear areas stay clear when converted to WebP. They used to get a black background.
+- 16-bit PNGs that mark one color as clear keep their transparency.
+- A picture with a broken color profile converts without it instead of failing, and an RGB photo tagged with a grayscale profile keeps its colors in JPEG XL.
+- Animations made from pages with different color profiles show every page in the right colors.
+- HDR photos in Display P3 JPEG XL and gray HDR pictures are tone mapped with the right brightness and colors, also when you choose an output profile. A monitor profile like "Dell P2084H" isn't mistaken for HDR anymore.
+- Presets with a percent sign in their name work from the Explorer menu.
+- Crash logs leave out folder names with apostrophes in them, and harmless Windows errors no longer create a crash log.
 
 ## [v3.9.3] — 2026-08-12
 

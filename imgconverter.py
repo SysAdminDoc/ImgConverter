@@ -13,6 +13,8 @@ multiprocessing.freeze_support()
 
 import errno
 import functools
+from array import array
+import atexit
 import queue
 import re
 import secrets
@@ -382,8 +384,9 @@ def _vips_convert(
         # The save below drops all metadata, so bake in what the tags describe:
         # which way is up, and what the color numbers mean.
         image = _open_with_vips(src).autorot()
+        deep = image.format not in ("uchar", "char")
         if "icc-profile-data" in image.get_fields():
-            image = image.icc_transform("srgb", embedded=True)
+            image = image.icc_transform("srgb", embedded=True, depth=16 if deep else 8)
         if fmt == "jpeg" and image.hasalpha():
             # The JPEG saver would put see-through areas on black.
             image = image.colourspace("srgb").flatten(background=list(_parse_color(_solid_color(background))[:3]))
@@ -403,7 +406,7 @@ def _vips_convert(
         # the encoder boundary instead of relying on caller-side validation.
         save_args["strip"] = True
         image.write_to_file(str(dst), **save_args)
-        return True, "vips"
+        return True, "depth: the original was reduced to 8-bit" if deep and fmt in ("jpeg", "webp") else ""
     except Exception as e:
         return False, str(e)
 
@@ -2419,6 +2422,10 @@ def _pixel_facts(img: Image.Image, src: Path) -> dict:
             head = fp.read(1 << 18)
         if img.format == "PNG":
             depth = head[24]
+            clear = img.info.get("transparency")
+            if depth == 16 and isinstance(clear, tuple):
+                # Pillow keeps the top 8 bits of the pixels, but not of this.
+                img.info["transparency"] = tuple(value >> 8 for value in clear)
             at = head.find(b"\0\0\0\4cICP")
             if at > 0:
                 code = head[at + 8], head[at + 9]
@@ -2427,7 +2434,7 @@ def _pixel_facts(img: Image.Image, src: Path) -> dict:
             if 0 < at < len(head) - 6:
                 depth = {0x40: 10, 0x60: 12}.get(head[at + 6] & 0x60, 8)
             at = head.find(b"colrnclx")
-            if 0 < at < len(head) - 12:
+            if 0 < at < len(head) - 12 and not (b"tmap" in head and img.info.get("icc_profile")):
                 code = struct.unpack_from(">HH", head, at + 8)
     elif nclx := img.info.get("nclx_profile"):
         code = nclx["color_primaries"], nclx["transfer_characteristics"]
@@ -2452,6 +2459,9 @@ def _level_gray(img: Image.Image, meta: dict) -> Image.Image:
     ones around that count from white to black.
     """
     depth, white_is_zero = meta.get("bit_depth", 16), meta.pop("white_is_zero", False)
+    if img.mode in ("I", "F"):
+        # Resizing adds values past black and white, so settle on those first.
+        img.info["gray_range"] = _gray_range(img)
     if not img.mode.startswith("I;16"):
         return img
     if img.mode != "I;16":
@@ -2462,6 +2472,42 @@ def _level_gray(img: Image.Image, meta: dict) -> Image.Image:
     if white_is_zero:
         img = img.point(lambda value: value * -1 + 65535)
     return img
+
+
+def _finite_extrema(img: Image.Image) -> tuple[float, float]:
+    low, high = img.getextrema()
+    if math.isfinite(low) and math.isfinite(high):
+        return low, high
+    try:
+        import numpy as np
+    except ImportError:
+        raise RuntimeError("this image has undefined values, and reading it needs numpy") from None
+    values = np.asarray(img)
+    known = values[np.isfinite(values)]
+    return (float(known.min()), float(known.max())) if known.size else (0.0, 0.0)
+
+
+def _gray_range(img: Image.Image) -> tuple[float, float]:
+    """The values that mean black and white in 32-bit gray, which files don't say.
+
+    Fractions up to 1 and the 8 and 16-bit ranges are the usual ones. A few
+    brighter pixels, like highlights, don't change which one it is. Anything
+    else is stretched to fit.
+    """
+    low, high = _finite_extrema(img)
+    sample = img.resize((64, 64), Image.Resampling.NEAREST)
+    values = sorted(filter(math.isfinite, array("f" if img.mode == "F" else "i", sample.tobytes())))
+    fractions = img.mode == "F" and any(value % 1 for value in (high, *values))
+    if img.mode == "F" and low >= -0.25:
+        if high <= 1 or (fractions and values and values[len(values) * 9 // 10] <= 1):
+            return 0, 1
+        if fractions and high <= 10:
+            return 0, high
+    for white in (255, 65535):
+        if (0 <= low and high <= white) or (
+                fractions and low >= -0.1 * white and white / 2 <= high <= 1.5 * white):
+            return 0, white
+    return low, high
 
 
 def _reduce_depth(img: Image.Image, bits: int = 8) -> Image.Image:
@@ -2480,21 +2526,10 @@ def _reduce_depth(img: Image.Image, bits: int = 8) -> Image.Image:
             gray.info.pop("transparency", None)
             gray.putalpha(whole.point(bytes(table), "L"))
         return gray
-    low, high = img.getextrema()
-    if not (math.isfinite(low) and math.isfinite(high)):
-        try:
-            import numpy as np
-        except ImportError:
-            raise RuntimeError("this image has undefined values, and reading it needs numpy") from None
-        values = np.asarray(img)
-        known = values[np.isfinite(values)]
-        low, high = (float(known.min()), float(known.max())) if known.size else (0.0, 0.0)
-        img = Image.fromarray(np.nan_to_num(values, nan=low, posinf=high, neginf=low))
-    # The usual ranges keep their brightness. Anything else is stretched to fit.
-    for white in (1, 255, 65535) if img.mode == "F" else (255, 65535):
-        if 0 <= low and high <= white:
-            low, high = 0, white
-            break
+    low, high = img.info.get("gray_range") or _gray_range(img)
+    if not all(map(math.isfinite, img.getextrema())):
+        import numpy as np
+        img = Image.fromarray(np.nan_to_num(np.asarray(img), nan=low, posinf=high, neginf=low))
     scale = (255 if bits == 8 else 65535) / ((high - low) or 1)
     offset = 0.5 - low * scale
     scaled = img.convert("F").point(lambda value: value * scale + offset)
@@ -2510,15 +2545,27 @@ def _plain_channels(img: Image.Image) -> Image.Image:
     return img.convert("RGB") if img.mode == "P" else img
 
 
+@functools.lru_cache(maxsize=32)
+def _profile_works(profile: bytes) -> bool:
+    """False for a damaged profile. One with missing parts opens, but can't convert."""
+    mode = {"RGB": "RGB", "GRAY": "L", "CMYK": "CMYK", "Lab": "LAB"}.get(_profile_space(profile))
+    try:
+        if mode:
+            _convert_profile(Image.new(mode, (1, 1)), profile)
+        else:
+            ImageCms.ImageCmsProfile(io.BytesIO(profile))
+        return True
+    except Exception:
+        return False
+
+
 def _check_profile(img: Image.Image, meta: dict, result: "ConvertResult") -> None:
     """Leave out a color profile that describes another kind of picture."""
     profile = meta.get("icc_profile")
     if not profile:
         return
     space = _profile_space(profile)
-    try:
-        ImageCms.ImageCmsProfile(io.BytesIO(profile))
-    except Exception:
+    if not _profile_works(profile):
         del meta["icc_profile"]
         _warn(result, "the color profile is damaged, so it was left out")
         return
@@ -2665,15 +2712,23 @@ def _solid_color(spec: str) -> str:
     return text
 
 
-def _color_for(meta: dict, color: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
-    """The numbers that give ``color`` in a picture with this profile."""
+def _match_color(
+    img: Image.Image, meta: dict, color: tuple[int, int, int, int], result: "ConvertResult",
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """The numbers that give ``color`` in a picture with this profile.
+
+    The picture only changes when its profile works one way, like a scanner's.
+    """
     profile = meta.get("icc_profile")
     if not profile or _profile_space(profile) != "RGB" or _profile_is_srgb(profile):
-        return color
-    dot = _convert_profile(
-        Image.new("RGB", (1, 1), color[:3]), _srgb_profile(),
-        ImageCms.ImageCmsProfile(io.BytesIO(profile)))
-    return (*dot.getpixel((0, 0)), color[3])
+        return img, color
+    try:
+        dot = _convert_profile(
+            Image.new("RGB", (1, 1), color[:3]), _srgb_profile(),
+            ImageCms.ImageCmsProfile(io.BytesIO(profile)))
+    except Exception:
+        return _to_srgb(img, meta, result), color
+    return img, (*dot.getpixel((0, 0)), color[3])
 
 
 def _flatten(img: Image.Image, color: tuple[int, int, int, int]) -> Image.Image:
@@ -2711,7 +2766,7 @@ def _fit_for_format(
 
     img = _reduce_depth(img, 16 if "I;16" in modes else 8) if img.mode not in modes else img
     if clear and out_fmt == "JPEG":
-        img = _flatten(img, _color_for(meta, _parse_color(_solid_color(background))))
+        img = _flatten(*_match_color(img, meta, _parse_color(_solid_color(background)), result))
     elif img.mode == "PA" or (img.mode == "P" and out_fmt != "PNG"):
         img = _plain_channels(img)
     if img.mode not in modes:
@@ -2724,7 +2779,7 @@ def _fit_for_format(
     if img.mode in DEEP_GRAY_MODES:
         after = 16 if img.mode == "I;16" else 32
     if before > after:
-        if gray and out_fmt in ("JPEG", "WEBP", "AVIF"):
+        if gray and not clear and out_fmt in ("JPEG", "WEBP", "AVIF"):
             hint = ". PNG, TIFF and JPEG XL keep 16-bit gray"
         elif not gray:
             hint = ". Every format here stores photos with 8 bits per color, JPEG XL included"
@@ -5401,24 +5456,38 @@ def _apply_edits(img: "Image.Image", opts: "ConvertOptions",
     return out
 
 
+# How profiles with an HDR curve are called, when they don't have the numbers.
+HDR_PROFILE_NAME = re.compile(
+    r"(?:^|[^a-z0-9]|2100|2020)(?:(?P<pq>pq|peq)|hlg)(?![a-z0-9])|(?P<st>st[ _-]?2084)|std-b67")
+
+
+def _color_code(meta: dict) -> tuple[int, int]:
+    """The H.273 numbers for a picture's primaries and brightness curve (2 is unknown)."""
+    if code := meta.get("color_code"):
+        return code
+    profile = meta.get("icc_profile")
+    if not profile or profile[12:16] == b"prtr":
+        return 2, 2
+    try:
+        for entry in range(132, 132 + 12 * struct.unpack_from(">I", profile, 128)[0], 12):
+            name, start = struct.unpack_from(">4sI", profile, entry)
+            if name == b"cicp":
+                return profile[start + 8], profile[start + 9]
+        name = ImageCms.getProfileDescription(ImageCms.ImageCmsProfile(io.BytesIO(profile))).lower()
+    except Exception:
+        return 2, 2
+    if not (found := HDR_PROFILE_NAME.search(name)):
+        return 2, 2
+    primaries = 12 if re.search("dci|p3", name) else 1 if re.search("srg|709", name) else 9
+    return primaries, 16 if found["pq"] or found["st"] else 18
+
+
 def _detect_hdr(meta: dict) -> str | None:
     """'pq' or 'hlg' when a picture is stored with one of the HDR curves.
 
     Wide colors like Display P3 and extra bits aren't HDR by themselves.
     """
-    if curve := HDR_CURVES.get(meta.get("color_code", (2, 2))[1]):
-        return curve
-    if profile := meta.get("icc_profile"):
-        try:
-            name = ImageCms.getProfileDescription(
-                ImageCms.ImageCmsProfile(io.BytesIO(profile))).lower()
-        except Exception:
-            return None
-        if re.search("pq|peq|2084", name):
-            return "pq"
-        if re.search("hlg|b67", name):
-            return "hlg"
-    return None
+    return HDR_CURVES.get(_color_code(meta)[1])
 
 
 # Linear light to linear sRGB, by H.273 color number.
@@ -5449,7 +5518,10 @@ def _tone_map_hdr(
             "numpy is required for --tone-map. Install it: pip install numpy"
         )
     alpha = img.getchannel("A") if img.mode in ("RGBA", "LA") else None
-    pixels = np.asarray(img.convert("RGB"))
+    if img.mode in DEEP_GRAY_MODES:
+        pixels = np.repeat(np.asarray(_reduce_depth(img, 16))[..., None], 3, axis=-1)
+    else:
+        pixels = np.asarray(img.convert("RGB"))
     if src is not None and src.suffix.lower() in HEIC_EXTS:
         try:
             deep = pillow_heif.open_heif(str(src), convert_hdr_to_8bit=False)
@@ -5660,7 +5732,9 @@ def has_transparency(img: Image.Image) -> bool:
         alpha = img.getchannel("A")
         extrema = alpha.getextrema()
         return extrema[0] < 255  # has non-opaque pixels
-    if img.mode == "P" and "transparency" in img.info:
+    if "transparency" in img.info:
+        if img.mode.startswith("I;16"):
+            img = _reduce_depth(img)
         try:
             alpha = img.convert("RGBA").getchannel("A")
             return alpha.getextrema()[0] < 255
@@ -6005,9 +6079,12 @@ def _transform_image(
     value says if any pixel changed, the third if the picture itself has
     see-through parts (transparent padding doesn't count).
     """
-    if img.mode in ("1", "L", "RGB") and "transparency" in img.info:
+    if "transparency" in img.info:
         # One color stands for clear. Blending would lose track of it.
-        img = img.convert("RGBA" if img.mode == "RGB" else "LA")
+        if img.mode in ("1", "L", "RGB"):
+            img = img.convert("RGBA" if img.mode == "RGB" else "LA")
+        elif img.mode.startswith("I;16") and has_transparency(img):
+            img = _reduce_depth(img)
     img = _level_gray(img, meta)
     _check_profile(img, meta, result)
     original = img
@@ -6015,9 +6092,10 @@ def _transform_image(
     wants_tone_map = bool(opts.tone_map) and opts.tone_map != "none"
     if transfer := _detect_hdr(meta):
         if wants_tone_map:
-            primaries = meta.get("color_code", (9, 0))[0]
-            img = _tone_map_hdr(img, opts.tone_map, transfer, primaries, src)
+            img = _tone_map_hdr(img, opts.tone_map, transfer, _color_code(meta)[0], src)
             meta.pop("icc_profile", None)
+            if opts.icc_override:
+                meta["icc_profile"] = _srgb_profile()  # so the next step converts from it
             _warn(result, f"hdr: detected {transfer}; tone-mapped with {opts.tone_map} curve")
         else:
             _warn(result, f"hdr: this picture is stored as HDR ({transfer.upper()}), so it will "
@@ -6046,8 +6124,8 @@ def _transform_image(
     see_through = has_transparency(img)
     if opts.canvas:
         spec = opts.canvas_bg or "transparent"
-        img = _editable(img, meta, result)
-        img = _apply_canvas(img, opts.canvas, _color_for(meta, _parse_color(spec)))
+        img, color = _match_color(_editable(img, meta, result), meta, _parse_color(spec), result)
+        img = _apply_canvas(img, opts.canvas, color)
         _warn(result, f"canvas: padded to {opts.canvas[0]}x{opts.canvas[1]} on {spec}")
 
     if opts.watermark:
@@ -6150,6 +6228,19 @@ def _multiframe_output_path(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         return out_path
     return dest_dir / f"{_file_stem(src, opts.prefix, opts.suffix)}{page}{ext}"
+
+
+def _mark_webp_transparency(path: Path) -> None:
+    """Say in an animation's header that it has clear areas.
+
+    The encoder crops clear borders off each frame. When nothing clear is left
+    inside, it doesn't mention them, and viewers paint the borders black.
+    """
+    with open(path, "r+b") as fp:
+        head = fp.read(21)
+        if head[8:16] == b"WEBPVP8X" and not head[20] & 0x10:
+            fp.seek(20)
+            fp.write(bytes([head[20] | 0x10]))
 
 
 def _convert_animated_or_sequence(
@@ -6293,11 +6384,13 @@ def _convert_animated_or_sequence(
                 )
             else:
                 frames = []
+                metas = []
                 durations = []
                 default_duration = img.info.get("duration", 100)
                 for source_frame in ImageSequence.Iterator(img):
                     frame, frame_meta = prepare(source_frame)
                     frames.append(frame)
+                    metas.append(frame_meta)
                     frame_info = getattr(source_frame, "info", {}) or {}
                     raw_duration = frame_info.get("duration", default_duration)
                     try:
@@ -6305,6 +6398,10 @@ def _convert_animated_or_sequence(
                     except (TypeError, ValueError, OverflowError):
                         duration = 100
                     durations.append(duration)
+                if len({frame_meta.get("icc_profile") for frame_meta in metas}) > 1:
+                    # The file has room for one profile.
+                    frames = [_to_srgb(frame, frame_meta, result)
+                              for frame, frame_meta in zip(frames, metas)]
                 if fmt_pil == "PNG" and len({frame.mode for frame in frames}) > 1:
                     # Pillow's APNG writer requires compatible frame modes. GIF
                     # inputs commonly expose a palette first frame followed by
@@ -6316,7 +6413,8 @@ def _convert_animated_or_sequence(
                     )
                     output_mode = "RGBA" if has_alpha else "RGB"
                     frames = [
-                        frame if frame.mode == output_mode else frame.convert(output_mode)
+                        frame if frame.mode == output_mode
+                        else _reduce_depth(frame).convert(output_mode)
                         for frame in frames
                     ]
                 dst = _multiframe_output_path(
@@ -6338,10 +6436,12 @@ def _convert_animated_or_sequence(
                                 "duration": durations or [100],
                                 "loop": img.info.get("loop", 0)}
                 save_kwargs.update(_multiframe_save_kwargs(
-                    frames[0], fmt_pil, frame_meta, opts, result, src,
+                    frames[0], fmt_pil, metas[0], opts, result, src,
                 ))
                 temp = work_dir / f"animation{ext}"
                 frames[0].save(str(temp), fmt_pil, **save_kwargs)
+                if fmt_pil == "WEBP" and any(map(has_transparency, frames)):
+                    _mark_webp_transparency(temp)
                 result.dimensions_out = _verify_output(temp, frames[0].size)
                 frames_ready.append((temp, dst))
                 if len(frames) != n:
@@ -6707,6 +6807,8 @@ def _convert_file_vips(
         ok, msg = _vips_convert(src, temp_path, fmt_key, jpeg_quality, background)
         if not ok:
             raise RuntimeError(msg)
+        if msg.startswith("depth:"):
+            _warn(result, msg)
         _check_decode_resource_budget(
             (1, 1), "L", 1, policy, vips_decode_started,
         )
@@ -6801,6 +6903,8 @@ def _jpeg_for_repacking(data: bytes, meta: dict, strip_fields: frozenset[str]) -
         body = data[start + 4:end]
         if marker == 0xE2 and body.startswith(b"MPF\0"):
             continue  # the index of extra pictures, which don't come along
+        if marker == 0xE2 and body.startswith(b"ICC_PROFILE\0") and not meta.get("icc_profile"):
+            continue  # damaged, or made for other colors
         if marker == 0xE1 and body.startswith(header):
             if strip_fields or XMP_CONTAINER.search(body):
                 continue
@@ -8347,13 +8451,28 @@ def _crash_dir() -> Path:
     return USER_LOG_PATH.parent / "crashes"
 
 
+_QUOTED_PATH = re.compile(
+    r"""(?P<quote>["'])(?P<path>(?:[A-Za-z]:[\\/]|\\\\|/)[^\n]*?)(?P=quote)(?!\w|[^'"\n]*[\\/])""")
+_BARE_PATH = re.compile(
+    r"""(?:(?<![A-Za-z])[A-Za-z]:[\\/]|\\\\(?=\w)|(?<![\w.~:/\\<>])/(?=[^"\n/]+/))[^"<>|*?\n]*""")
+_FILE_NAME = re.compile(r"[^\\/]*?\.(?=\d*[A-Za-z])\w{1,8}(?!\w)")
+
+
 def _redact_traceback(text: str) -> str:
     """Take folder names out of error messages. Lines that point into the code stay readable."""
-    folder = re.compile(r"""(?:(?<![A-Za-z])[A-Za-z]:|\\\\)[\\/][^'"<>|*?\n]*[\\/]|(?<![\w.~:/\\])/(?:[^'"\n/]+/)+""")
+    def shorten(path: str, quoted: bool) -> str:
+        last = re.split(r"[\\/]", path)[-1]
+        if name := _FILE_NAME.match(last):
+            return f"<path>{os.sep}{name[0] if quoted else last}"
+        # It may be a folder. Without quotes its name can run into the message.
+        return "<path>" if quoted else "<path>" + (re.search(r"[:;,)'].*|$", last)[0])
+
     lines = []
     for line in text.splitlines():
         if not line.lstrip().startswith('File "'):
-            line = folder.sub(lambda _match: f"<path>{os.sep}", line)
+            line = _QUOTED_PATH.sub(
+                lambda found: found["quote"] + shorten(found["path"], True) + found["quote"], line)
+            line = _BARE_PATH.sub(lambda found: shorten(found[0], False), line)
         lines.append(_redact_text(line))
     return "\n".join(lines) + "\n"
 
@@ -8409,6 +8528,15 @@ def _install_crash_handler(show: Callable[[str, Path | None], None]) -> None:
     threading.excepthook = handle_in_thread
 
 
+def _forget_native_crashes() -> None:
+    """Drop what was logged when the app ends normally. Windows reports harmless errors too."""
+    import faulthandler
+    faulthandler.disable()
+    _native_crash_file.close()
+    with contextlib.suppress(OSError):
+        os.unlink(_native_crash_file.name)
+
+
 def _log_native_crashes() -> None:
     """Have Python write where it was when an image codec takes the whole app down."""
     global _native_crash_file
@@ -8424,6 +8552,7 @@ def _log_native_crashes() -> None:
                     _save_crash_log(details)
         _native_crash_file = open(folder / f"native-{os.getpid()}.txt", "w", encoding="utf-8")
         faulthandler.enable(file=_native_crash_file)
+        atexit.register(_forget_native_crashes)
     except OSError as exc:
         _diag_log(f"native crash log unavailable: {exc}", level="WARNING")
 
@@ -18297,6 +18426,8 @@ def _shell_commands(preset_name: str | None = None) -> tuple[str, str]:
         value = subprocess.list2cmdline([preset_name]) if system == "Windows" else quote(preset_name)
         command += f" --preset {value}"
     command += " --show-errors"
+    if system in ("Windows", "Linux"):
+        command = command.replace("%", "%%")
     return f"{command} --files {selection}", f"{command} --input {selection}"
 
 

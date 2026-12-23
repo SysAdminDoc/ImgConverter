@@ -650,3 +650,141 @@ def test_expected_srgb_profile_is_plain():
     """The helpers above rely on this one meaning "no conversion"."""
     assert np.array(spots(looks_like(patches(), srgb_profile()))) == pytest.approx(np.array(PATCHES), abs=1)
     assert imgconverter._profile_is_srgb(srgb_profile())
+
+
+# ── Less common files ───────────────────────────────────────────────────────
+
+
+def png16(path, color_type, pixel, clear, extra=()):
+    """A 16-bit PNG, left half ``clear`` (named as the clear color), right half ``pixel``."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    row = b"\0" + b"".join(struct.pack(f">{len(value)}H", *value) * 16 for value in (clear, pixel))
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 16, 16, color_type, 0, 0, 0))
+        + b"".join(chunk(*item) for item in extra)
+        + chunk(b"IDAT", zlib.compress(row * 16)) + chunk(b"IEND", b""))
+    return path
+
+
+@pytest.mark.parametrize("change", [{}, {"resize_mode": "scale", "resize_value": 50}])
+def test_highlights_do_not_darken_float_gray(tmp_path, change):
+    values = np.full((64, 64), 0.5, np.float32)
+    values[:4, :4] = 1.3
+    edge = np.where(np.arange(64) < 31, 0.5, 1.0).astype(np.float32)
+    whole = np.where(np.arange(64) < 31, 100, 255).astype(np.int32)
+    for name, picture, expected in (("bright", values, 128), ("edge", np.tile(edge, (64, 1)), 128),
+                                    ("whole", np.tile(whole, (64, 1)), 100)):
+        Image.fromarray(picture).save(tmp_path / f"{name}.tif")
+        result = convert(tmp_path / f"{name}.tif", tmp_path, "png", **change)
+        with Image.open(result.dst) as image:
+            level = np.asarray(image, np.float64)[image.height // 2, 4]
+        assert level / (257 if level > 255 else 1) == pytest.approx(expected, abs=1.5), name
+
+
+def test_a_clear_color_in_a_16_bit_png(tmp_path):
+    gray = png16(tmp_path / "gray.png", 0, (20000,), (0,), [(b"tRNS", struct.pack(">H", 0))])
+    key = (0x1234, 0x5678, 0x9ABC)
+    color = png16(tmp_path / "color.png", 2, (65535, 32768, 0), key, [(b"tRNS", struct.pack(">3H", *key))])
+    for src in (gray, color):
+        for fmt in [*FORMATS, "auto"]:
+            result = convert(src, tmp_path / f"{src.stem}-{fmt}", fmt, dpi=(72, 72))
+            with Image.open(result.dst) as image:
+                left, right = (image.convert("RGBA").getpixel((x, 8)) for x in (4, 28))
+            assert min(left[:3]) > 250 if fmt == "jpeg" else left[3] == 0, (src.name, fmt)
+            assert right[3] == 255, (src.name, fmt)
+
+
+def incomplete_profile() -> bytes:
+    return wide_profile().replace(b"rTRC", b"xTRC")
+
+
+def test_a_profile_with_missing_parts_is_left_out(tmp_path):
+    src = tmp_path / "clear.png"
+    Image.new("RGBA", (32, 32), (200, 40, 40, 128)).save(src, icc_profile=incomplete_profile())
+    for fmt in FORMATS:
+        result = convert(src, tmp_path / fmt, fmt, dpi=(72, 72))
+        assert result.success and any("damaged" in warning for warning in result.warnings), fmt
+
+
+@needs_jxl
+def test_a_repacked_jpeg_loses_a_gray_profile(tmp_path):
+    src = tmp_path / "red.jpg"
+    Image.new("RGB", (48, 32), (200, 30, 30)).save(src, quality=95, icc_profile=gray_profile(2.2))
+    result = convert(src, tmp_path, "jxl")
+    with Image.open(result.dst) as image:
+        assert image.mode == "RGB"
+        red, green, _blue = image.getpixel((9, 9))
+    assert red > 180 and green < 50
+    assert b"jbrd" in result.dst.read_bytes()
+
+
+@pytest.mark.parametrize("fmt", ["webp", "png"])
+def test_a_clear_animation_stays_clear(tmp_path, fmt):
+    frames = []
+    for number in range(3):
+        frame = Image.new("RGBA", (32, 32))
+        frame.paste((255, 60 * number, 0, 255), (8 * number, 8, 8 * number + 10, 24))
+        frames.append(frame)
+    src = tmp_path / "moving.gif"
+    frames[0].save(src, save_all=True, append_images=frames[1:], duration=80, disposal=2, loop=0)
+    result = imgconverter._convert_animated_or_sequence(
+        src, tmp_path / "out", fmt, False, opts=ConvertOptions(fmt=fmt))
+    with Image.open(result.dst) as image:
+        assert image.n_frames == 3
+        for number, frame in enumerate(frames):
+            image.seek(number)
+            found = image.convert("RGBA").getchannel("A")
+            assert ImageChops.difference(found, frame.getchannel("A")).getextrema()[1] < 8, number
+
+
+def test_pages_with_different_colors_in_one_animation(tmp_path):
+    src = tmp_path / "pages.tif"
+    page = Image.new("RGB", (32, 32), (200, 40, 40))
+    for order in ((wide_profile(), None), (None, wide_profile())):
+        with Image.TiffImagePlugin.AppendingTiffWriter(str(src), True) if hasattr(Image, "TiffImagePlugin") \
+                else imgconverter.TiffImagePlugin.AppendingTiffWriter(str(src), True) as writer:
+            for profile in order:
+                page.save(writer, "TIFF", **({"icc_profile": profile} if profile else {}))
+                writer.newFrame()
+        result = imgconverter._convert_animated_or_sequence(
+            src, tmp_path / "out", "png", False, opts=ConvertOptions(fmt="png"))
+        with Image.open(result.dst) as image:
+            for number, profile in enumerate(order):
+                image.seek(number)
+                found = image.convert("RGB").getpixel((9, 9))
+                assert found == pytest.approx(looks_like(page, profile).getpixel((9, 9)), abs=2)
+
+
+def named_profile(name: str) -> bytes:
+    text = name.encode("ascii") + b"\0"
+    return icc_profile(b"RGB ", b"XYZ ", {
+        b"desc": b"desc" + bytes(4) + struct.pack(">I", len(text)) + text + bytes(78)})
+
+
+def test_hdr_is_told_by_real_names_only():
+    for name in ("Dell P2084H", "HP EliteDisplay UHB67", "EPSON SPQ Gloss", "HP Z27q (PQ27)", "Display P3"):
+        assert imgconverter._detect_hdr({"icc_profile": named_profile(name)}) is None, name
+    for name, curve in (("Rec2100PQ", "pq"), ("RGB_D65_202_Rel_PeQ", "pq"), ("Rec. ITU-R BT.2100 HLG", "hlg")):
+        assert imgconverter._detect_hdr({"icc_profile": named_profile(name)}) == curve, name
+
+
+def test_tone_mapping_gray_and_with_a_chosen_profile(tmp_path):
+    level = 38000
+    pq = [(b"cICP", bytes([9, 16, 0, 1]))]
+    gray = png16(tmp_path / "gray.png", 0, (level,), (level,), pq)
+    color = png16(tmp_path / "color.png", 2, (level,) * 3, (level,) * 3, pq)
+    levels = []
+    for src in (gray, color):
+        with Image.open(convert(src, tmp_path / "out", "tiff", tone_map="reinhard").dst) as image:
+            levels.append(image.convert("RGB").getpixel((9, 9)))
+    assert levels[0] == pytest.approx(levels[1], abs=1)
+
+    (tmp_path / "wide.icc").write_bytes(wide_profile())
+    red = png16(tmp_path / "red.png", 2, (38000, 20000, 15000), (38000, 20000, 15000), pq)
+    plain = convert(red, tmp_path / "plain", "tiff", tone_map="reinhard")
+    chosen = convert(red, tmp_path / "chosen", "tiff", tone_map="reinhard", icc_override=str(tmp_path / "wide.icc"))
+    with Image.open(plain.dst) as one, Image.open(chosen.dst) as other:
+        seen = looks_like(other.convert("RGB"), other.info["icc_profile"]).getpixel((9, 9))
+        assert seen == pytest.approx(one.convert("RGB").getpixel((9, 9)), abs=2)
