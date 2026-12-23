@@ -9,6 +9,8 @@ All notable changes to ImgConverter will be documented in this file.
 - In-place originals go to the Recycle Bin (Trash on macOS and Linux). When a file can't be moved there, it stays where it is and the summary lists it.
 - `--use-processes` needs about 740 MB less memory per worker.
 - Batches with ExifTool run about five times faster, because one ExifTool process handles many files. No console windows flash up for helper programs.
+- A run that finds no photos to convert exits with code 2 and says so. It used to exit with 0, which looked like success.
+- `--watch` remembers what it converted. After a restart it only handles new and edited files, and no longer makes numbered duplicates of everything in the folder.
 
 ### Fixed
 
@@ -32,6 +34,14 @@ All notable changes to ImgConverter will be documented in this file.
 - If ExifTool damages an output, its changes are undone. The finished file is checked after ExifTool ran.
 - Google Photos sidecars never replace the camera's own capture time. A missing time is written with its UTC offset.
 - `--recompress` strips metadata as asked, keeps the rotation, and works on read-only files and in folders with non-English names.
+- `--proof` with `--in-place` sent the sampled originals away. The two can't be combined anymore, and a trial run never touches a source.
+- An in-place watch folder converted its own output again on every start, so a 50% resize kept shrinking the same photo. Converted photos are recognized now, even after a rename, a copy or a crash. The first start after this update still handles every photo in the folder once.
+- Watch folders pick up photos that were still being copied, were open in another program or were edited later. If the folder is deleted or its drive goes away, watching starts again when it's back. Everything that goes wrong is shown.
+- Pressing Ctrl-C in watch mode finishes the photo in progress first.
+- `--in-place` works on a folder. It found nothing before, because the folder counted as its own output.
+- `--resume` no longer converts finished in-place photos a second time.
+- Flags you type win over `--preset`, as the README says. Presets also bring along their edits, border and GPS or camera removal, which the command line used to ignore.
+- `--use-cache` makes an output again when it's missing or has a different size.
 
 ## [v3.9.3] — 2026-08-12
 

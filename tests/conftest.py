@@ -45,6 +45,8 @@ def isolated_batch_history(monkeypatch, tmp_path):
     import imgconverter
 
     monkeypatch.setattr(imgconverter, "BATCH_HISTORY_PATH", tmp_path / "batch-history.json")
+    monkeypatch.setattr(imgconverter, "WATCH_STATE_PATH", tmp_path / "watch-state.sqlite")
+    monkeypatch.setattr(imgconverter, "BATCH_JOURNAL_PATH", tmp_path / "batch-journal.json")
 
     def isolated_settings():
         settings_class = imgconverter.QSettings

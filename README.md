@@ -242,11 +242,11 @@ python imgconverter.py --history
 | `-f`, `--format` | Output format: `auto`, `jpeg`, `png`, `webp`, `avif`, `tiff`, `jxl`, or a trusted plugin encoder format |
 | `-q`, `--quality` | JPEG/WebP quality 50–100 (default: 92) |
 | `-w`, `--workers` | Parallel worker count (default: min(cpu_count, 8)) |
-| `--in-place` | Convert next to originals and move each original to the Recycle Bin |
+| `--in-place` | Convert next to originals and move each original to the Recycle Bin. Can't be combined with `--output` or `--proof` |
 | `--recursive` | Scan subdirectories (default) |
 | `--no-recursive` | Only scan top-level directory |
 | `--dry-run` | List files and exit without converting |
-| `--proof N` | Convert N representative files to a temp folder, report size deltas, then exit |
+| `--proof N` | Convert N representative files to a temp folder, report size deltas, then exit. Your originals aren't touched |
 | `--strip-metadata` | Remove all metadata from output. Colors are converted to sRGB first, since the color profile goes too |
 | `--strip-gps` | Strip GPS data and place names while preserving copyright and color profiles |
 | `--strip-device` | Strip camera make, model, lens, serial numbers and owner (combine with `--strip-gps` for full privacy) |
@@ -262,7 +262,7 @@ python imgconverter.py --history
 | `--report PATH` | Write a versioned, redacted per-file JSON report after conversion, including metadata/provenance and performance evidence |
 | `--support-bundle PATH` | Write a redacted diagnostic zip, then exit |
 | `--history` | Print redacted local batch-session history as JSON, then exit |
-| `--preset NAME` | Load a built-in or `~/.imgconverter/presets/NAME.json` preset before applying other flags |
+| `--preset NAME` | Load a built-in or `~/.imgconverter/presets/NAME.json` preset. Flags you type win over the preset's values |
 | `--list-presets` | List built-in and user presets, then exit |
 | `--export-preset NAME PATH` | Export a preset as a shareable JSON bundle with metadata and CLI equivalent |
 | `--import-preset PATH` | Import a preset bundle JSON file into `~/.imgconverter/presets/` |
@@ -314,10 +314,10 @@ python imgconverter.py --history
 | `--frames MODE` | Multi-frame: `first`, `all`, `animate` (default: first) |
 | `--register-shell` | Install OS shell integration for selected files/folders |
 | `--unregister-shell` | Remove shell integration |
-| `--use-cache` | Skip source/preset pairs that already converted successfully |
+| `--use-cache` | Skip files that were already converted with the same settings, as long as the output still exists with the same size |
 | `--clear-cache` | Delete the conversion hash cache and exit |
 | `--resume` | Resume an interrupted CLI batch from the per-file journal; validates committed output hashes and falls back to the legacy queue when no matching journal exists |
-| `--watch` | Watch the input directory and convert new files as they arrive; uses watchdog events when installed, otherwise polling |
+| `--watch` | Watch the input directory and convert files as they arrive or change. What was converted is remembered between runs, and an in-place folder never converts its own output again. Uses watchdog events when installed, otherwise polling |
 | `--watch-interval SEC` | Polling/debounce interval for `--watch` mode |
 | `--cpu-priority {normal,low}` | Process priority: `low` keeps the system responsive during large batches |
 | `--use-processes` | Use process workers instead of threads for conversion |

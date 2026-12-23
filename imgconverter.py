@@ -221,7 +221,8 @@ import json
 import zipfile
 import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait as wait_for_futures
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 from PIL import Image, ImageCms, ImageOps, PngImagePlugin, TiffImagePlugin
@@ -3431,6 +3432,8 @@ class ConvertOptions:
     journal_path: Path | None = field(default=None, repr=False, compare=False)
     journal_batch_id: str | None = field(default=None, repr=False, compare=False)
     journal_output_root: Path | None = field(default=None, repr=False, compare=False)
+    # Called with the finished temp file right before it gets its real name.
+    before_publish: Callable[[Path], None] | None = field(default=None, repr=False, compare=False)
     strip_fields: frozenset[str] = field(default_factory=frozenset)
     # Editing layer (folded in from ImageForge) — per-image adjustments/effects.
     brightness: int = 0
@@ -3922,7 +3925,7 @@ def _file_fingerprint(path: Path) -> tuple[int, int] | None:
 
 def _commit_output(
     temp: Path, wanted: Path, src: Path, result: "ConvertResult",
-    *, in_place: bool, keep_reason: str = "", source_before=None,
+    *, in_place: bool, keep_reason: str = "", source_before=None, before_publish=None,
 ) -> Path:
     """Publish a finished temp file and return its final path.
 
@@ -3930,6 +3933,8 @@ def _commit_output(
     has to stay, the output gets a numbered name instead.
     """
     _flush_to_disk(temp)
+    if before_publish is not None:
+        before_publish(temp)
     if not (in_place and _same_resolved_path(wanted, src)):
         return _publish_output(temp, wanted)
     if not keep_reason and _file_fingerprint(src) != source_before:
@@ -5807,6 +5812,7 @@ def _convert_file_vips(
         out_path = _commit_output(
             temp_path, out_path, src, result,
             in_place=in_place, keep_reason=keep_reason, source_before=source_before,
+            before_publish=journal_opts.before_publish if journal_opts else None,
         )
         temp_path = None
         result.dst = out_path
@@ -6515,6 +6521,7 @@ def convert_file(
         out_path = _commit_output(
             temp_path, out_path, src, result,
             in_place=in_place, keep_reason=keep_reason, source_before=source_before,
+            before_publish=opts.before_publish if opts else None,
         )
         _discard_temp_output(temp_path)
         temp_path = None
@@ -6646,11 +6653,30 @@ class _RunNowWorker(QThread):
             self.finished_run.emit(0, 0, 0, str(exc))
             return
         files = list(scan.files)
+        opts = self._opts
+        records = None
+        if opts.in_place:
+            records = _WatchRecords(self._source_dir, self._source_dir, in_place=True)
+            if records.lost:
+                records.close()
+                self.finished_run.emit(0, 0, 0, self.tr(
+                    "The record of photos already converted in this folder was damaged, so nothing "
+                    "was converted. Run it again to convert every photo in the folder."
+                ))
+                return
+            opts = replace(opts, before_publish=records.expect)
+            files = [f for f in files if not records.state(f, _file_fingerprint(f))]
         self.scan_ready.emit(len(files))
         for seq_i, f in enumerate(files, start=1):
             if self._stop:
                 break
-            r = convert_file(f, self._output_dir, seq=seq_i, opts=self._opts)
+            before = _file_fingerprint(f)
+            r = convert_file(f, self._output_dir, seq=seq_i, opts=opts)
+            if records is not None and (r.success or r.skipped):
+                try:
+                    records.remember(f, before, r)
+                except OSError as exc:
+                    _diag_log(f"watch record not saved: {exc}", level="WARNING")
             if r.success:
                 ok += 1
             elif r.skipped:
@@ -6658,6 +6684,8 @@ class _RunNowWorker(QThread):
             else:
                 fail += 1
             self.progress.emit(seq_i, len(files))
+        if records is not None:
+            records.close()
         self.finished_run.emit(ok, fail, skipped, "cancelled" if self._stop else "")
 
 
@@ -7083,7 +7111,8 @@ SETTINGS_SCHEMA = 4
 PRESET_SCHEMA_VERSION = 2
 WATCH_PROFILES_SCHEMA = 1
 QUEUE_SCHEMA = 1
-HASH_CACHE_SCHEMA = 1
+HASH_CACHE_SCHEMA = 2
+WATCH_STATE_SCHEMA = 1
 
 FORMAT_CHOICES = ("auto", "jpeg", "png", "webp", "avif", "tiff", "jxl")
 TIFF_COMPRESSION_CHOICES = ("none", "lzw", "deflate")
@@ -15309,7 +15338,7 @@ class MainWindow(QMainWindow):
 
 def _build_parser() -> argparse.ArgumentParser:
     """Build argument parser for CLI mode."""
-    p = argparse.ArgumentParser(
+    p = _CliParser(
         prog="imgconverter",
         description=f"ImgConverter v{APP_VERSION} - High-performance image batch converter",
     )
@@ -15391,7 +15420,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--history", action="store_true",
                    help="Print redacted local batch-session history as JSON, then exit")
     p.add_argument("--preset", type=str, default=None, metavar="NAME",
-                   help="Load preset from ~/.imgconverter/presets/NAME.json before applying other flags")
+                   help="Load a preset. Flags you type win over the preset's values")
     p.add_argument("--list-presets", action="store_true",
                    help="List available presets (built-ins + ~/.imgconverter/presets/*.json) and exit")
     p.add_argument("--export-preset", nargs=2, default=None, metavar=("NAME", "PATH"),
@@ -15503,9 +15532,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--unregister-shell", action="store_true",
                    help="Remove the shell integration installed by --register-shell")
     p.add_argument("--use-cache", action="store_true",
-                   help="Use ~/.cache/imgconverter/seen.sqlite to skip files whose (source-hash, "
-                        "preset-hash) was successfully converted before. Use when re-running "
-                        "the same batch.")
+                   help="Skip files that were already converted with the same settings, as long as the "
+                        "output still exists with the same size")
     p.add_argument("--clear-cache", action="store_true",
                    help="Delete ~/.cache/imgconverter/seen.sqlite and exit")
     p.add_argument("--resume", action="store_true",
@@ -15742,31 +15770,74 @@ _PRESET_ARG_KEYS = (
     "use_cache", "clear_cache", "resume", "frames", "watch",
     "watch_interval", "tone_map", "cpu_priority", "use_processes", "sidecar_history",
     "backend", "verify_quality", "png_lossy",
+    "strip_gps", "strip_device", "brightness", "contrast", "saturation",
+    "sharpness", "blur", "hue", "grayscale", "sepia", "invert", "vignette",
+    "grain", "tint", "border", "border_color", "social", "adjust_preset",
 )
+
+# A typed flag also beats the preset settings that would cancel it out.
+_QUALITY_TARGETS = ("target_kb", "target_psnr", "target_ssimulacra2")
+_TYPED_FLAG_BEATS = {
+    "output": ("in_place",),
+    "proof": ("in_place", "watch"),
+    "dry_run": ("watch",),
+    "watch": ("dry_run", "report", "use_cache", "resume", "frames"),
+    "quality": (*_QUALITY_TARGETS, "lossless"),
+    "social": ("canvas",),
+    **{target: (*_QUALITY_TARGETS, "lossless") for target in _QUALITY_TARGETS},
+}
+
+
+class _CliParser(argparse.ArgumentParser):
+    """Argument parser that remembers which flags were typed."""
+
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        defaults = [(action, action.default) for action in self._actions]
+        try:
+            for action, _default in defaults:
+                action.default = argparse.SUPPRESS
+            typed, _extra = super().parse_known_args(args, argparse.Namespace())
+        finally:
+            for action, default in defaults:
+                action.default = default
+        parsed._typed_flags = frozenset(vars(typed))
+        return parsed
 
 
 def _apply_preset_to_args(args, preset: dict):
-    """Overlay normalized preset values onto argparse Namespace."""
+    """Fill in preset values for every flag that wasn't typed."""
     norm = normalize_preset(preset)
+    if "border_width" in norm:
+        norm["border"] = norm["border_width"]
+    if "max_decoded_bytes" in norm:
+        norm["max_decoded_bytes"] = str(norm["max_decoded_bytes"])  # the flag takes text like 512MB
+    typed = set(getattr(args, "_typed_flags", ()))
+    for flag in tuple(typed):
+        typed.update(_TYPED_FLAG_BEATS.get(flag, ()))
     for key in _PRESET_ARG_KEYS:
-        if key not in norm or not hasattr(args, key):
+        if key in typed or key not in norm or not hasattr(args, key):
             continue
         setattr(args, key, norm[key])
-    if norm.get("resize_enabled") is False and hasattr(args, "resize"):
+    if norm.get("resize_enabled") is False and "resize" not in typed and hasattr(args, "resize"):
         args.resize = None
 
 
 HASH_CACHE_PATH = USER_CACHE_DIR / "seen.sqlite"
 
 
-def _open_hash_cache():
-    """Open (and lazily create) the conversion cache SQLite db. Returns None on failure."""
+def _open_state_db(path: Path, kind: str, schema: int, prepare: Callable):
+    """Open a small versioned SQLite file. Returns None when it can't be used.
+
+    ``prepare(connection, stored_schema)`` creates or upgrades the tables. A
+    damaged file is moved aside, a file from a newer version is left alone.
+    """
+    import sqlite3
     conn = None
     try:
-        import sqlite3
-        USER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(HASH_CACHE_PATH), timeout=2.0,
-                                isolation_level=None, check_same_thread=False)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(path), timeout=5.0,
+                               isolation_level=None, check_same_thread=False)
         conn.execute(
             "CREATE TABLE IF NOT EXISTS imgconverter_meta ("
             " key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -15774,52 +15845,95 @@ def _open_hash_cache():
         row = conn.execute(
             "SELECT value FROM imgconverter_meta WHERE key = 'schema_version'"
         ).fetchone()
-        if row is None:
-            conn.execute(
-                "INSERT INTO imgconverter_meta(key, value) VALUES ('schema_version', ?)",
-                (str(HASH_CACHE_SCHEMA),),
+        try:
+            stored = 0 if row is None else int(row[0])
+        except (TypeError, ValueError, OverflowError):
+            raise sqlite3.DatabaseError("invalid schema metadata") from None
+        if stored > schema:
+            conn.close()
+            _diag_log(
+                f"{kind} schema v{stored} is newer than supported v{schema}; preserved",
+                level="WARNING",
             )
-        else:
-            try:
-                stored_schema = int(row[0])
-            except (TypeError, ValueError, OverflowError):
-                raise sqlite3.DatabaseError("invalid cache schema metadata")
-            if stored_schema > HASH_CACHE_SCHEMA:
-                conn.close()
-                _diag_log(
-                    f"hash cache schema v{stored_schema} is newer than supported "
-                    f"v{HASH_CACHE_SCHEMA}; preserved",
-                    level="WARNING",
-                )
-                return None
-            if stored_schema < HASH_CACHE_SCHEMA:
-                conn.execute(
-                    "UPDATE imgconverter_meta SET value = ? WHERE key = 'schema_version'",
-                    (str(HASH_CACHE_SCHEMA),),
-                )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS seen ("
-            " src_hash TEXT, preset_hash TEXT, dst_hash TEXT, dst_size INTEGER, "
-            " ts INTEGER, PRIMARY KEY (src_hash, preset_hash))"
-        )
+            return None
+        prepare(conn, stored)
+        if stored != schema:
+            conn.execute(
+                "INSERT OR REPLACE INTO imgconverter_meta(key, value) VALUES ('schema_version', ?)",
+                (str(schema),),
+            )
         return conn
-    except sqlite3.DatabaseError:
+    except Exception as exc:
         if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-        _quarantine_persisted_state(HASH_CACHE_PATH, "hash cache")
-        _diag_log("hash cache open failed: corrupt database", level="WARNING")
+            conn.close()
+        # A locked file is only busy. Anything else SQLite rejects is damaged.
+        if isinstance(exc, sqlite3.DatabaseError) and not isinstance(exc, sqlite3.OperationalError):
+            _quarantine_persisted_state(path, kind)
+            _diag_log(f"{kind} open failed: corrupt database", level="WARNING")
+        else:
+            _diag_log(f"{kind} open failed: {exc}", level="WARNING")
         return None
-    except Exception as e:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-        _diag_log(f"hash cache open failed: {e}", level="WARNING")
-        return None
+
+
+def _open_hash_cache():
+    """Open the conversion cache. Returns None on failure."""
+    def prepare(conn, _stored):
+        # Version 1 never recorded where an output went, so its rows prove nothing.
+        conn.execute("DROP TABLE IF EXISTS seen")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS converted ("
+            " src_hash TEXT, preset_hash TEXT, src BLOB, dst BLOB, dst_hash TEXT,"
+            " dst_size INTEGER, ts INTEGER, PRIMARY KEY (src_hash, preset_hash, src))"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS converted_output ON converted (dst_hash, preset_hash)"
+        )
+
+    return _open_state_db(HASH_CACHE_PATH, "hash cache", HASH_CACHE_SCHEMA, prepare)
+
+
+def _path_blob(path: Path) -> bytes:
+    """A path as bytes, so names that aren't valid Unicode can be stored too."""
+    return os.fsencode(str(path))
+
+
+def _name_blob(path: Path) -> bytes:
+    """Like _path_blob, but equal for names the file system treats as equal."""
+    return os.fsencode(os.path.normcase(str(path)))
+
+
+def _cached_output_exists(conn, src: Path, preset_hash: str, *, in_place: bool) -> bool:
+    """True when this source was converted before and the output is still there."""
+    digest = _file_sha256(src)
+    rows = conn.execute(
+        "SELECT src, dst, dst_size FROM converted WHERE src_hash = ? AND preset_hash = ?",
+        (digest, preset_hash),
+    ).fetchall()
+    # The row for this very file decides. Without one, an identical photo counts.
+    own = [row for row in rows if row[0] == _name_blob(src)]
+    for _src, dst, size in own or rows:
+        try:
+            if os.stat(os.fsdecode(dst)).st_size == size:
+                return True
+        except OSError:
+            continue
+    # In place, the file itself may be an earlier output.
+    return in_place and conn.execute(
+        "SELECT 1 FROM converted WHERE dst_hash = ? AND preset_hash = ? LIMIT 1",
+        (digest, preset_hash),
+    ).fetchone() is not None
+
+
+def _remember_conversion(conn, result: "ConvertResult", preset_hash: str) -> None:
+    original = _original_file(result)
+    if original is None or result.dst is None:
+        return
+    conn.execute(
+        "INSERT OR REPLACE INTO converted "
+        "(src_hash, preset_hash, src, dst, dst_hash, dst_size, ts) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (_file_sha256(original), preset_hash, _name_blob(result.src), _path_blob(result.dst),
+         _file_sha256(result.dst), result.dst.stat().st_size, int(time.time())),
+    )
 
 
 def _file_sha256(path: Path) -> str:
@@ -15917,10 +16031,18 @@ PERSISTED_STATE_SCHEMAS = {
     "hash_cache": {
         "schema_version": HASH_CACHE_SCHEMA,
         "storage": "SQLite",
-        "legacy_versions": [0],
-        "migration": "create metadata for legacy databases and retain seen rows",
+        "legacy_versions": [0, 1],
+        "migration": "start over, because older rows don't say where the output went",
         "newer": "do not open the cache and preserve it",
         "corrupt": "quarantine and continue without cache acceleration",
+    },
+    "watch_state": {
+        "schema_version": WATCH_STATE_SCHEMA,
+        "storage": "SQLite",
+        "legacy_versions": [],
+        "migration": "none",
+        "newer": "preserve it and leave photos already in an in-place folder alone",
+        "corrupt": "quarantine and leave photos already in an in-place folder alone",
     },
 }
 
@@ -16294,11 +16416,38 @@ def _journal_resume_filter(
 ) -> tuple[list[Path], list[Path]]:
     """Return resumable pending files and incomplete files needing repair/retry."""
     records = journal.get("files", {})
+    finished = {
+        (artifact.get("size"), artifact.get("sha256"))
+        for entry in records.values()
+        if entry.get("state") in {"validated", "committed", "source_deleted"}
+        for artifact in entry.get("artifacts") or [
+            {"size": entry.get("validated_size"), "sha256": entry.get("validated_sha256")}
+        ]
+    }
+    sizes = {size for size, _digest in finished}
+
+    def is_finished_output(path: Path | None) -> bool:
+        try:
+            return (
+                path is not None and path.stat().st_size in sizes
+                and (path.stat().st_size, _file_sha256(path)) in finished
+            )
+        except OSError:
+            return False
+
     pending: list[Path] = []
     ambiguous: list[Path] = []
     for path in files:
         entry = records.get(_journal_path_key(path))
         if entry and _journal_entry_is_terminal_and_valid(entry, path, output_dir):
+            continue
+        # In place, outputs sit between the sources and may even have their names.
+        if is_finished_output(path):
+            continue
+        # Stopped right after the output got its name, before that was noted.
+        if entry and entry.get("state") == "validated" and is_finished_output(
+            _journal_ref_path(output_dir, entry.get("output_ref"))
+        ):
             continue
         if entry and entry.get("state") in {"converting", "prepared", "validated"}:
             ambiguous.append(path)
@@ -16309,12 +16458,13 @@ def _journal_resume_filter(
 def _cli_recipe_hash(args, output_dir: Path, resize_mode: str, resize_value: int) -> str:
     """Hash every CLI setting that can change a conversion result."""
     control_only = {
-        "clear_cache", "dry_run", "install_deps", "max_memory", "progress",
-        "proof", "report", "resume", "watch", "watch_interval", "when_done",
+        "clear_cache", "cpu_priority", "dry_run", "install_deps", "max_memory", "progress",
+        "proof", "report", "resume", "use_processes", "watch", "watch_interval",
+        "when_done", "workers",
     }
     recipe = {
         key: value for key, value in vars(args).items()
-        if key not in control_only and not key.startswith("_journal_")
+        if key not in control_only and not key.startswith("_")
     }
     recipe.update({
         "resolved_output": str(output_dir),
@@ -16384,24 +16534,20 @@ def _clear_queue_state():
         pass
 
 
-def _prune_watch_state(
-    converted: set[Path],
-    seen_sizes: dict[Path, int],
-    retry_queue: dict[Path, tuple[int, float]],
-) -> int:
-    """Forget source paths removed from a watched tree so they can be re-dropped."""
-    known = set(converted) | set(seen_sizes) | set(retry_queue)
+def _prune_watch_state(*tables: set | dict) -> int:
+    """Drop files that are gone from the watch loop's notes, so they can come back."""
     removed = 0
-    for path in known:
+    for path in set().union(*tables):
         try:
-            exists = path.exists()
+            if path.exists():
+                continue
         except OSError:
             continue
-        if exists:
-            continue
-        converted.discard(path)
-        seen_sizes.pop(path, None)
-        retry_queue.pop(path, None)
+        for table in tables:
+            if isinstance(table, set):
+                table.discard(path)
+            else:
+                table.pop(path, None)
         removed += 1
     return removed
 
@@ -16414,186 +16560,495 @@ def _watch_error_is_transient(error_code: int | None) -> bool:
     return error_code in transient
 
 
-def _watch_directory(args, input_dir: Path, output_dir: Path,
-                     resize_mode: str = "none", resize_value: int = 1920) -> int:
-    """Watch mode with optional watchdog filesystem events and polling fallback.
+# These clear up without the photo changing: a file that's still in use, a full
+# disk, an output drive or share that's away for a while.
+_WATCH_WAIT_ERRORS = frozenset(
+    getattr(errno, name) for name in (
+        "EACCES", "EPERM", "ENOENT", "ENOSPC", "EDQUOT", "EROFS", "EIO", "ESTALE",
+        "ENETDOWN", "ENETUNREACH", "EHOSTDOWN", "EHOSTUNREACH",
+    ) if hasattr(errno, name)
+)
 
-    When watchdog is installed, uses OS-level filesystem events (inotify/
-    FSEvents/ReadDirectoryChangesW) for sub-second response. Falls back to
-    polling when watchdog is absent. Debounces partial-write races by
-    requiring file size stability before processing.
+WATCH_STATE_PATH = USER_CACHE_DIR / "watch-state.sqlite"
+
+
+class _WatchRecords:
+    """What a watched folder already converted, kept between runs.
+
+    Sources are matched by name, size and modified time. Files this app wrote
+    into an in-place folder are matched by size and modified time alone, so a
+    converted photo isn't converted again after it's renamed or copied.
     """
-    interval = max(1.0, float(getattr(args, "watch_interval", 2.0)))
-    watch_opts = _build_convert_options(args, resize_mode=resize_mode,
-                                         resize_value=resize_value,
-                                         input_dir=input_dir)
-    seen_sizes: dict[Path, int] = {}
-    converted: set[Path] = set()
-    supported = get_supported_extensions()
-    pending_files: set[Path] = set()
-    pending_lock = threading.Lock()
-    retry_queue: dict[Path, tuple[int, float]] = {}
-    MAX_RETRIES = 3
-    in_place = bool(getattr(args, "in_place", False))
-    output_root = Path(output_dir).resolve(strict=False)
-    output_is_inside_input = _path_is_within(output_root, input_dir)
-    watch_cancelled = False
 
-    def _is_output_path(path: Path) -> bool:
-        if _is_temp_output(path):
+    def __init__(self, folder: Path, output_dir: Path, *, in_place: bool, recipe: str = ""):
+        self._folder = folder
+        self._in_place = in_place
+        self._recipe = recipe
+        root = os.path.normcase(str(folder.resolve(strict=False)))
+        self._watch = os.fsencode(root)
+        if not in_place:
+            self._watch += b"\0" + _name_blob(output_dir.resolve(strict=False))
+        self._files: dict[bytes, tuple[int, int, str, bool]] = {}
+        self._outputs: set[tuple[int, int]] = set()
+        self._db = self._open()
+        self.lost = self._db is None or not self._load(root)
+        if self.lost and not WATCH_STATE_PATH.exists():
+            self._db = self._open()  # the damaged file was moved aside
+
+    def _load(self, root: str) -> bool:
+        import sqlite3
+        try:
+            for name, size, mtime, used, own in self._db.execute(
+                "SELECT name, size, mtime_ns, recipe, own FROM files WHERE watch = ?", (self._watch,)
+            ):
+                self._files[name] = (size, mtime, used, bool(own))
+            if self._in_place:
+                # Watching a folder and later its parent or a subfolder is still the same photos.
+                for watch, size, mtime in self._db.execute("SELECT watch, size, mtime_ns FROM outputs"):
+                    other = os.fsdecode(watch)
+                    if _is_same_or_inside(root, other) or _is_same_or_inside(other, root):
+                        self._outputs.add((size, mtime))
             return True
-        return not in_place and output_is_inside_input and _path_is_within(path, output_root)
+        except sqlite3.DatabaseError as exc:
+            _diag_log(f"watch records unreadable: {exc}", level="WARNING")
+            self.close()
+            _quarantine_persisted_state(WATCH_STATE_PATH, "watch records")
+            return False
 
-    try:
-        from watchdog.observers import Observer
-        from watchdog.events import FileSystemEventHandler
+    @staticmethod
+    def _open():
+        def prepare(conn, _stored):
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS files (watch BLOB, name BLOB, size INTEGER,"
+                " mtime_ns INTEGER, recipe TEXT, own INTEGER, PRIMARY KEY (watch, name))"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS outputs (watch BLOB, size INTEGER, mtime_ns INTEGER,"
+                " PRIMARY KEY (watch, size, mtime_ns))"
+            )
 
-        class _WatchHandler(FileSystemEventHandler):
-            def _enqueue(self, path: Path):
-                if path.suffix.lower() in supported and not _is_output_path(path):
-                    with pending_lock:
-                        pending_files.add(path)
+        return _open_state_db(WATCH_STATE_PATH, "watch records", WATCH_STATE_SCHEMA, prepare)
 
+    def _save(self, statement: str, values: tuple) -> None:
+        if self._db is None:
+            return
+        import sqlite3
+        try:
+            self._db.execute(statement, values)
+        except sqlite3.Error as exc:
+            raise OSError(
+                errno.EAGAIN, f"the record of converted photos couldn't be saved ({exc})"
+            ) from exc
+
+    def _name(self, path: Path) -> bytes:
+        try:
+            path = path.relative_to(self._folder)
+        except ValueError:
+            pass
+        return _name_blob(path)
+
+    def state(self, path: Path, stamp: tuple[int, int]) -> str:
+        """"" to convert, "done" when nothing changed, "changed" for own output edited since."""
+        if stamp in self._outputs:
+            return "done"
+        row = self._files.get(self._name(path))
+        if row is None:
+            return ""
+        size, mtime, recipe, own = row
+        if own:
+            return "changed"
+        return "done" if (size, mtime) == stamp and recipe == self._recipe else ""
+
+    def expect(self, finished: Path) -> None:
+        """Record an in-place output before it gets its real name.
+
+        Written first, so a crash right after can't make the next run convert it again.
+        """
+        self._own_stamp(_file_fingerprint(finished))
+
+    def _own_stamp(self, stamp: tuple[int, int] | None) -> None:
+        if stamp is None or stamp in self._outputs:
+            return
+        self._save("INSERT OR IGNORE INTO outputs VALUES (?, ?, ?)", (self._watch, *stamp))
+        self._outputs.add(stamp)
+
+    def _set(self, path: Path, stamp: tuple[int, int] | None, own: bool) -> None:
+        if stamp is None:
+            return
+        name = self._name(path)
+        row = (*stamp, self._recipe, own)
+        self._save("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?, ?)",
+                   (self._watch, name, *row[:3], int(own)))
+        self._files[name] = row
+
+    def adopt(self, path: Path) -> None:
+        """Treat a file as an earlier output, for when the record was lost."""
+        stamp = _file_fingerprint(path)
+        self._own_stamp(stamp)
+        self._set(path, stamp, own=True)
+
+    def remember(self, src: Path, before: tuple[int, int] | None, result: "ConvertResult") -> None:
+        """Record a finished source, as it was before the conversion."""
+        if self._in_place and result.success and result.dst is not None:
+            self.adopt(result.dst)
+        if not (result.src_deleted or result.src_replaced):
+            self._set(src, before, own=False)
+
+    def forget_missing(self, found: list[Path]) -> None:
+        """Forget files that were deleted, so the same name can arrive again."""
+        for name in self._files.keys() - {self._name(path) for path in found}:
+            self.forget(self._folder / os.fsdecode(name))
+
+    def forget(self, path: Path) -> None:
+        try:
+            path.lstat()
+            return
+        except FileNotFoundError:
+            if not path.parent.is_dir():  # the drive or share is away
+                return
+        except OSError:
+            return
+        name = self._name(path)
+        if self._files.pop(name, None) is not None:
+            try:
+                self._save("DELETE FROM files WHERE watch = ? AND name = ?", (self._watch, name))
+            except OSError as exc:
+                _diag_log(str(exc), level="WARNING")
+
+    def close(self) -> None:
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+
+
+def _is_same_or_inside(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def _being_written(path: Path) -> bool:
+    """True while another program holds the file open for writing. Windows only."""
+    if sys.platform != "win32":
+        return False
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    generic_read, share_read_and_delete, open_existing = 0x80000000, 0x1 | 0x4, 3
+    handle = kernel32.CreateFileW(
+        str(path), generic_read, share_read_and_delete, None, open_existing, 0, None,
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        return ctypes.get_last_error() == 32  # ERROR_SHARING_VIOLATION
+    kernel32.CloseHandle(handle)
+    return False
+
+
+class _FolderWatch:
+    """Converts photos as they arrive in one folder, until Ctrl-C.
+
+    File events come from watchdog when it's installed. Without it, the folder is
+    listed again on every round. A file is only converted once its size and
+    modified time stay the same for a round.
+    """
+
+    FULL_SCAN_SECONDS = 300  # events can get lost, so everything is listed now and then
+    MAX_RETRIES = 3
+    MAX_DELAY = 300
+
+    def __init__(self, args, input_dir: Path, output_dir: Path,
+                 resize_mode: str, resize_value: int):
+        self.input_dir = input_dir
+        self.output_dir = output_dir
+        self.recursive = bool(args.recursive)
+        self.interval = max(1.0, float(getattr(args, "watch_interval", 2.0)))
+        self.in_place = bool(getattr(args, "in_place", False))
+        self.supported = get_supported_extensions()
+        self.records = _WatchRecords(
+            input_dir, output_dir, in_place=self.in_place,
+            recipe=_cli_recipe_hash(args, output_dir, resize_mode, resize_value),
+        )
+        self.opts = _build_convert_options(args, resize_mode=resize_mode,
+                                           resize_value=resize_value, input_dir=input_dir)
+        if self.in_place:
+            self.opts = replace(self.opts, before_publish=self.records.expect)
+        output_root = output_dir.resolve(strict=False)
+        self._output_root = (
+            output_root if not self.in_place and _path_is_within(output_root, input_dir) else None
+        )
+        self._processed = 0
+        self._settling: dict[Path, tuple[int, int]] = {}
+        self._retry: dict[Path, tuple[int, float]] = {}
+        self._failed: dict[Path, tuple[int, int]] = {}
+        self._told: dict[Path, tuple[int, int]] = {}
+        self._pending: set[Path] = set()
+        self._lock = threading.Lock()
+        self._folder_id = self._identity()
+        self._observer = None
+        self._observer_started = -math.inf
+        self._polling_only = False
+        self._next_full_scan = 0.0
+
+    def run(self) -> int:
+        self._start_events()
+        backend = "polling" if self._observer is None else "watchdog"
+        print(f"[watch] watching {self.input_dir} ({backend}) every {self.interval:.1f}s. "
+              "Existing and new files are converted. Ctrl-C to stop")
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                if self.records.lost and self.in_place:
+                    self._adopt_everything()
+                while True:
+                    if self._folder_is_there():
+                        for path, stamp in self._ready():
+                            self._convert(pool, path, stamp)
+                    time.sleep(self.interval)
+        except KeyboardInterrupt:
+            print(f"\n[watch] stopped. Total processed: {self._processed}")
+            return EXIT_CANCELLED
+        finally:
+            self._stop_events()
+            self.records.close()
+
+    # Folder and file events
+
+    def _identity(self) -> tuple[int, int] | None:
+        try:
+            info = self.input_dir.stat()
+        except OSError:
+            return None
+        return (info.st_dev, info.st_ino) if stat.S_ISDIR(info.st_mode) else None
+
+    def _folder_is_there(self) -> bool:
+        """Check the watched folder, and pick up again after it was deleted or replaced."""
+        now = self._identity()
+        if now is None:
+            if self._folder_id is not None:
+                print(f"[watch] {self.input_dir} is gone or can't be reached. Waiting for it to come back")
+                self._folder_id = None
+                self._stop_events()
+            return False
+        if self._folder_id is None:
+            print(f"[watch] {self.input_dir} is back")
+        elif now != self._folder_id:
+            print(f"[watch] {self.input_dir} was replaced. Watching the new folder")
+        elif self._observer is None or all(
+            thread.is_alive() for thread in (self._observer, *getattr(self._observer, "emitters", ()))
+        ):
+            return True
+        elif time.monotonic() - self._observer_started < 60:
+            self._polling_only = True
+            print("[watch] file events keep stopping. Listing the folder every round instead")
+        else:
+            print("[watch] file events stopped. Starting them again")
+        self._folder_id = now
+        self._failed.clear()
+        self._start_events()
+        return True
+
+    def _start_events(self) -> None:
+        self._stop_events()
+        self._next_full_scan = 0.0
+        if self._polling_only:
+            return
+        try:
+            from watchdog.observers import Observer
+            from watchdog.events import FileSystemEventHandler
+        except ImportError:
+            return
+        watch = self
+
+        class Handler(FileSystemEventHandler):
             def on_created(self, event):
-                if not event.is_directory:
-                    self._enqueue(Path(event.src_path))
+                watch._event(event.src_path, event.is_directory)
 
             def on_modified(self, event):
                 if not event.is_directory:
-                    self._enqueue(Path(event.src_path))
+                    watch._event(event.src_path, False)
+
+            def on_deleted(self, event):
+                if not event.is_directory:
+                    watch._event(event.src_path, False)
 
             def on_moved(self, event):
                 if not event.is_directory:
-                    self._enqueue(Path(event.dest_path))
+                    watch._event(event.src_path, False)
+                watch._event(event.dest_path, event.is_directory)
 
         observer = Observer()
-        observer.schedule(_WatchHandler(), str(input_dir), recursive=args.recursive)
-        observer.start()
-        _watch_backend = "watchdog"
-    except ImportError:
-        observer = None
-        _watch_backend = "polling"
+        try:
+            observer.schedule(Handler(), str(self.input_dir), recursive=self.recursive)
+            observer.start()
+        except OSError as exc:
+            self._polling_only = True
+            print(f"[watch] file events aren't available for this folder ({exc}). "
+                  "Listing it every round instead")
+            return
+        self._observer = observer
+        self._observer_started = time.monotonic()
 
-    print(
-        f"[watch] watching {input_dir} ({_watch_backend}) every {interval:.1f}s — "
-        "existing and new files; Ctrl-C to stop"
-    )
-
-    try:
-        def _safe_walk(d: Path, visited: set[str]):
-            try:
-                real = str(d.resolve(strict=False))
-            except OSError:
-                return
-            if real in visited:
-                return
-            visited.add(real)
-            try:
-                entries = list(d.iterdir())
-            except (PermissionError, OSError):
-                return
-            for p in entries:
-                try:
-                    if p.is_dir():
-                        if _is_output_path(p):
-                            continue
-                        if args.recursive:
-                            yield from _safe_walk(p, visited)
-                        continue
-                    if p.is_file() and p.suffix.lower() in supported and not _is_output_path(p):
-                        yield p
-                except OSError:
-                    continue
-
-        if observer is not None:
-            with pending_lock:
-                pending_files.update(_safe_walk(input_dir, set()))
-
-        while True:
-            _prune_watch_state(converted, seen_sizes, retry_queue)
-            current = []
-
-            if observer is not None:
-                with pending_lock:
-                    candidates = list(pending_files)
-                    pending_files.clear()
-            else:
-                candidates = []
-                try:
-                    visited_dirs: set[str] = set()
-                    candidates = list(_safe_walk(input_dir, visited_dirs))
-                except OSError:
-                    pass
-
-            for p in candidates:
-                if p in converted or _is_output_path(p):
-                    continue
-                try:
-                    size = p.stat().st_size
-                except OSError:
-                    continue
-                if seen_sizes.get(p) == size:
-                    current.append(p)
-                else:
-                    seen_sizes[p] = size
-                    if observer is not None:
-                        with pending_lock:
-                            pending_files.add(p)
-
-            retry_now = [p for p, (count, due) in retry_queue.items()
-                         if time.time() >= due and p not in converted]
-            for p in retry_now:
-                if p not in current:
-                    current.append(p)
-
-            for f in current:
-                seq = len(converted) + 1
-                attempt, _ = retry_queue.get(f, (0, 0))
-                try:
-                    r = convert_file(
-                        f, output_dir, seq=seq,
-                        opts=watch_opts,
-                    )
-                    if r.success:
-                        tag = f" (retry {attempt})" if attempt else ""
-                        print(f"[watch] OK  {f.name} -> {r.dst.name}{tag}")
-                        converted.add(f)
-                        retry_queue.pop(f, None)
-                    elif r.skipped:
-                        print(f"[watch] SKIP {f.name}")
-                        converted.add(f)
-                        retry_queue.pop(f, None)
-                    else:
-                        is_transient = _watch_error_is_transient(r.error_code)
-                        if is_transient and attempt < MAX_RETRIES:
-                            delay = interval * (2 ** attempt)
-                            retry_queue[f] = (attempt + 1, time.time() + delay)
-                            print(f"[watch] FAIL {f.name}: {r.error} (retry {attempt + 1}/{MAX_RETRIES} in {delay:.0f}s)")
-                        else:
-                            print(f"[watch] FAIL {f.name}: {r.error}")
-                            converted.add(f)
-                            retry_queue.pop(f, None)
-                except Exception as e:
-                    is_transient = isinstance(e, OSError) and _watch_error_is_transient(e.errno)
-                    if is_transient and attempt < MAX_RETRIES:
-                        delay = interval * (2 ** attempt)
-                        retry_queue[f] = (attempt + 1, time.time() + delay)
-                        print(f"[watch] error on {f.name}: {e} (retry {attempt + 1}/{MAX_RETRIES} in {delay:.0f}s)")
-                    else:
-                        print(f"[watch] error on {f.name}: {e}")
-                        converted.add(f)
-                        retry_queue.pop(f, None)
-                seen_sizes.pop(f, None)
-
-            time.sleep(interval)
-    except KeyboardInterrupt:
-        watch_cancelled = True
-        print(f"\n[watch] stopped. Total processed: {len(converted)}")
-    finally:
+    def _stop_events(self) -> None:
+        observer, self._observer = self._observer, None
         if observer is not None:
             observer.stop()
             observer.join(timeout=2)
-    return EXIT_CANCELLED if watch_cancelled else EXIT_OK
+
+    def _event(self, name, is_directory: bool) -> None:
+        if is_directory:
+            self._next_full_scan = 0.0  # a folder arrives with its files already inside
+            return
+        path = Path(os.fsdecode(name))
+        if path.suffix.lower() in self.supported and not self._is_output(path):
+            self._look_again(path)
+
+    def _look_again(self, path: Path) -> None:
+        with self._lock:
+            self._pending.add(path)
+
+    def _is_output(self, path: Path) -> bool:
+        return _is_temp_output(path) or (
+            self._output_root is not None and _path_is_within(path, self._output_root)
+        )
+
+    # Finding files that are ready
+
+    def _walk(self, folder: Path, visited: set[str]):
+        try:
+            real = str(folder.resolve(strict=False))
+            if real in visited:
+                return
+            visited.add(real)
+            entries = list(folder.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            if self._is_output(path):
+                continue
+            try:
+                if path.is_dir():
+                    if self.recursive:
+                        yield from self._walk(path, visited)
+                elif path.suffix.lower() in self.supported and path.is_file():
+                    yield path
+            except OSError:
+                continue
+
+    def _adopt_everything(self) -> None:
+        """Without the record there's no telling which photos were converted already."""
+        found = list(self._walk(self.input_dir, set()))
+        for path in found:
+            self.records.adopt(path)
+        print(f"[watch] the record of converted photos was damaged or unreadable. "
+              f"{len(found)} files already in the folder are left alone, new ones are converted")
+
+    def _candidates(self) -> list[Path]:
+        with self._lock:
+            found, self._pending = self._pending, set()
+        if self._observer is None or time.monotonic() >= self._next_full_scan:
+            self._next_full_scan = time.monotonic() + self.FULL_SCAN_SECONDS
+            everything = list(self._walk(self.input_dir, set()))
+            self.records.forget_missing(everything)
+            found.update(everything)
+        return sorted(found)
+
+    def _ready(self) -> list[tuple[Path, tuple[int, int]]]:
+        """Files that haven't changed since the last round and still need converting."""
+        _prune_watch_state(self._settling, self._retry, self._failed, self._told)
+        ready = []
+        for path in self._candidates():
+            stamp = _file_fingerprint(path)
+            if stamp is None:
+                self.records.forget(path)
+                continue
+            state = self.records.state(path, stamp)
+            if state == "changed" and self._told.get(path) != stamp:
+                self._told[path] = stamp
+                print(f"[watch] SKIP {path.name}: it was converted here before and has changed since. "
+                      "Save it under a new name to convert it again")
+            if state or self._failed.get(path) == stamp:
+                self._settling.pop(path, None)
+                continue
+            if self._settling.get(path) != stamp:
+                self._settling[path] = stamp
+                self._retry.pop(path, None)
+                self._look_again(path)
+            elif self._retry.get(path, (0, 0.0))[1] > time.monotonic():
+                self._look_again(path)
+            else:
+                ready.append((path, stamp))
+        return ready
+
+    # Converting
+
+    def _convert(self, pool, path: Path, stamp: tuple[int, int]) -> None:
+        if _file_fingerprint(path) != stamp:  # changed while others were converted
+            self._look_again(path)
+            return
+        if _being_written(path):
+            self._try_later(path, stamp, "another program is still writing to it", errno.EACCES)
+            return
+        future = pool.submit(convert_file, path, self.output_dir,
+                             seq=self._processed + 1, opts=self.opts)
+        stopping = False
+        while not future.done():
+            try:
+                wait_for_futures([future], timeout=0.2)
+            except KeyboardInterrupt:
+                if not stopping:
+                    print(f"\n[watch] finishing {path.name}, then stopping")
+                stopping = True
+        try:
+            result = future.result()
+        except Exception as exc:
+            result = ConvertResult(src=path, error=str(exc),
+                                   error_code=exc.errno if isinstance(exc, OSError) else None)
+        if result.success or result.skipped:
+            self._finished(path, stamp, result)
+        else:
+            self._try_later(path, stamp, result.error, result.error_code)
+        if stopping:
+            raise KeyboardInterrupt
+
+    def _finished(self, path: Path, stamp: tuple[int, int], result: "ConvertResult") -> None:
+        attempt, _due = self._retry.pop(path, (0, 0.0))
+        self._settling.pop(path, None)
+        self._processed += 1
+        if result.success:
+            retried = f" (retry {attempt})" if attempt else ""
+            print(f"[watch] OK  {path.name} -> {result.dst.name}{retried}{_source_note(result)}")
+        else:
+            print(f"[watch] SKIP {path.name}")
+        for warning in result.warnings:
+            print(f"[watch] WARN {path.name}: {warning}")
+        try:
+            self.records.remember(path, stamp, result)
+        except OSError as exc:
+            print(f"[watch] WARN {path.name}: {exc.strerror or exc}")
+            self._failed[path] = stamp  # not again in this run
+
+    def _try_later(self, path: Path, stamp: tuple[int, int], error: str, code: int | None) -> None:
+        attempt, _due = self._retry.get(path, (0, 0.0))
+        waits = code in _WATCH_WAIT_ERRORS or _watch_error_is_transient(code)
+        if waits or attempt < self.MAX_RETRIES:
+            delay = min(self.MAX_DELAY, self.interval * 2 ** min(attempt, 10))
+            self._retry[path] = (attempt + 1, time.monotonic() + delay)
+            count = f"{attempt + 1}" if waits else f"{attempt + 1}/{self.MAX_RETRIES}"
+            print(f"[watch] FAIL {path.name}: {error} (retry {count} in {delay:.0f}s)")
+            self._look_again(path)
+        else:
+            self._retry.pop(path, None)
+            self._settling.pop(path, None)
+            self._failed[path] = stamp
+            print(f"[watch] FAIL {path.name}: {error} (trying again when the file changes)")
+
+
+def _watch_directory(args, input_dir: Path, output_dir: Path,
+                     resize_mode: str = "none", resize_value: int = 1920) -> int:
+    """Watch one folder and convert what arrives. Returns an exit code after Ctrl-C."""
+    return _FolderWatch(args, input_dir, output_dir, resize_mode, resize_value).run()
 
 
 def _desktop_exec_arg(value: str) -> str:
@@ -16900,6 +17355,8 @@ def _validate_cli_args(args) -> list[str]:
         errors.append("--stdin-null requires --stdin-files")
     if getattr(args, "in_place", False) and getattr(args, "output", None):
         errors.append("--in-place cannot be combined with --output")
+    if getattr(args, "in_place", False) and getattr(args, "proof", None) is not None:
+        errors.append("--proof cannot be combined with --in-place; a trial run never touches the originals")
     if getattr(args, "watch", False):
         watch_conflicts = (
             ("dry_run", "--dry-run"),
@@ -17413,6 +17870,10 @@ def _run_cli(args):
         output_dir = Path(args.output).expanduser().resolve()
     else:
         output_dir = input_dir / "converted"
+    if not args.in_place and input_dirs == [output_dir] and not input_files:
+        print("[ERROR] The output folder is the input folder, so every photo in it would count as "
+              "output. Choose another --output, or use --in-place.", file=sys.stderr)
+        sys.exit(EXIT_INPUT_ERROR)
 
     print(f"ImgConverter v{APP_VERSION} (CLI mode)")
     _log_dep_versions_cli()
@@ -17513,7 +17974,10 @@ def _run_cli(args):
     max_bytes = _parse_size_spec(getattr(args, "max_file_size", None) or "")
     if max_bytes:
         print(f"[filter] skipping files larger than {_fmt_size(max_bytes)}")
-    scan = _scan_cli_inputs(args, input_dir, input_dirs, input_files, max_bytes, output_dir)
+    # In place there's no output folder to leave out: it's the input folder itself.
+    scan = _scan_cli_inputs(args, input_dir, input_dirs, input_files, max_bytes,
+                            None if args.in_place else output_dir)
+    found_files = bool(scan.files)
     print(f"Found {len(scan.files)} files ({_fmt_size(scan.total_size)}) in {scan.elapsed:.2f}s")
     _emit_progress("scan_done", {"count": len(scan.files), "total_bytes": scan.total_size,
                                   "elapsed": round(scan.elapsed, 3)}, enabled=_progress_on)
@@ -17566,13 +18030,11 @@ def _run_cli(args):
                 )
 
     if not scan.files:
-        if resume_journal and _journal_resume_matches(
-            resume_journal, input_dir, output_dir, recipe_hash,
-        ):
-            print("Nothing left to resume; all matching journal entries are complete.")
-        else:
-            print("No supported files found.")
-        sys.exit(EXIT_OK)
+        if found_files:
+            print("Nothing left to resume. Every file was already converted.")
+            sys.exit(EXIT_OK)
+        print("[ERROR] No supported files found.", file=sys.stderr)
+        sys.exit(EXIT_INPUT_ERROR)
 
     if getattr(args, "dedup_warn", False) or getattr(args, "dedup_skip", False):
         try:
@@ -17620,9 +18082,11 @@ def _run_cli(args):
             proof_dir = output_dir
             proof_dir.mkdir(parents=True, exist_ok=True)
         print(f"\n[PROOF] Converting {len(proof_files)} of {len(scan.files)} files to {proof_dir}\n")
-        proof_opts = _build_convert_options(args, resize_mode=resize_mode,
-                                             resize_value=resize_value,
-                                             input_dir=input_dir)
+        proof_opts = replace(
+            _build_convert_options(args, resize_mode=resize_mode,
+                                   resize_value=resize_value, input_dir=input_dir),
+            in_place=False,
+        )
         total_in = 0
         total_out = 0
         for seq_i, f in enumerate(proof_files, start=1):
@@ -17640,7 +18104,7 @@ def _run_cli(args):
         print(f"  Settings: format={args.format}, quality={args.quality}")
         if use_temp:
             print(f"  Proof output: {proof_dir}")
-            print(f"  (temp folder — delete manually or re-run with --output to keep)")
+            print("  (temp folder. Delete it yourself, or run again with --output to keep the files)")
         sys.exit(EXIT_OK)
 
     # Disk space check
@@ -17779,16 +18243,11 @@ def _run_cli(args):
             if idx % 50 == 0 or idx == n_files:
                 print(f"\r[cache] checking {idx}/{n_files}...", end="", flush=True)
             try:
-                src_h = _file_sha256(f)
-                row = cache_conn.execute(
-                    "SELECT dst_size FROM seen WHERE src_hash=? AND preset_hash=?",
-                    (src_h, cache_preset_key),
-                ).fetchone()
-                if row:
+                if _cached_output_exists(cache_conn, f, cache_preset_key, in_place=args.in_place):
                     cache_skipped.append(f)
                     continue
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log(f"cache lookup failed for {f.name}: {exc}", level="WARNING")
             pruned.append(f)
         if n_files:
             print()
@@ -17944,15 +18403,7 @@ def _run_cli(args):
                             pass
                     if cache_conn:
                         try:
-                            cache_conn.execute(
-                                "INSERT OR REPLACE INTO seen "
-                                "(src_hash, preset_hash, dst_hash, dst_size, ts) "
-                                "VALUES (?, ?, ?, ?, ?)",
-                                (_file_sha256(_original_file(result)) if _original_file(result) else "",
-                                 cache_preset_key,
-                                 _file_sha256(result.dst) if result.dst and result.dst.exists() else "",
-                                 result.size_after, int(time.time())),
-                            )
+                            _remember_conversion(cache_conn, result, cache_preset_key)
                         except Exception as e:
                             _diag_log(f"cache persist failed for {result.src.name}: {e}", level="WARNING")
 

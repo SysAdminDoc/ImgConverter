@@ -3429,6 +3429,9 @@ class TestQueuePersistence:
             def join(self, timeout=None):
                 pass
 
+            def is_alive(self):
+                return True
+
         watchdog_package = types.ModuleType("watchdog")
         watchdog_package.__path__ = []
         watchdog_observers = types.ModuleType("watchdog.observers")
