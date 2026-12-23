@@ -4,6 +4,10 @@ All notable changes to ImgConverter will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Undo for in-place batches.** When a batch finishes, one click puts every original back from the Recycle Bin and moves the new files there instead. A file it can't put back is named in the activity log.
+
 ### Changed
 
 - In-place originals go to the Recycle Bin (Trash on macOS and Linux). When a file can't be moved there, it stays where it is and the summary lists it.
@@ -42,6 +46,15 @@ All notable changes to ImgConverter will be documented in this file.
 - `--resume` no longer converts finished in-place photos a second time.
 - Flags you type win over `--preset`, as the README says. Presets also bring along their edits, border and GPS or camera removal, which the command line used to ignore.
 - `--use-cache` makes an output again when it's missing or has a different size.
+- Dropped images convert again. Before, dropping or pasting an image filled in the list, but Convert stayed off.
+- Paste takes files copied in Explorer too, and a pasted picture now lands in Pictures instead of a hidden cache folder. Pasted pictures left in that cache are cleared after a day.
+- Dragging files into the window with Shift held can't make Explorer delete them any more.
+- The suggested output folder follows the source folder until you pick one yourself. It used to stay on the first folder you ever opened.
+- Files that were still converting when you pressed Cancel now finish and show up in the results and in History. In-place mode could move originals away in that moment and report zero conversions.
+- Cancel and Pause also work between files that have several frames.
+- "Find similar images" could crash the app the moment it finished. So could closing the window while a watch profile was running.
+- A new scan or drop no longer freezes the window until the last large thumbnail is done.
+- After an in-place batch, Convert stays off until you scan again. A second click used to compress the same photos again.
 
 ## [v3.9.3] — 2026-08-12
 

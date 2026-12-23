@@ -1,0 +1,423 @@
+"""Whole batches through the window: drop, paste, convert, cancel and undo."""
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PyQt6")
+
+from PyQt6.QtCore import QMimeData, QPointF, Qt, QUrl  # noqa: E402
+from PyQt6.QtGui import QDropEvent, QImage  # noqa: E402
+
+import imgconverter  # noqa: E402
+
+
+@pytest.fixture
+def window(qtbot, monkeypatch, tmp_path):
+    monkeypatch.setattr(imgconverter.MainWindow, "_play_completion_sound", lambda self: None)
+    monkeypatch.setattr(imgconverter, "USER_CACHE_DIR", tmp_path / "cache")
+    win = imgconverter.MainWindow()
+    yield win
+    win._worker and win._worker.wait(10000)
+    win._undo_worker and win._undo_worker.wait(10000)
+    win.close()
+
+
+@pytest.fixture
+def clipboard(monkeypatch):
+    """A clipboard for the test, so the user's own is never read or changed."""
+    class Clipboard:
+        mime = QMimeData()
+
+        def mimeData(self):
+            return self.mime
+
+        def image(self):
+            return QImage(self.mime.imageData()) if self.mime.hasImage() else QImage()
+
+    board = Clipboard()
+    monkeypatch.setattr(imgconverter.QApplication, "clipboard", lambda: board)
+    return board
+
+
+def photos(folder: Path, *names: str) -> list[Path]:
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for number, name in enumerate(names):
+        path = folder / name
+        Image.effect_noise((60 + number, 40), 80).convert("RGB").save(path)
+        paths.append(path)
+    return paths
+
+
+def as_mime(paths) -> QMimeData:
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(path)) for path in paths])
+    return mime
+
+
+def drop(window, paths, action=Qt.DropAction.CopyAction) -> QDropEvent:
+    mime = as_mime(paths)
+    event = QDropEvent(
+        QPointF(20, 20), Qt.DropAction.CopyAction | Qt.DropAction.MoveAction, mime,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    )
+    event.setDropAction(action)
+    window.dropEvent(event)
+    return event
+
+
+def convert(window, qtbot, fmt="webp"):
+    window.fmt_combo.setCurrentIndex(window._fmt_values.index(fmt))
+    assert window.convert_btn.isEnabled()
+    window.convert_btn.click()
+    finish(window, qtbot)
+
+
+def finish(window, qtbot):
+    qtbot.waitUntil(
+        lambda: window.scan_btn.isEnabled() and not window._work_running(), timeout=60000,
+    )
+
+
+def pictures(folder: Path) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in sorted(folder.iterdir()) if path.is_file()}
+
+
+# ── drop and paste ──
+
+def test_three_dropped_files_are_converted(window, qtbot, tmp_path):
+    files = photos(tmp_path / "in", "a.png", "b.jpg", "c.png")
+
+    drop(window, files)
+    assert window.convert_btn.text() == "Convert 3 images"
+    convert(window, qtbot)
+
+    assert sorted(p.name for p in (tmp_path / "in" / "converted").iterdir()) == [
+        "a.webp", "b.webp", "c.webp",
+    ]
+
+
+def test_three_pasted_files_are_converted(window, qtbot, tmp_path, clipboard):
+    files = photos(tmp_path / "in", "a.png", "b.jpg", "c.png")
+    clipboard.mime = as_mime(files)
+
+    window.paste_btn.click()
+    convert(window, qtbot)
+
+    assert sorted(p.name for p in (tmp_path / "in" / "converted").iterdir()) == [
+        "a.webp", "b.webp", "c.webp",
+    ]
+
+
+def test_a_pasted_picture_goes_to_pictures(window, qtbot, tmp_path, clipboard, monkeypatch):
+    monkeypatch.setattr(imgconverter, "_pictures_dir", lambda: tmp_path / "Pictures")
+    picture = QImage(30, 20, QImage.Format.Format_RGB32)
+    picture.fill(0xFF336699)
+    clipboard.mime = QMimeData()
+    clipboard.mime.setImageData(picture)
+    window.inplace_chk.setChecked(True)
+
+    window.paste_btn.click()
+    convert(window, qtbot)
+
+    [output] = (tmp_path / "Pictures").iterdir()
+    with Image.open(output) as written:
+        assert written.format == "WEBP" and written.size == (30, 20)
+
+
+def test_a_second_drop_replaces_the_first(window, qtbot, tmp_path):
+    drop(window, photos(tmp_path / "one", "a.png"))
+    drop(window, photos(tmp_path / "two", "b.png", "c.png"))
+    convert(window, qtbot)
+
+    assert not (tmp_path / "one" / "converted").exists()
+    assert len(list((tmp_path / "two" / "converted").iterdir())) == 2
+
+
+def test_a_second_drop_keeps_the_first_thumbnail_thread_until_it_ends(
+    window, qtbot, tmp_path, monkeypatch,
+):
+    release = threading.Event()
+
+    def slow(self):
+        release.wait(30)
+
+    monkeypatch.setattr(imgconverter._ThumbnailLoader, "run", slow)
+    drop(window, photos(tmp_path / "one", "a.png"))
+    first = window._thumb_loader
+    drop(window, photos(tmp_path / "two", "b.png"))
+
+    # Qt aborts the process when the last reference to a running thread goes.
+    assert first.isRunning() and first._stop
+    assert first in window._old_loaders
+    release.set()
+    assert first.wait(5000)
+
+
+def test_finding_similar_images_ends_its_thread_before_deleting_it(
+    window, qtbot, tmp_path, monkeypatch,
+):
+    class LateWorker(imgconverter._DedupWorker):
+        def run(self):
+            super().run()
+            time.sleep(0.5)  # the result arrives while the thread still runs
+
+    monkeypatch.setattr(imgconverter, "_DedupWorker", LateWorker)
+    drop(window, photos(tmp_path / "in", "a.png", "b.png"))
+    window._check_duplicates()
+    worker = window._dedup_worker
+    running_when_deleted = []
+    monkeypatch.setattr(
+        worker, "deleteLater", lambda: running_when_deleted.append(worker.isRunning()),
+    )
+    qtbot.waitUntil(lambda: window._dedup_worker is None, timeout=10000)
+    assert running_when_deleted == [False]
+
+
+def test_closing_waits_for_a_profile_that_runs(window, qtbot, tmp_path):
+    source = tmp_path / "in"
+    photos(source, *(f"{number}.png" for number in range(30)))
+    run = imgconverter._RunNowWorker(
+        source, tmp_path / "out", imgconverter.ConvertOptions(fmt="webp"), parent=window,
+    )
+    with qtbot.waitSignal(run.progress, timeout=10000):
+        run.start()
+    window.close()
+    assert run.isFinished()
+    assert len(list((tmp_path / "out").iterdir())) < 30
+
+
+def test_typing_another_source_still_clears_the_batch(window, tmp_path):
+    drop(window, photos(tmp_path / "in", "a.png"))
+    window.src_edit.setText(str(tmp_path))
+    assert window._scan_result is None
+    assert not window.convert_btn.isEnabled()
+
+
+def test_a_dragged_file_is_never_taken_as_a_move(window, tmp_path):
+    # Explorer deletes the dragged files when the target says it moved them.
+    event = drop(window, photos(tmp_path / "in", "a.png"), Qt.DropAction.MoveAction)
+    assert event.isAccepted()
+    assert event.dropAction() == Qt.DropAction.CopyAction
+
+
+def test_a_link_next_to_a_file_is_ignored(window, tmp_path):
+    [photo] = photos(tmp_path / "in", "a.png")
+    mime = as_mime([photo])
+    mime.setUrls([QUrl("https://example.com/a.png"), *mime.urls()])
+    assert imgconverter._local_paths(mime) == [photo]
+
+
+# ── output folder ──
+
+def test_the_output_follows_the_source_until_one_is_picked(window, tmp_path):
+    window.src_edit.setText(str(tmp_path / "one"))
+    assert window.dst_edit.text() == str(tmp_path / "one" / "converted")
+    window.src_edit.setText(str(tmp_path / "two"))
+    assert window.dst_edit.text() == str(tmp_path / "two" / "converted")
+
+    window.dst_edit.setText(str(tmp_path / "mine"))
+    window.src_edit.setText(str(tmp_path / "three"))
+    assert window.dst_edit.text() == str(tmp_path / "mine")
+
+
+@pytest.mark.parametrize("picked", [False, True])
+def test_the_next_session_knows_whether_the_output_was_picked(window, qtbot, tmp_path, picked):
+    window.src_edit.setText(str(tmp_path / "one"))
+    if picked:
+        window.dst_edit.setText(str(tmp_path / "mine"))
+    window._save_state()
+
+    again = imgconverter.MainWindow()
+    qtbot.addWidget(again)
+    again.src_edit.setText(str(tmp_path / "two"))
+    expected = tmp_path / "mine" if picked else tmp_path / "two" / "converted"
+    assert again.dst_edit.text() == str(expected)
+
+
+# ── in place, undo and cancel ──
+
+def test_undo_puts_an_in_place_batch_back(window, qtbot, tmp_path, fake_trash):
+    folder = tmp_path / "in"
+    # b.webp keeps its name, so its output takes the place of the original.
+    files = photos(folder, "a.png", "b.webp", "c.jpg")
+    before = pictures(folder)
+    drop(window, files)
+    window.inplace_chk.setChecked(True)
+    window.resize_chk.setChecked(True)
+    window.resize_combo.setCurrentIndex(1)
+    window.resize_spin.setValue(50)
+    convert(window, qtbot)
+
+    after = pictures(folder)
+    assert sorted(after) == ["a.webp", "b.webp", "c.webp"]
+    assert after["b.webp"] != before["b.webp"]
+    notice = window._notices["undo"]
+    assert notice.label.text() == "3 images converted in place."
+    assert not window.convert_btn.isEnabled()
+
+    notice.action_btn.click()
+    finish(window, qtbot)
+
+    assert pictures(folder) == before
+    assert sorted(pictures(fake_trash).values()) == sorted(after.values())
+    assert "undo" not in window._notices
+    assert window.convert_btn.isEnabled()
+
+
+def test_undo_also_takes_back_companion_files_and_frames(window, qtbot, tmp_path):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    frames = [Image.new("RGB", (20, 20), color) for color in ("red", "green", "blue")]
+    frames[0].save(folder / "pages.tiff", save_all=True, append_images=frames[1:])
+    before = pictures(folder)
+    drop(window, [folder / "pages.tiff"])
+    window.inplace_chk.setChecked(True)
+    window.frames_combo.setCurrentIndex(1)
+    convert(window, qtbot, "png")
+    assert len(pictures(folder)) == 3
+
+    window._notices["undo"].action_btn.click()
+    finish(window, qtbot)
+    assert pictures(folder) == before
+
+
+def test_undo_says_when_an_original_left_the_bin(window, qtbot, tmp_path, fake_trash):
+    folder = tmp_path / "in"
+    files = photos(folder, "a.png", "b.png")
+    drop(window, files)
+    window.inplace_chk.setChecked(True)
+    convert(window, qtbot)
+    [gone] = fake_trash.glob("*a.png")
+    gone.unlink()
+
+    window._notices["undo"].action_btn.click()
+    finish(window, qtbot)
+
+    # The only copy of picture a is its output, so that has to stay.
+    assert sorted(pictures(folder)) == ["a.webp", "b.png"]
+    assert "a.png: the original isn't in the" in window.log_view.toPlainText()
+    assert window.workflow_state.property("tone") == "warning"
+
+
+def test_undo_keeps_a_new_file_that_took_the_name(tmp_path, fake_trash):
+    [photo] = photos(tmp_path / "in", "a.png")
+    result = imgconverter.convert_file(
+        photo, photo.parent, opts=imgconverter.ConvertOptions(fmt="webp", in_place=True),
+    )
+    assert result.src_deleted
+    photo.write_bytes(b"something new")
+
+    done, note = imgconverter._undo_in_place(result)
+
+    assert not done and note == "another file has its name now"
+    assert photo.read_bytes() == b"something new"
+    assert result.dst.exists() and result.src_trash_path.exists()
+
+
+def test_undo_puts_the_new_picture_back_when_the_original_cant_return(
+    tmp_path, fake_trash, monkeypatch,
+):
+    [photo] = photos(tmp_path / "in", "a.webp")
+    result = imgconverter.convert_file(
+        photo, photo.parent, opts=imgconverter.ConvertOptions(
+            fmt="webp", in_place=True, resize_mode="scale", resize_value=50,
+        ),
+    )
+    assert result.src_replaced
+    new = photo.read_bytes()
+    restore = imgconverter._restore_from_trash
+    monkeypatch.setattr(
+        imgconverter, "_restore_from_trash",
+        lambda trashed, original: trashed != result.src_trash_path and restore(trashed, original),
+    )
+
+    done, note = imgconverter._undo_in_place(result)
+
+    assert not done and note == "the original couldn't be put back"
+    assert photo.read_bytes() == new
+
+
+def test_a_new_batch_ends_the_offer_to_undo(window, qtbot, tmp_path):
+    drop(window, photos(tmp_path / "in", "a.png"))
+    window.inplace_chk.setChecked(True)
+    convert(window, qtbot)
+    assert "undo" in window._notices
+
+    window.inplace_chk.setChecked(False)
+    drop(window, photos(tmp_path / "other", "b.png"))
+    convert(window, qtbot)
+    assert "undo" not in window._notices
+
+
+def test_in_place_mode_is_off_in_every_session(window, qtbot):
+    window.inplace_chk.setChecked(True)
+    window._save_state()
+    window.settings.setValue("inplace", True)  # what v3.5.0 left behind
+    again = imgconverter.MainWindow()
+    qtbot.addWidget(again)
+    assert not again.inplace_chk.isChecked()
+
+
+@pytest.mark.parametrize("frames", ["first", "all"])
+def test_files_that_finish_after_cancel_are_counted(
+    window, qtbot, tmp_path, monkeypatch, frames,
+):
+    folder = tmp_path / "in"
+    files = photos(folder, *(f"{number}.png" for number in range(12)))
+    started, release = threading.Semaphore(0), threading.Event()
+    real = imgconverter.convert_file
+
+    def slow(src, *args, **kwargs):
+        started.release()
+        release.wait(10)
+        return real(src, *args, **kwargs)
+
+    monkeypatch.setattr(imgconverter, "convert_file", slow)
+    drop(window, files)
+    window.inplace_chk.setChecked(True)
+    window.workers_spin.setValue(2)
+    window.frames_combo.setCurrentIndex(["first", "all"].index(frames))
+    window.fmt_combo.setCurrentIndex(window._fmt_values.index("webp"))
+    window.convert_btn.click()
+    assert started.acquire(timeout=10) and started.acquire(timeout=10)
+
+    window.stop_btn.click()
+    time.sleep(0.1)
+    release.set()
+    finish(window, qtbot)
+
+    written = sorted(folder.glob("*.webp"))
+    assert len(written) == 2
+    assert len(list(folder.glob("*.png"))) == 10
+    assert sorted(result.dst for result in window._results) == written
+    assert "Stopped: 2 converted" in window.log_view.toPlainText()
+    [record] = imgconverter._load_batch_history()
+    assert record["counts"]["converted"] == 2
+
+    window._notices["undo"].action_btn.click()
+    finish(window, qtbot)
+    assert sorted(folder.iterdir()) == sorted(files)
+
+
+def test_cancel_stops_between_files_with_several_frames(qtbot, tmp_path, monkeypatch):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    files = []
+    for number in range(4):
+        files.append(folder / f"{number}.gif")
+        frames = [Image.new("RGB", (20, 20), color) for color in ("red", "blue")]
+        frames[0].save(files[-1], save_all=True, append_images=frames[1:])
+    worker = imgconverter.ConvertWorker(
+        files, tmp_path / "out", imgconverter.ConvertOptions(fmt="webp"), frames="animate",
+    )
+    worker.file_done.connect(lambda _result: worker.stop(), Qt.ConnectionType.DirectConnection)
+    with qtbot.waitSignal(worker.finished_all, timeout=10000) as finished:
+        worker.start()
+    worker.wait()
+    assert len(finished.args[0]) == 1

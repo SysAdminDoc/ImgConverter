@@ -104,7 +104,7 @@ Run `imgconverter --install-deps` to install all required + optional Python pack
 - **Conversion speed stats** — elapsed time + files/sec displayed in status bar during conversion
 - **Log context menu** — right-click for Copy Selection, Copy All, Open File Location
 - **Source/output overlap guard** — prevents output directory from overwriting source files
-- **Drag & drop** — drop folders or individual image files onto the window
+- **Drag & drop and paste**: drop folders or image files onto the window, or paste files copied in Explorer. A pasted picture is saved to Pictures unless you pick another output folder
 - **Format filter** — per-family checkboxes to include or exclude input formats from scanning
 - **Skip existing** — resume interrupted batches by skipping files where output already exists
 - **EXIF auto-rotate** — applies orientation from EXIF metadata before saving (prevents double-rotation)
@@ -157,6 +157,8 @@ Before publishing a local release candidate, run `python packaging/release_gate.
 5. Expand **Advanced options** or **Input format filters** only when the workflow needs them; output defaults to `source/converted/`
 
 Toggle **"Convert in place after verified output"** to save output next to each source file. Once an output is written and checked, its original moves to the Recycle Bin. An original stays put when not every page or frame was written, or when it can't be moved to the Recycle Bin, and the summary says so.
+
+After the batch, **Undo** puts the originals back and moves the new files to the Recycle Bin instead. The offer stands until the next batch starts. In-place mode is off again the next time you open the app.
 
 ### GUI localization
 

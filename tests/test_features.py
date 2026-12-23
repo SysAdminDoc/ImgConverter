@@ -3988,6 +3988,7 @@ class TestQtAccessibility:
 
     def test_clipboard_save_failure_is_reported(self, tmp_workdir, monkeypatch):
         import imgconverter
+        from PyQt6.QtCore import QMimeData
 
         class FakeImage:
             def isNull(self):
@@ -3999,6 +4000,9 @@ class TestQtAccessibility:
         class FakeClipboard:
             def image(self):
                 return FakeImage()
+
+            def mimeData(self):
+                return QMimeData()
 
         monkeypatch.setattr(imgconverter, "USER_CACHE_DIR", tmp_workdir / "cache")
         monkeypatch.setattr(imgconverter.QApplication, "clipboard", lambda: FakeClipboard())

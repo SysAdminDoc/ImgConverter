@@ -3187,6 +3187,15 @@ QLabel#detailValue {{
     font-size: 12px;
     font-weight: 600;
 }}
+QFrame#notice {{
+    background-color: {CAT['surface0']};
+    border: 1px solid {CAT['blue']};
+    border-radius: 8px;
+}}
+QLabel#noticeText {{
+    color: {CAT['text']};
+    font-weight: 600;
+}}
 QFrame#convertDock {{
     background-color: {CAT['crust']};
     border: 1px solid {CAT['surface1']};
@@ -3228,6 +3237,7 @@ STYLESHEET_READABLE_PAIRS = (
     ("QPushButton#stopBtn:disabled", "subtext1", "surface1"),
     ("QPushButton#secondaryBtn", "subtext1", "mantle"),
     ("QPushButton#dangerBtn", "red", "mantle"),
+    ("QLabel#noticeText", "text", "surface0"),
     ("QLineEdit", "text", "surface0"),
     ("QComboBox", "text", "surface0"),
     ("QSpinBox", "text", "surface0"),
@@ -3357,6 +3367,7 @@ class ConvertResult:
     src_replaced: bool = False              # output took the source's own name
     src_trash_path: Path | None = None      # where the original went
     src_kept_reason: str = ""               # why an in-place run kept the original
+    written: list[Path] = field(default_factory=list)  # every file this conversion created
     warnings: list[str] = field(default_factory=list)
     metadata_report: dict = field(default_factory=dict)
 
@@ -3935,15 +3946,18 @@ def _commit_output(
     _flush_to_disk(temp)
     if before_publish is not None:
         before_publish(temp)
-    if not (in_place and _same_resolved_path(wanted, src)):
-        return _publish_output(temp, wanted)
-    if not keep_reason and _file_fingerprint(src) != source_before:
-        keep_reason = SOURCE_CHANGED
-    keep_reason = keep_reason or _replace_source(temp, src, wanted, result)
-    if not keep_reason:
-        return wanted
-    _keep_source(result, keep_reason)
-    return _publish_output(temp, wanted)
+    published = None
+    if in_place and _same_resolved_path(wanted, src):
+        if not keep_reason and _file_fingerprint(src) != source_before:
+            keep_reason = SOURCE_CHANGED
+        keep_reason = keep_reason or _replace_source(temp, src, wanted, result)
+        if keep_reason:
+            _keep_source(result, keep_reason)
+        else:
+            published = wanted
+    published = published or _publish_output(temp, wanted)
+    result.written.append(published)
+    return published
 
 
 def _settle_source(
@@ -3999,6 +4013,36 @@ def _original_file(result: "ConvertResult") -> Path | None:
     if result.src_replaced and result.src_trash_path is None:
         return None
     return path if path.exists() else None
+
+
+def _undo_in_place(result: "ConvertResult") -> tuple[bool, str]:
+    """Take back one in-place conversion. Returns (undone, what needs attention).
+
+    The files it wrote go to the Recycle Bin as well, so a picture that was
+    edited in the meantime isn't lost.
+    """
+    not_restored = "the original couldn't be put back"
+    if result.src_deleted or result.src_replaced:
+        original = result.src_trash_path
+        if original is None or not original.exists():
+            return False, f"the original isn't in the {TRASH_NAME} any more"
+        if result.src_replaced and result.dst is not None and result.dst.exists():
+            moved, where = _move_to_trash(result.dst)
+            if not moved:
+                return False, f"the new picture couldn't be moved to the {TRASH_NAME}"
+            if not _restore_from_trash(original, result.src):
+                _restore_from_trash(where, result.dst)
+                return False, not_restored
+        elif result.src.exists():
+            return False, "another file has its name now"
+        elif not _restore_from_trash(original, result.src):
+            return False, not_restored
+    left = [
+        path.name for path in result.written
+        if path.exists() and not _same_resolved_path(path, result.src)
+        and not _move_to_trash(path)[0]
+    ]
+    return True, f"couldn't move {', '.join(left)} to the {TRASH_NAME}" if left else ""
 
 
 def _verify_output(path: Path, expected: tuple[int, int]) -> tuple[int, int]:
@@ -5480,6 +5524,7 @@ def _convert_animated_or_sequence(
                 for temp, _dst in frames_ready:
                     _flush_to_disk(temp)
                 published = _publish_frames(frames_ready)
+                result.written.extend(published)
             outputs = sorted(already_there + published)
             result.dst = outputs[0]
             result.success = True
@@ -5610,7 +5655,10 @@ def _write_companion(path: Path, write, result: "ConvertResult", done: str) -> N
     temp = _new_temp_output(path.parent, path.suffix)
     try:
         write(temp)
-        result.warnings.append(done if _publish_as(temp, path) else taken)
+        created = _publish_as(temp, path)
+        result.warnings.append(done if created else taken)
+        if created:
+            result.written.append(path)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -6765,6 +6813,9 @@ class ConvertWorker(QThread):
                     f"--frames={self.frames} active"
                 )
                 for f in animated_files:
+                    self._pause_event.wait()
+                    if self._stop_event.is_set():
+                        break
                     self.current_file.emit(f.name)
                     r = _convert_animated_or_sequence(
                         f, self.output_dir, self.opts.fmt,
@@ -6815,17 +6866,21 @@ class ConvertWorker(QThread):
                     queued += 1
 
             _submit_batch()
+            stopping = False
 
             while futures:
                 self._pause_event.wait()
-                if self._stop_event.is_set():
-                    pool.shutdown(wait=False, cancel_futures=True)
-                    unqueued = total - done - len(futures)
+                if self._stop_event.is_set() and not stopping:
+                    # Running files finish and count. They may already have
+                    # replaced or recycled their source.
+                    stopping = True
+                    for fut in list(futures):
+                        if fut.cancel():
+                            del futures[fut]
                     self.log.emit(
-                        f"Cancelled. {done} done, {len(futures)} in-flight discarded, "
-                        f"{max(0, unqueued)} never queued."
+                        f"Stopping. {done} done, {len(futures)} still finishing, "
+                        f"{max(0, total - done - len(futures))} not started."
                     )
-                    break
 
                 completed = []
                 for fut in list(futures):
@@ -6867,6 +6922,31 @@ class ConvertWorker(QThread):
                 _submit_batch()
 
         self.finished_all.emit(results)
+
+
+class _UndoWorker(QThread):
+    """Take back an in-place batch, newest file first."""
+
+    progress = pyqtSignal(int, int)      # current, total
+    undone = pyqtSignal(list, list)      # ConvertResults taken back, problem texts
+
+    def __init__(self, results: list[ConvertResult]):
+        super().__init__()
+        self._results = list(results)
+
+    def run(self):
+        back, problems = [], []
+        for number, result in enumerate(reversed(self._results), start=1):
+            try:
+                done, note = _undo_in_place(result)
+            except OSError as exc:
+                done, note = False, str(exc)
+            if done:
+                back.append(result)
+            if note:
+                problems.append(f"{result.src.name}: {note}")
+            self.progress.emit(number, len(self._results))
+        self.undone.emit(back, problems)
 
 
 class ScanWorker(QThread):
@@ -6943,6 +7023,27 @@ def _fmt_eta(seconds: float) -> str:
         return f"{m}m {s:02d}s"
     h, m = divmod(m, 60)
     return f"{h}h {m:02d}m"
+
+
+def _local_paths(mime) -> list[Path]:
+    """Files and folders in a drop or on the clipboard."""
+    return [Path(url.toLocalFile()) for url in mime.urls() if url.isLocalFile()]
+
+
+def _pictures_dir() -> Path:
+    from PyQt6.QtCore import QStandardPaths
+    where = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
+    return Path(where) if where else Path.home()
+
+
+def _remove_old_files(folder: Path, pattern: str, days: float) -> None:
+    """Tidy one of the app's own cache folders."""
+    for path in folder.glob(pattern):
+        try:
+            if time.time() - path.stat().st_mtime > days * 86400:
+                path.unlink()
+        except OSError as exc:
+            _diag_log(f"couldn't remove {path.name}: {exc}", level="WARNING")
 
 
 def _open_path(path: str):
@@ -10121,7 +10222,7 @@ MAIN_WINDOW_ACCESSIBILITY_LABELS = (
     ("quality_slider",      "Quality",                  "Encoder quality 50-100 for JPEG/WebP/AVIF/JXL"),
     ("workers_spin",        "Worker thread count",      "Number of parallel conversion threads"),
     ("recursive_chk",       "Recursive scan",           "Walk subdirectories under the source directory"),
-    ("inplace_chk",         "Convert in place",         "Save output next to each source and delete the source after output validation"),
+    ("inplace_chk",         "Convert in place",         "Save output next to each source and move the source to the Recycle Bin after output validation"),
     ("skip_existing_chk",   "Skip existing outputs",    "Skip files whose output already exists"),
     ("meta_combo",          "Metadata handling",         "Choose which metadata fields to preserve or strip"),
     ("progressive_jpeg_chk","Progressive JPEG",         "Encode JPEGs as progressive for web delivery"),
@@ -10203,6 +10304,32 @@ MAIN_WINDOW_ACCESSIBILITY_LABELS = (
 
 # ── Main Window ───────────────────────────────────────────────────────────────
 
+class _Notice(QFrame):
+    """A message with an action. It stays until it's used, closed or replaced."""
+
+    def __init__(self, text: str, action: str, on_action, close_label: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("notice")
+        self.setAccessibleName(text)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(14, 8, 8, 8)
+        row.setSpacing(10)
+        self.label = QLabel(text)
+        self.label.setObjectName("noticeText")
+        self.label.setWordWrap(True)
+        row.addWidget(self.label, 1)
+        self.action_btn = QPushButton(action)
+        self.action_btn.setObjectName("secondaryBtn")
+        self.action_btn.setAccessibleDescription(text)
+        self.action_btn.clicked.connect(lambda _checked=False: on_action())
+        self.action_btn.setVisible(bool(action))
+        row.addWidget(self.action_btn)
+        self.close_btn = QPushButton(close_label)
+        self.close_btn.setObjectName("miniBtn")
+        self.close_btn.clicked.connect(self.hide)
+        row.addWidget(self.close_btn)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -10222,6 +10349,9 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._deferred_close = False
         self._dedup_worker = None
+        self._undo_worker: _UndoWorker | None = None
+        self._old_loaders: list[_ThumbnailLoader] = []
+        self._suggested_output = ""
         self._results: list[ConvertResult] = []
         self._result_dst_by_src: dict[str, Path] = {}  # keyed by str(src_path)
         self._convert_start_time: float = 0.0
@@ -12013,7 +12143,16 @@ class MainWindow(QMainWindow):
 
         self.page_stack = QStackedWidget()
         self.page_stack.setObjectName("workspaceStack")
-        shell.addWidget(self.page_stack, 1)
+        pages = QVBoxLayout()
+        pages.setContentsMargins(0, 0, 0, 0)
+        pages.setSpacing(0)
+        pages.addWidget(self.page_stack, 1)
+        self._notice_area = QVBoxLayout()
+        self._notice_area.setContentsMargins(16, 0, 16, 10)
+        self._notice_area.setSpacing(6)
+        self._notices: dict[str, _Notice] = {}
+        pages.addLayout(self._notice_area)
+        shell.addLayout(pages, 1)
 
         convert_page = QWidget()
         convert_page.setObjectName("workspacePage")
@@ -12169,7 +12308,9 @@ class MainWindow(QMainWindow):
 
         self.inplace_chk = QCheckBox(self.tr("Convert in place after verified output"))
         self.inplace_chk.setChecked(False)
-        self.inplace_chk.setToolTip(self.tr("Writes each converted file next to the source, then deletes the source only after output validation succeeds."))
+        self.inplace_chk.setToolTip(self.tr(
+            "Writes each converted file next to the source, then moves the source to the {} once the output has been checked."
+        ).format(TRASH_NAME))
         self.inplace_chk.toggled.connect(self._on_inplace_toggled)
         io_grid.addWidget(self.inplace_chk, 4, 1, 1, 2)
 
@@ -13393,9 +13534,7 @@ class MainWindow(QMainWindow):
         )
 
     def _populate_review_table(self, files: list[Path]):
-        if self._thumb_loader and self._thumb_loader.isRunning():
-            self._thumb_loader.stop()
-            self._thumb_loader.wait()
+        self._stop_thumbnails()
         fmt = self._fmt_values[self.fmt_combo.currentIndex()] if hasattr(self, "_fmt_values") else "auto"
         ext_map = {"jpeg": "JPEG", "png": "PNG", "webp": "WebP",
                    "avif": "AVIF", "tiff": "TIFF", "jxl": "JXL", "auto": "Auto"}
@@ -13468,6 +13607,17 @@ class MainWindow(QMainWindow):
             else "Show scan review table ({} files)"
         ).format(len(files)))
 
+    def _stop_thumbnails(self):
+        """Stop loading thumbnails without waiting for a large image to finish.
+
+        Qt ends the app when a running thread is deleted, so an old loader is
+        kept until it's done.
+        """
+        self._old_loaders = [loader for loader in self._old_loaders if loader.isRunning()]
+        if self._thumb_loader is not None and self._thumb_loader.isRunning():
+            self._thumb_loader.stop()
+            self._old_loaders.append(self._thumb_loader)
+
     def _review_table_start_drag(self, supported_actions):
         from PyQt6.QtGui import QDrag
         from PyQt6.QtCore import QMimeData
@@ -13539,6 +13689,20 @@ class MainWindow(QMainWindow):
             widget.setStatusTip("")
             _refresh_widget_style(widget)
 
+    def _show_notice(self, key: str, text: str, action: str = "", on_action=None):
+        """Show a message under the page. A new one with the same key takes its place."""
+        self._hide_notice(key)
+        notice = _Notice(text, action, on_action, self.tr("Close"))
+        self._notices[key] = notice
+        self._notice_area.addWidget(notice)
+
+    def _hide_notice(self, key: str):
+        notice = self._notices.pop(key, None)
+        if notice is not None:
+            notice.hide()
+            self._notice_area.removeWidget(notice)
+            notice.deleteLater()
+
     def _set_button_role(self, button, role: str):
         button.setObjectName(role)
         if button is self.scan_btn:
@@ -13547,12 +13711,27 @@ class MainWindow(QMainWindow):
             ))
         _refresh_widget_style(button)
 
-    def _on_source_text_changed(self, _text: str):
+    def _work_running(self) -> bool:
+        return any(
+            worker is not None and worker.isRunning()
+            for worker in (
+                self._worker, getattr(self, "_scanner", None), self._dedup_worker,
+                self._undo_worker,
+            )
+        )
+
+    def _follow_source(self, output: str):
+        """Suggest an output folder, unless the user picked one."""
+        if self.dst_edit.text().strip() in ("", self._suggested_output):
+            self.dst_edit.setText(output)
+        self._suggested_output = output
+
+    def _on_source_text_changed(self, text: str):
         self._clear_line_error(self.src_edit)
-        if (self._worker and self._worker.isRunning()) or (
-            hasattr(self, "_scanner") and self._scanner.isRunning()
-        ) or (self._dedup_worker and self._dedup_worker.isRunning()):
+        if self._work_running():
             return
+        source = text.strip()
+        self._follow_source(str(Path(source) / "converted") if source else "")
         if self._scan_result is None:
             return
         self._scan_result = None
@@ -13654,9 +13833,7 @@ class MainWindow(QMainWindow):
         if (
             not self._scan_result
             or not self._scan_result.files
-            or (self._worker and self._worker.isRunning())
-            or (hasattr(self, "_scanner") and self._scanner.isRunning())
-            or (self._dedup_worker and self._dedup_worker.isRunning())
+            or self._work_running()
         ):
             return
         self._log("[dedup] Scanning for near-duplicate images...")
@@ -13691,6 +13868,7 @@ class MainWindow(QMainWindow):
         worker = self._dedup_worker
         self._dedup_worker = None
         if worker is not None:
+            worker.wait()  # Qt ends the app when a running thread is deleted
             worker.deleteLater()
 
         self.stop_btn.setEnabled(False)
@@ -13752,15 +13930,8 @@ class MainWindow(QMainWindow):
                       f"{len(self._scan_result.files)} files remain.")
 
     # ── Drag & Drop ──
-    def _drag_drop_is_busy(self) -> bool:
-        return bool(
-            (self._worker and self._worker.isRunning())
-            or (hasattr(self, "_scanner") and self._scanner.isRunning())
-            or (self._dedup_worker and self._dedup_worker.isRunning())
-        )
-
     def dragEnterEvent(self, event: QDragEnterEvent):
-        if self._drag_drop_is_busy():
+        if self._work_running():
             event.ignore()
             return
         if event.mimeData().hasUrls():
@@ -13769,86 +13940,77 @@ class MainWindow(QMainWindow):
                 if url.isLocalFile():
                     p = Path(url.toLocalFile())
                     if p.is_dir() or (p.is_file() and p.suffix.lower() in supported):
-                        event.acceptProposedAction()
+                        self._accept_as_copy(event)
                         self.drop_zone.setProperty("dragActive", True)
                         _refresh_widget_style(self.drop_zone)
                         return
 
     def dragMoveEvent(self, event):
-        if self._drag_drop_is_busy():
+        if self._work_running():
             event.ignore()
             return
         if event.mimeData().hasUrls():
-            event.acceptProposedAction()
+            self._accept_as_copy(event)
+
+    @staticmethod
+    def _accept_as_copy(event):
+        """Accept a drag as a copy. After a move, Explorer deletes the dragged files."""
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
 
     def dragLeaveEvent(self, event):
         self.drop_zone.setProperty("dragActive", False)
         _refresh_widget_style(self.drop_zone)
 
     def dropEvent(self, event: QDropEvent):
-        if self._drag_drop_is_busy():
+        if self._work_running():
             event.ignore()
             return
         self.drop_zone.setProperty("dragActive", False)
         _refresh_widget_style(self.drop_zone)
-        urls = event.mimeData().urls()
+        if self._take_paths(_local_paths(event.mimeData())):
+            self._accept_as_copy(event)
 
-        # Check for directory drop first
-        for url in urls:
-            path = url.toLocalFile()
-            if Path(path).is_dir():
-                self.src_edit.setText(path)
-                if not self.dst_edit.text() and not self.inplace_chk.isChecked():
-                    self.dst_edit.setText(str(Path(path) / "converted"))
-                self._add_recent_dir(path)
-                self._log(f"Source set via drag & drop: {path}")
-                self._set_workflow_state(self.tr("Ready to scan"), self.tr("Source folder selected. Scan it to review matching images."))
-                event.acceptProposedAction()
-                return
-
-        # Handle individual file drops
-        supported = get_supported_extensions()
-        files = []
-        for url in urls:
-            p = Path(url.toLocalFile())
-            if p.is_file() and p.suffix.lower() in supported:
-                files.append(p)
-
-        if files:
-            files.sort()
-            total_size = sum(_size_or_zero(f) for f in files)
-            self._scan_result = ScanResult(files=files, total_size=total_size, elapsed=0)
-            common_parent = str(_common_parent_for_paths([f.parent for f in files]))
-            self.src_edit.setText(common_parent)
-            if not self.dst_edit.text() and not self.inplace_chk.isChecked():
-                self.dst_edit.setText(str(Path(common_parent) / "converted"))
-            self._set_stat_value(self.stat_files, str(len(files)))
-            self._set_stat_value(self.stat_size, _fmt_size(total_size))
-            self.summary_empty.setVisible(False)
-            self.stats_frame.setVisible(not getattr(self, "_compact_layout", False))
-            self._set_button_role(self.scan_btn, "secondaryBtn")
-            self.convert_btn.setEnabled(True)
-            self.convert_btn.setText(self.tr(
-                "Convert {} image" if len(files) == 1 else "Convert {} images"
-            ).format(len(files)))
-            self._update_title("scanned", count=len(files))
+    def _take_paths(self, paths: list[Path]) -> bool:
+        """Use dropped or pasted files as the batch, or a folder as the source."""
+        folder = next((path for path in paths if path.is_dir()), None)
+        if folder is not None:
+            self.src_edit.setText(str(folder))
+            self._add_recent_dir(str(folder))
+            self._log(f"Source folder: {folder}")
             self._set_workflow_state(
-                self.tr("Ready to convert"),
-                self.tr(
-                    "{} dropped image is ready to convert."
-                    if len(files) == 1
-                    else "{} dropped images are ready to convert."
-                ).format(len(files)),
+                self.tr("Ready to scan"),
+                self.tr("Source folder selected. Scan it to review matching images."),
             )
-            self._populate_review_table(files)
-            self.dedup_btn.setEnabled(True)
-            self._dedup_action.setEnabled(True)
-            self._log(f"Added {len(files)} file{'s' if len(files) != 1 else ''} via drag & drop")
-            event.acceptProposedAction()
+            return True
+        supported = get_supported_extensions()
+        files = sorted({
+            path for path in paths if path.is_file() and path.suffix.lower() in supported
+        })
+        if len(files) < len(paths):
+            self._log(f"[WARN] {len(paths) - len(files)} of {len(paths)} files can't be converted")
+        if not files:
+            return False
+        self._use_files(files, _common_parent_for_paths([path.parent for path in files]))
+        return True
+
+    def _use_files(self, files: list[Path], source: Path):
+        """Make these files the reviewed batch, the way a finished scan does."""
+        # Changing the source clears the last scan, so that comes first.
+        self.src_edit.setText(str(source))
+        self._on_scan_done(ScanResult(
+            files=files, total_size=sum(_size_or_zero(path) for path in files), elapsed=0,
+        ))
 
     # ── Clipboard paste ──
     def _paste_clipboard(self):
+        if self._work_running():
+            return
         clipboard = QApplication.clipboard()
+        # Files copied in a file manager come first. Some apps add a picture
+        # or an icon of them, which has less in it than the file.
+        if self._take_paths(_local_paths(clipboard.mimeData())):
+            return
         img = clipboard.image()
         if img.isNull():
             self._log("[PASTE] No image found on clipboard.")
@@ -13856,6 +14018,7 @@ class MainWindow(QMainWindow):
             return
         tmp_dir = USER_CACHE_DIR / "clipboard"
         tmp_dir.mkdir(parents=True, exist_ok=True)
+        _remove_old_files(tmp_dir, "clipboard_*.png", days=1)
         ts = int(time.time() * 1000)
         tmp_path = tmp_dir / f"clipboard_{ts}.png"
         try:
@@ -13874,28 +14037,11 @@ class MainWindow(QMainWindow):
             self._log(f"[PASTE] {message}")
             self._set_workflow_state(self.tr("Paste failed"), message, "warning")
             return
-        files = [tmp_path]
-        total_size = _size_or_zero(tmp_path)
-        self._scan_result = ScanResult(files=files, total_size=total_size, elapsed=0)
-        self.src_edit.setText(str(tmp_dir))
-        if not self.dst_edit.text() and not self.inplace_chk.isChecked():
-            self.dst_edit.setText(str(tmp_dir / "converted"))
-        self._set_stat_value(self.stat_files, "1")
-        self._set_stat_value(self.stat_size, _fmt_size(total_size))
-        self.summary_empty.setVisible(False)
-        self.stats_frame.setVisible(not getattr(self, "_compact_layout", False))
-        self._set_button_role(self.scan_btn, "secondaryBtn")
-        self.convert_btn.setEnabled(True)
-        self.convert_btn.setText(self.tr("Convert 1 image"))
-        self._update_title("scanned", count=1)
-        self.progress_bar.setMaximum(100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setFormat(self.tr("Ready to convert"))
-        self._set_workflow_state(self.tr("Ready to convert"), self.tr("Clipboard image is ready to convert."))
-        self._populate_review_table(files)
-        self.dedup_btn.setEnabled(True)
-        self._dedup_action.setEnabled(True)
-        self._log(f"[PASTE] Pasted clipboard image as {tmp_path.name} ({_fmt_size(total_size)})")
+        # Next to the source would be a hidden folder of this app.
+        self.inplace_chk.setChecked(False)
+        self._use_files([tmp_path], tmp_dir)
+        self._follow_source(str(_pictures_dir()))
+        self._log(f"[PASTE] Pasted clipboard image as {tmp_path.name}")
 
     # ── Log context menu ──
     def _on_log_context_menu(self, pos):
@@ -13954,7 +14100,9 @@ class MainWindow(QMainWindow):
         self.structure_chk.setEnabled(not checked)
         if checked:
             self.dst_edit.setPlaceholderText(self.tr("In-place mode writes next to each source"))
-            self._set_workflow_state(self.tr("In-place mode"), self.tr("In-place mode will delete each source only after output validation succeeds."))
+            self._set_workflow_state(self.tr("In-place mode"), self.tr(
+                "Each source moves to the {} once its output has been checked."
+            ).format(TRASH_NAME))
         else:
             self.dst_edit.setPlaceholderText(self.tr("Default: source/converted"))
             has_scan = self._scan_result is not None and bool(self._scan_result.files)
@@ -13967,8 +14115,6 @@ class MainWindow(QMainWindow):
                                              self.src_edit.text() or str(Path.home()))
         if d:
             self.src_edit.setText(d)
-            if not self.dst_edit.text():
-                self.dst_edit.setText(str(Path(d) / "converted"))
             self._add_recent_dir(d)
             self._set_workflow_state(self.tr("Ready to scan"), self.tr("Source folder selected. Scan it to review matching images."))
 
@@ -14039,8 +14185,6 @@ class MainWindow(QMainWindow):
 
     def _set_source_dir(self, path: str):
         self.src_edit.setText(path)
-        if not self.dst_edit.text() and not self.inplace_chk.isChecked():
-            self.dst_edit.setText(str(Path(path) / "converted"))
         self._log(f"Source set from recent: {path}")
 
     # ── Format-dependent controls ──
@@ -14277,11 +14421,7 @@ class MainWindow(QMainWindow):
 
     # ── Scan ──
     def _scan(self):
-        if self._worker and self._worker.isRunning():
-            return
-        if hasattr(self, "_scanner") and self._scanner.isRunning():
-            return
-        if self._dedup_worker and self._dedup_worker.isRunning():
+        if self._work_running():
             return
         src = self.src_edit.text().strip()
         if not src or not Path(src).is_dir():
@@ -14306,8 +14446,7 @@ class MainWindow(QMainWindow):
         self._update_title()
         self.scan_btn.setEnabled(False)
         self.convert_btn.setEnabled(False)
-        if self._thumb_loader and self._thumb_loader.isRunning():
-            self._thumb_loader.stop()
+        self._stop_thumbnails()
         self._review_table.setRowCount(0)
         self._review_toggle.setVisible(False)
         self._set_workflow_state(self.tr("Scanning"), self.tr("Scanning source folder..."))
@@ -14481,12 +14620,11 @@ class MainWindow(QMainWindow):
 
     # ── Convert ──
     def _convert(self):
-        if self._worker and self._worker.isRunning():
-            return
-        if self._dedup_worker and self._dedup_worker.isRunning():
+        if self._work_running():
             return
         if not self._scan_result or not self._scan_result.files:
             return
+        self._hide_notice("undo")
 
         in_place = self.inplace_chk.isChecked()
 
@@ -14772,8 +14910,13 @@ class MainWindow(QMainWindow):
         _restore_process_priority()
         cancelled = bool(self._worker and self._worker._stop_event.is_set())
         has_scan = self._scan_result is not None and bool(self._scan_result.files)
+        in_place = [r for r in results if r.src_deleted or r.src_replaced or r.src_kept_reason]
         self.scan_btn.setEnabled(True)
-        self.convert_btn.setEnabled(has_scan)
+        # After an in-place batch the list is out of date. A second run would
+        # miss the files that moved and compress the replaced ones again.
+        self.convert_btn.setEnabled(has_scan and not in_place)
+        if in_place:
+            self.convert_btn.setToolTip(self.tr("Scan the source again to convert more"))
         self.stop_btn.setEnabled(False)
         self.stop_btn.setToolTip(self.tr("Available while a conversion is running"))
         self.pause_btn.setEnabled(False)
@@ -14829,6 +14972,17 @@ class MainWindow(QMainWindow):
             self._set_workflow_state(self.tr("Partial failure"), summary)
         else:
             self._set_workflow_state(self.tr("Complete"), summary)
+
+        if in_place:
+            self._show_notice(
+                "undo",
+                self.tr(
+                    "{} image converted in place." if len(in_place) == 1
+                    else "{} images converted in place."
+                ).format(len(in_place)),
+                self.tr("Undo"),
+                lambda: self._undo_batch(in_place),
+            )
 
         history_record = _build_batch_history_record(
             surface="gui",
@@ -14920,6 +15074,55 @@ class MainWindow(QMainWindow):
             elif action == "close":
                 QTimer.singleShot(500, QApplication.instance().quit)
 
+    def _undo_batch(self, results: list[ConvertResult]):
+        """Put the originals of an in-place batch back."""
+        if self._work_running():
+            return
+        self._hide_notice("undo")
+        self._undo_worker = _UndoWorker(results)
+        self._undo_worker.progress.connect(self._on_undo_progress)
+        self._undo_worker.undone.connect(self._on_undone)
+        self._undo_worker.finished.connect(self._on_conversion_thread_finished)
+        self._set_conversion_busy(True)
+        self.scan_btn.setEnabled(False)
+        self.convert_btn.setEnabled(False)
+        self.progress_bar.setMaximum(len(results))
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+        self._set_workflow_state(
+            self.tr("Undoing"), self.tr("Putting the originals back..."), "active",
+        )
+        self._undo_worker.start()
+
+    def _on_undo_progress(self, current: int, total: int):
+        self.progress_bar.setValue(current)
+        self.progress_label.setText(self.tr("{} of {} completed").format(current, total))
+
+    def _on_undone(self, back: list, problems: list):
+        self._set_conversion_busy(False)
+        self.scan_btn.setEnabled(True)
+        has_scan = self._scan_result is not None and bool(self._scan_result.files)
+        self.convert_btn.setEnabled(has_scan)
+        self.progress_bar.setVisible(False)
+        for result in back:
+            self._result_dst_by_src.pop(str(result.src), None)
+            if self._last_ok_dst in result.written:
+                self._last_ok_dst = None
+        self.open_output_btn.setEnabled(self._last_ok_dst is not None)
+        self._log(f"[UNDO] {len(back)} in-place conversions undone")
+        for problem in problems:
+            self._log(f"[WARN] {problem}")
+        message = self.tr(
+            "{} original is back." if len(back) == 1 else "{} originals are back."
+        ).format(len(back))
+        if problems:
+            message += " " + self.tr("{} need attention. The activity log has the details.").format(
+                len(problems)
+            )
+        self._set_workflow_state(
+            self.tr("Undone"), message, "warning" if problems else "success",
+        )
+
     def _on_conversion_thread_finished(self):
         """Finish a close request after the executor has fully shut down."""
         if self._deferred_close:
@@ -14986,7 +15189,6 @@ class MainWindow(QMainWindow):
         self.settings.setValue("recursive", self.recursive_chk.isChecked())
         self.settings.setValue("structure", self.structure_chk.isChecked())
         self.settings.setValue("metadata_mode", self.meta_combo.currentIndex())
-        self.settings.setValue("inplace", self.inplace_chk.isChecked())
         self.settings.setValue("skip_existing", self.skip_existing_chk.isChecked())
         self.settings.setValue("progressive_jpeg", self.progressive_jpeg_chk.isChecked())
         self.settings.setValue("lossless_webp", self.lossless_webp_chk.isChecked())
@@ -15002,8 +15204,9 @@ class MainWindow(QMainWindow):
         # strip_metadata persisted as metadata_mode combo index now
         self.settings.setValue("auto_open_output", self.auto_open_chk.isChecked())
         # Power actions are deliberately per-run; never carry Close/Sleep/
-        # Shutdown into a future session.
+        # Shutdown into a future session. The same goes for in-place mode.
         self.settings.setValue("when_done", 0)
+        self.settings.remove("inplace")
         self.settings.setValue("template", self.template_edit.text())
         self.settings.setValue("dpi", self.dpi_spin.value())
         self.settings.setValue("avif_speed", self.avif_speed_spin.value())
@@ -15121,8 +15324,6 @@ class MainWindow(QMainWindow):
                 self.meta_combo.setCurrentIndex(0)
             else:
                 self.meta_combo.setCurrentIndex(3)
-        if (v := self.settings.value("inplace")) is not None:
-            self.inplace_chk.setChecked(v == "true" or v is True)
         if (v := self.settings.value("skip_existing")) is not None:
             self.skip_existing_chk.setChecked(v == "true" or v is True)
         if (v := self.settings.value("progressive_jpeg")) is not None:
@@ -15300,9 +15501,17 @@ class MainWindow(QMainWindow):
                     self.status_bar.showMessage(self.tr("Waiting for update check to stop..."))
                     event.ignore()
                     return
-        if self._thumb_loader and self._thumb_loader.isRunning():
-            self._thumb_loader.stop()
-            self._thumb_loader.wait(1000)
+        self._stop_thumbnails()
+        for loader in self._old_loaders:
+            loader.wait(10000)
+        for profile_run in self.findChildren(_RunNowWorker):
+            profile_run.stop()
+            if not profile_run.wait(10000):
+                self._deferred_close = True
+                profile_run.finished.connect(self._on_conversion_thread_finished)
+                self.hide()
+                event.ignore()
+                return
         if self._dedup_worker and self._dedup_worker.isRunning():
             self.status_bar.showMessage(self.tr("Waiting for similar-image scan to stop..."))
             self._dedup_worker.stop()
@@ -15317,6 +15526,11 @@ class MainWindow(QMainWindow):
                 self.status_bar.showMessage(self.tr("Scan is still stopping; close again when it finishes."))
                 event.ignore()
                 return
+        if self._undo_worker and self._undo_worker.isRunning():
+            self._deferred_close = True
+            self.hide()
+            event.ignore()
+            return
         if self._worker and self._worker.isRunning():
             self.status_bar.showMessage(self.tr("Waiting for conversion to finish..."))
             self._worker.stop()
