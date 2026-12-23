@@ -629,3 +629,23 @@ def test_quality_and_lossless_recompress_replace_each_other(typed, preset, wins)
     imgconverter._apply_preset_to_args(args, preset)
     assert bool(args.recompress) is (wins == "recompress")
     assert not args.target_kb
+
+
+def test_only_settings_that_change_the_picture_count(tmp_path, monkeypatch):
+    def recipe(*typed):
+        args = _build_parser().parse_args(["--input", str(tmp_path), *typed])
+        return imgconverter._cli_recipe_hash(args, tmp_path / "out", "none", 0)
+
+    plain = recipe()
+    assert recipe("--max-pixels", "90000000") == plain == recipe("--quality", "92")
+    assert recipe("--quality", "50") != plain and recipe("--sepia") != plain
+    build = imgconverter._build_parser
+
+    def next_version():
+        parser = build()
+        parser.add_argument("--new-option", default="usual")
+        return parser
+
+    monkeypatch.setattr(imgconverter, "_build_parser", next_version)
+    monkeypatch.setitem(globals(), "_build_parser", next_version)
+    assert recipe() == plain and recipe("--new-option", "other") != plain

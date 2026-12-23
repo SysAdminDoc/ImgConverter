@@ -487,3 +487,16 @@ def test_undo_can_be_tried_again(window, qtbot, tmp_path, fake_trash, monkeypatc
     finish(window, qtbot)
     assert pictures(folder) == before
     assert "undo" not in window._notices
+
+
+def test_a_recompress_that_did_not_run_offers_no_undo(window, qtbot, tmp_path, monkeypatch):
+    monkeypatch.setattr(imgconverter, "JPEGOPTIM_PATH", None)
+    monkeypatch.setattr(imgconverter, "JPEGTRAN_PATH", None)
+    window.recompress_chk.setEnabled(True)
+    window.recompress_chk.setChecked(True)
+    in_place = photos(tmp_path / "photos", "a.jpg")
+    drop(window, in_place)
+    window.inplace_chk.setChecked(True)
+    convert(window, qtbot, fmt="jpeg")
+    assert "undo" not in window._notices
+    assert window.convert_btn.isEnabled()

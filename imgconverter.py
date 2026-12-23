@@ -10119,7 +10119,7 @@ class WatchFolderDialog(QDialog):
         self.run_progress.setValue(0)
         self.run_progress.setFormat(
             self.tr("Converting %v of {} files").format(total)
-            if total else self.tr("No supported files found")
+            if total else self.tr("Nothing new to convert")
         )
         if total:
             _set_dialog_status(
@@ -10155,7 +10155,7 @@ class WatchFolderDialog(QDialog):
         elif getattr(self, "_run_now_total", 0) == 0:
             _set_dialog_status(
                 self.status_label,
-                self.tr("No supported files were found in this watch folder."),
+                self.tr("There's nothing new to convert in this watch folder."),
                 "warning",
             )
         else:
@@ -15379,7 +15379,10 @@ class MainWindow(QMainWindow):
         self._fold_open_pause_span()
         _restore_process_priority()
         cancelled = bool(self._worker and self._worker._stop_event.is_set())
-        in_place = [r for r in results if r.src_deleted or r.src_replaced or r.src_kept_reason]
+        in_place = [
+            r for r in results
+            if r.src_deleted or r.src_replaced or (r.src_kept_reason and r.written)
+        ]
         self.scan_btn.setEnabled(True)
         if in_place:
             self._used_up_scan = self._scan_result
@@ -17166,18 +17169,24 @@ def _journal_resume_filter(
 
 
 def _cli_recipe_hash(args, output_dir: Path, resize_mode: str, resize_value: int) -> str:
-    """Hash every CLI setting that can change a conversion result."""
-    control_only = {
-        "clear_cache", "cpu_priority", "dry_run", "install_deps", "max_memory", "progress",
-        "proof", "report", "resume", "use_processes", "watch", "watch_interval",
-        "when_done", "workers",
+    """Hash every CLI setting that can change a conversion result.
+
+    Only settings that differ from their default count. An update that adds an
+    option must not make a watched folder look new.
+    """
+    no_effect = {
+        "clear_cache", "cpu_priority", "dry_run", "exclude", "install_deps", "max_decode_seconds",
+        "max_decoded_bytes", "max_file_size", "max_frames", "max_memory", "max_pixels", "output",
+        "preset", "progress", "proof", "recursive", "report", "resume", "use_cache",
+        "use_processes", "watch", "watch_interval", "when_done", "workers",
     }
+    defaults = vars(_build_parser().parse_args([]))
     recipe = {
         key: value for key, value in vars(args).items()
-        if key not in control_only and not key.startswith("_")
+        if key not in no_effect and not key.startswith("_")
+        and value != defaults.get(key) and (key in defaults or value)
     }
     # The same folder can be typed in many ways.
-    recipe.pop("output", None)
     if recipe.get("input"):
         recipe["input"] = os.path.normcase(str(Path(recipe["input"]).resolve(strict=False)))
     recipe.update({
