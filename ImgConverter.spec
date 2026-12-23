@@ -1,7 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
-import importlib
+import importlib.util
 from pathlib import Path
+
+# The README lists formats and features that need these. Without one of them the
+# packaged app would silently do less, so the build stops.
+BUNDLED = ('pillow_heif', 'pillow_jxl', 'rawpy', 'watchdog', 'imagehash', 'ssimulacra2', 'c2pa')
+missing = [name for name in BUNDLED if importlib.util.find_spec(name) is None]
+if missing:
+    raise SystemExit(f"Can't build without {', '.join(missing)}. Run: pip install .[all,dev]")
 
 datas = [('icon.png', '.'), ('icon.ico', '.')]
 datas.append(('translations/imgconverter_es.qm', 'translations'))
@@ -9,11 +16,8 @@ binaries = []
 hiddenimports = []
 
 
-def collect_optional_assets(module_name):
-    try:
-        tmp_ret = collect_all(module_name)
-    except (ImportError, ModuleNotFoundError):
-        return
+def collect_module(module_name):
+    tmp_ret = collect_all(module_name)
     datas.extend(tmp_ret[0])
     binaries.extend(tmp_ret[1])
     hiddenimports.extend(tmp_ret[2])
@@ -33,16 +37,9 @@ def collect_optional_assets(module_name):
         pass
 
 
-for required_module in ('pillow_heif',):
-    collect_optional_assets(required_module)
-
-for opt_mod in ('c2pa', 'pillow_jxl', 'rawpy', 'watchdog', 'imagehash', 'ssimulacra2'):
-    try:
-        importlib.import_module(opt_mod)
-        hiddenimports.append(opt_mod)
-        collect_optional_assets(opt_mod)
-    except ImportError:
-        pass
+for bundled_module in BUNDLED:
+    hiddenimports.append(bundled_module)
+    collect_module(bundled_module)
 
 
 a = Analysis(

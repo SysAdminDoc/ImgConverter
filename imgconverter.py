@@ -19,6 +19,7 @@ import secrets
 import stat
 import struct
 import sys, os, subprocess, importlib, platform, ctypes, argparse, shutil, tempfile, shlex, math
+import contextlib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -7847,6 +7848,95 @@ def _diag_log(message: str, level: str = "INFO"):
         pass
 
 
+CRASH_LOGS_KEPT = 10
+_native_crash_file = None
+
+
+def _crash_dir() -> Path:
+    return USER_LOG_PATH.parent / "crashes"
+
+
+def _redact_traceback(text: str) -> str:
+    """Take folder names out of error messages. Lines that point into the code stay readable."""
+    folder = re.compile(r"""(?:(?<![A-Za-z])[A-Za-z]:|\\\\)[\\/][^'"<>|*?\n]*[\\/]|(?<![\w.~:/\\])/(?:[^'"\n/]+/)+""")
+    lines = []
+    for line in text.splitlines():
+        if not line.lstrip().startswith('File "'):
+            line = folder.sub(lambda _match: f"<path>{os.sep}", line)
+        lines.append(_redact_text(line))
+    return "\n".join(lines) + "\n"
+
+
+def _save_crash_log(details: str) -> Path | None:
+    """Write a crash log for a bug report. It stays on this computer."""
+    from datetime import datetime
+    now = datetime.now()
+    path = _crash_dir() / f"crash-{now:%Y%m%d-%H%M%S-%f}.txt"
+    head = (
+        f"ImgConverter {APP_VERSION}{' (packaged)' if _is_frozen() else ''}\n"
+        f"Python {platform.python_version()}, {platform.platform()}\n"
+        f"{now.isoformat(timespec='seconds')}\n\n"
+    )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(head + _redact_traceback(details), encoding="utf-8", errors="replace")
+        for old in sorted(path.parent.glob("crash-*.txt"))[:-CRASH_LOGS_KEPT]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        return None
+    return path
+
+
+def _install_crash_handler(show: Callable[[str, Path | None], None]) -> None:
+    """Log errors nothing else caught, then call ``show`` with the error and the log's path.
+
+    Without this, Qt ends the whole app when a button's code fails.
+    """
+    seen = set()
+
+    def handle(exc_type, exc, tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc, tb)
+            return
+        if sys.stderr is not None:
+            sys.__excepthook__(exc_type, exc, tb)
+        frames = traceback.extract_tb(tb)
+        where = (exc_type, frames[-1].filename, frames[-1].lineno) if frames else (exc_type,)
+        if where in seen:  # a failing repaint would write hundreds of logs
+            return
+        seen.add(where)
+        path = _save_crash_log("".join(traceback.format_exception(exc_type, exc, tb)))
+        error = _redact_traceback(f"{exc_type.__name__}: {exc}").strip()
+        _diag_log(f"unexpected error: {error}", level="ERROR")
+        show(error, path)
+
+    def handle_in_thread(args):
+        if args.exc_type is not SystemExit:
+            handle(args.exc_type, args.exc_value, args.exc_traceback)
+
+    sys.excepthook = handle
+    threading.excepthook = handle_in_thread
+
+
+def _log_native_crashes() -> None:
+    """Have Python write where it was when an image codec takes the whole app down."""
+    global _native_crash_file
+    import faulthandler
+    folder = _crash_dir()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for left in folder.glob("native-*.txt"):
+            with contextlib.suppress(OSError):  # still open in another window
+                details = left.read_text(encoding="utf-8", errors="replace")
+                left.unlink()
+                if details.strip():
+                    _save_crash_log(details)
+        _native_crash_file = open(folder / f"native-{os.getpid()}.txt", "w", encoding="utf-8")
+        faulthandler.enable(file=_native_crash_file)
+    except OSError as exc:
+        _diag_log(f"native crash log unavailable: {exc}", level="WARNING")
+
+
 def _redaction_replacements() -> dict[str, str]:
     replacements: dict[str, str] = {}
     try:
@@ -7869,6 +7959,9 @@ def _redaction_replacements() -> dict[str, str]:
             continue
         replacements[token] = label
         replacements[token.replace("\\", "/")] = label
+    # Error messages quote a path with every backslash doubled.
+    for token, label in list(replacements.items()):
+        replacements[token.replace("\\", "\\\\")] = label
     return dict(sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True))
 
 
@@ -8662,6 +8755,8 @@ def export_support_bundle(
             zf.writestr("recent-log.txt", disk_log)
             if gui_log:
                 zf.writestr("gui-log.txt", gui_log)
+            for crash in sorted(_crash_dir().glob("crash-*.txt")):
+                zf.writestr(f"crashes/{crash.name}", _redact_text(_tail_text(crash)))
         os.replace(tmp_path, bundle_path)
     finally:
         try:
@@ -9058,6 +9153,9 @@ def _configure_inventory_table(table: QTableWidget):
 
 
 def _app_settings():
+    # The release gate opens the packaged app with settings of its own.
+    if path := os.environ.get("IMGCONVERTER_SETTINGS"):
+        return QSettings(path, QSettings.Format.IniFormat)
     return QSettings("ImgConverter", "ImgConverter")
 
 
@@ -10369,37 +10467,8 @@ class ShellIntegrationDialog(QDialog):
         return str(value) if value else None
 
     def _update_command_preview(self):
-        exe = sys.executable
-        script = str(Path(__file__).resolve())
-        preset_name = self._selected_preset_name()
-        windows_preset_arg = (
-            f" --preset {subprocess.list2cmdline([preset_name])}"
-            if preset_name else ""
-        )
-        unix_preset_arg = (
-            f" --preset {shlex.quote(preset_name)}"
-            if preset_name else ""
-        )
-        desktop_preset_arg = (
-            f" --preset {_desktop_exec_arg(preset_name)}"
-            if preset_name else ""
-        )
-        system = platform.system()
-        if system == "Windows":
-            preview = self.tr(
-                'Files:   "{0}" "{1}"{2} --files "%1"\n'
-                'Folders: "{0}" "{1}"{2} --input "%1"'
-            ).format(exe, script, windows_preset_arg)
-        elif system == "Linux":
-            preview = self.tr(
-                "Files:   Exec={0} {1}{2} --files %F\n"
-                "Folders: Exec={0} {1}{2} --input %F"
-            ).format(_desktop_exec_arg(exe), _desktop_exec_arg(script), desktop_preset_arg)
-        else:
-            preview = self.tr(
-                "Files:   {0} {1}{2} --files \"$@\"\n"
-                "Folders: {0} {1}{2} --input \"$@\""
-            ).format(shlex.quote(exe), shlex.quote(script), unix_preset_arg)
+        preview = self.tr("Files:   {0}\nFolders: {1}").format(
+            *_shell_commands(self._selected_preset_name()))
         self.cmd_view.setPlainText(preview)
 
     def _detect_state(self):
@@ -10618,6 +10687,8 @@ class _Notice(QFrame):
 
 
 class MainWindow(QMainWindow):
+    unexpected_error = pyqtSignal(str, str)  # the error and its log file, from any thread
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(self.tr("ImgConverter v{}").format(APP_VERSION))
@@ -10661,6 +10732,7 @@ class MainWindow(QMainWindow):
         self._tray = QSystemTrayIcon(self._icon, self)
 
         self._build_ui()
+        self.unexpected_error.connect(self._on_unexpected_error)
         self._apply_dark_titlebar()
         self._init_taskbar_progress()
         self._restore_state()
@@ -12378,19 +12450,8 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "tools_shell_preview"):
             return
         preset_name = self.tools_shell_preset.currentData()
-        preset_arg = f" --preset {subprocess.list2cmdline([str(preset_name)])}" if preset_name else ""
-        exe = sys.executable
-        script = str(Path(__file__).resolve())
-        if platform.system() == "Windows":
-            preview = (
-                f'Files:   "{exe}" "{script}"{preset_arg} --files "%1"\n'
-                f'Folders: "{exe}" "{script}"{preset_arg} --input "%1"'
-            )
-        else:
-            preview = (
-                f"Files:   {shlex.quote(exe)} {shlex.quote(script)}{preset_arg} --files %F\n"
-                f"Folders: {shlex.quote(exe)} {shlex.quote(script)}{preset_arg} --input %F"
-            )
+        preview = self.tr("Files:   {0}\nFolders: {1}").format(
+            *_shell_commands(str(preset_name) if preset_name else None))
         self.tools_shell_preview.setPlainText(preview)
 
     def _refresh_tools_page(self):
@@ -13982,6 +14043,20 @@ class MainWindow(QMainWindow):
         notice = _Notice(text, action, on_action, self.tr("Close"))
         self._notices[key] = notice
         self._notice_area.addWidget(notice)
+
+    def _on_unexpected_error(self, error: str, log: str):
+        if self._closing:
+            return
+        text = self.tr("Something went wrong, and the last action may not have finished. "
+                       "If the app acts up, restart it.")
+        if log:
+            text += "\n" + self.tr("Details: {}").format(log)
+        self._log(f"[ERROR] {error}")
+        self._show_notice(
+            "crash", text,
+            self.tr("Open folder") if log else "",
+            lambda: _open_path(str(Path(log).parent)),
+        )
 
     def _hide_notice(self, key: str):
         notice = self._notices.pop(key, None)
@@ -15917,7 +15992,7 @@ def _build_parser() -> argparse.ArgumentParser:
                         "paths are redacted.")
     p.add_argument("--support-bundle", type=str, default=None, metavar="PATH",
                    help="Write a redacted diagnostic zip with app, platform, dependency, "
-                        "optional-tool, plugin trust, settings schema, and recent log data, then exit")
+                        "optional-tool, plugin trust, settings schema, recent log and crash log data, then exit")
     p.add_argument("--history", action="store_true",
                    help="Print redacted local batch-session history as JSON, then exit")
     p.add_argument("--preset", type=str, default=None, metavar="NAME",
@@ -16030,6 +16105,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--register-shell", action="store_true",
                    help="Install OS shell integration: Windows Explorer right-click menu "
                         "or Linux .desktop file. macOS prints Automator recipe. Then exit.")
+    p.add_argument("--show-errors", action="store_true",
+                   help="Show errors in a message box too. The file manager menu uses this, "
+                        "because it has no console")
     p.add_argument("--unregister-shell", action="store_true",
                    help="Remove the shell integration installed by --register-shell")
     p.add_argument("--use-cache", action="store_true",
@@ -16178,6 +16256,7 @@ CLI_FLAG_PARITY = {
     "--max-frames": {"surface": "gui", "gui": ("max_frames_spin",), "readme": True, "note": "Decoded frame budget"},
     "--max-decode-seconds": {"surface": "gui", "gui": ("max_decode_seconds_spin",), "readme": True, "note": "Decode time budget"},
     "--register-shell": {"surface": "admin-only", "gui": (), "readme": True, "note": "Install shell integration"},
+    "--show-errors": {"surface": "cli-only", "gui": (), "readme": True, "note": "Message box for file manager runs"},
     "--unregister-shell": {"surface": "admin-only", "gui": (), "readme": True, "note": "Remove shell integration"},
     "--use-cache": {"surface": "cli-only", "gui": (), "readme": True, "note": "Headless repeat-run cache"},
     "--clear-cache": {"surface": "admin-only", "gui": (), "readme": True, "note": "Cache maintenance"},
@@ -17572,6 +17651,30 @@ def _normalize_shell_preset_name(preset_name: str | None) -> str | None:
     return name
 
 
+def _app_command() -> list[str]:
+    """What starts this app: the packaged program itself, or Python with this file."""
+    if _is_frozen():
+        return [sys.executable]
+    return [sys.executable, str(Path(__file__).resolve())]
+
+
+def _shell_commands(preset_name: str | None = None) -> tuple[str, str]:
+    """The commands a file manager runs for selected files and for a folder."""
+    system = platform.system()
+    if system == "Windows":
+        quote, selection = (lambda value: f'"{value}"'), '"%1"'
+    elif system == "Linux":
+        quote, selection = _desktop_exec_arg, "%F"
+    else:
+        quote, selection = shlex.quote, '"$@"'
+    command = " ".join(quote(part) for part in _app_command())
+    if preset_name:
+        value = subprocess.list2cmdline([preset_name]) if system == "Windows" else quote(preset_name)
+        command += f" --preset {value}"
+    command += " --show-errors"
+    return f"{command} --files {selection}", f"{command} --input {selection}"
+
+
 def _install_shell_integration(
     uninstall: bool = False,
     *,
@@ -17587,27 +17690,12 @@ def _install_shell_integration(
               ~/.local/share/file-manager/actions/imgconverter.desktop.
     """
     system = platform.system()
-    exe = sys.executable
-    script = str(Path(__file__).resolve())
     try:
         preset_name = _normalize_shell_preset_name(preset_name)
     except ValueError as exc:
         print(f"[shell-integration] failed: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
-    preset_args = (
-        f" --preset {subprocess.list2cmdline([preset_name])}"
-        if preset_name else ""
-    )
-    desktop_preset_args = (
-        f" --preset {_desktop_exec_arg(preset_name)}"
-        if preset_name else ""
-    )
-    unix_preset_args = (
-        f" --preset {shlex.quote(preset_name)}"
-        if preset_name else ""
-    )
-    file_cmd_args = f'"{exe}" "{script}"{preset_args} --files "%1"'
-    dir_cmd_args = f'"{exe}" "{script}"{preset_args} --input "%1"'
+    files_command, folders_command = _shell_commands(preset_name)
 
     if system == "Windows":
         try:
@@ -17652,15 +17740,15 @@ def _install_shell_integration(
         try:
             with winreg.CreateKeyEx(root, file_base, 0, winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "Convert with ImgConverter")
-                winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, exe)
+                winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, sys.executable)
                 winreg.SetValueEx(k, "MultiSelectModel", 0, winreg.REG_SZ, "Player")
             with winreg.CreateKeyEx(root, file_cmd_key, 0, winreg.KEY_SET_VALUE) as k:
-                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, file_cmd_args)
+                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, files_command)
             with winreg.CreateKeyEx(root, dir_base, 0, winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "Convert folder with ImgConverter")
-                winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, exe)
+                winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, sys.executable)
             with winreg.CreateKeyEx(root, dir_cmd_key, 0, winreg.KEY_SET_VALUE) as k:
-                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, dir_cmd_args)
+                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, folders_command)
             print(f"[shell-integration] installed: HKCU\\{file_base} and HKCU\\{dir_base}")
             return EXIT_OK
         except OSError as e:
@@ -17696,8 +17784,7 @@ def _install_shell_integration(
                 "[Desktop Entry]\n"
                 "Type=Application\n"
                 "Name=Convert with ImgConverter\n"
-                f"Exec={_desktop_exec_arg(exe)} {_desktop_exec_arg(script)}"
-                f"{desktop_preset_args} --files %F\n"
+                f"Exec={files_command}\n"
                 "MimeType=image/heic;image/heif;image/avif;image/jpeg;image/png;image/webp;image/tiff;\n"
                 "Terminal=false\n"
                 "Categories=Graphics;\n"
@@ -17716,7 +17803,7 @@ def _install_shell_integration(
             "  1. Open Automator -> New -> Quick Action\n"
             "  2. Workflow receives: image files in Finder\n"
             "  3. Add 'Run Shell Script' action:\n"
-            f"      {shlex.quote(exe)} {shlex.quote(script)}{unix_preset_args} --files \"$@\"\n"
+            f"      {files_command}\n"
             "  4. Save as 'Convert with ImgConverter'\n"
             "  Auto-install into ~/Library/Services is intentionally skipped\n"
             "  because Automator workflows are signed bundles."
@@ -19096,9 +19183,66 @@ def _run_cli(args):
 
 # ── Entry Point ───────────────────────────────────────────────────────────────
 
+class _Transcript(io.TextIOBase):
+    """Pass output on and keep a copy. Packaged apps started by Explorer have no output at all."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.kept: list[str] = []
+
+    def write(self, text: str) -> int:
+        self.kept.append(text)
+        if self.stream is not None:
+            self.stream.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        if self.stream is not None:
+            self.stream.flush()
+
+
+def _show_error_box(text: str) -> None:
+    """Show a message without the main window. Waits until it's closed."""
+    from PyQt6.QtWidgets import QApplication, QMessageBox
+    app = QApplication.instance() or QApplication(sys.argv[:1])  # noqa: F841  must stay alive
+    QMessageBox.warning(None, "ImgConverter", text)
+
+
+def _run_cli_showing_errors(args) -> None:
+    """Run a conversion from the file manager, where nobody sees the printed errors."""
+    _configure_cli_streams()
+    output = _Transcript(sys.stdout)
+    errors = _Transcript(sys.stderr)
+    try:
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            _run_cli(args)
+    except SystemExit as exc:
+        if exc.code not in (None, EXIT_OK, EXIT_CANCELLED):
+            lines = "".join(output.kept + errors.kept).splitlines()
+            failed = [line.strip() for line in lines if line.startswith(("[ERROR]", "[FAIL"))]
+            shown = failed[:12] or ["The conversion failed."]
+            if len(failed) > len(shown):
+                shown.append(f"... and {len(failed) - len(shown)} more")
+            _show_error_box("\n".join(shown))
+        raise
+
+
 def main():
     parser = _build_parser()
     args = parser.parse_args()
+    window = None
+
+    def show_unexpected(error: str, log: Path | None) -> None:
+        saved = f"Details: {log}" if log else "The details couldn't be saved."
+        if window is not None:
+            window.unexpected_error.emit(error, str(log or ""))
+        elif gui or args.show_errors:
+            _show_error_box(f"ImgConverter hit an unexpected error.\n\n{error}\n\n{saved}")
+        else:
+            print(f"[ERROR] {error}\n{saved}", file=sys.stderr)
+
+    gui = False
+    _install_crash_handler(show_unexpected)
 
     # --install-deps short-circuit is also handled before imports at module top;
     # argparse path catches the case where the user types the flag after others.
@@ -19166,7 +19310,7 @@ def main():
         sys.exit(EXIT_OK)
 
     if getattr(args, "register_shell", False):
-        sys.exit(_install_shell_integration(uninstall=False))
+        sys.exit(_install_shell_integration(uninstall=False, preset_name=args.preset))
     if getattr(args, "unregister_shell", False):
         sys.exit(_install_shell_integration(uninstall=True))
 
@@ -19186,7 +19330,10 @@ def main():
         print(f"[plugins] loaded: {', '.join(plugins)}")
 
     if args.input or getattr(args, "files", None) or getattr(args, "stdin_files", False):
-        _run_cli(args)
+        if args.show_errors:
+            _run_cli_showing_errors(args)
+        else:
+            _run_cli(args)
         return
 
     if not HAS_PYQT6:
@@ -19196,6 +19343,8 @@ def main():
               file=sys.stderr)
         sys.exit(EXIT_DEP_MISSING)
 
+    gui = True
+    _log_native_crashes()
     app = QApplication(sys.argv)
     app.setOrganizationName("ImgConverter")
     app.setApplicationName("ImgConverter")

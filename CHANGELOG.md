@@ -66,6 +66,10 @@ All notable changes to ImgConverter will be documented in this file.
 - Removing metadata converts photos with a linear color profile to normal sRGB, even when the profile's name starts with "sRGB". They used to come out far too dark.
 - Google Photos dates fill in only what's missing. An existing digitized date stays, a date of all zeros counts as missing, and photos from before 1970 work.
 - A read-only original that couldn't go to the Recycle Bin stays read-only.
+- An unexpected error no longer closes the app without a word. It says what happened, saves a log you can attach to a bug report, and keeps running. The log stays on your computer and has no folder names in it.
+- The right-click menu in Explorer works with the packaged app. It passed a script path the app couldn't use, so nothing was converted. If a conversion from that menu fails, a message now says why.
+- The packaged app opens camera RAW and JPEG XL files and can find similar images. Earlier downloads left those parts out.
+- `--register-shell` uses the preset you give it with `--preset`.
 
 ## [v3.9.3] — 2026-08-12
 

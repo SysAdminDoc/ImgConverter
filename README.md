@@ -63,6 +63,7 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | `watchdog` | Lower-latency filesystem events for `--watch` mode; polling remains the fallback | `pip install watchdog` |
 | `c2pa-python` | Native C2PA manifest verification before falling back to `c2patool` | `pip install c2pa-python` |
 | `ssimulacra2` | SSIMULACRA2 perceptual quality metric for `--target-ssimulacra2` | `pip install ssimulacra2` |
+| `ImageHash` | Find similar images, `--dedup-warn` and `--dedup-skip` | `pip install ImageHash` |
 
 Run `imgconverter --install-deps` to install all required + optional Python packages, or `pip install -r requirements.txt`. If a format-specific decoder is missing, that family is skipped gracefully and the app logs which are unavailable. `exiftool` is detected automatically when present on `PATH`; pass `--no-exiftool` to disable the tag-copy pass.
 
@@ -314,8 +315,9 @@ python imgconverter.py --history
 | `--target-ssimulacra2 SCORE` | Binary-search quality to hit a minimum SSIMULACRA2 perceptual score (requires `ssimulacra2`) |
 | `--only-if-smaller PCT` | Discard output if not PCT% smaller than input |
 | `--frames MODE` | Multi-frame: `first`, `all`, `animate` (default: first) |
-| `--register-shell` | Install OS shell integration for selected files/folders |
+| `--register-shell` | Install OS shell integration for selected files/folders. Add `--preset NAME` to convert with that preset |
 | `--unregister-shell` | Remove shell integration |
+| `--show-errors` | Show errors in a message box too. The file manager menu uses it, because nobody sees printed errors there |
 | `--use-cache` | Skip files that were already converted with the same settings, as long as the output still exists with the same size |
 | `--clear-cache` | Delete the conversion hash cache and exit |
 | `--resume` | Resume an interrupted CLI batch from the per-file journal; validates committed output hashes and falls back to the legacy queue when no matching journal exists |
@@ -369,6 +371,11 @@ report is requested and uses Python `tracemalloc` allocations only; native
 codec memory is reported as unmeasured. Source and output paths are redacted to
 names/placeholders so reports can be shared safely. Support bundles expose the
 same evidence schema and native-codec inventory without uploading telemetry.
+
+**Crash logs:** when something unexpected goes wrong, the app writes a log to
+`~/.cache/imgconverter/crashes` and shows where it is. Folder names are taken
+out, the last ten logs are kept, and a support bundle includes them. Nothing is
+sent anywhere.
 
 **Preset JSON:**
 
