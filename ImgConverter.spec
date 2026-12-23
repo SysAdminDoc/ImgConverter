@@ -51,7 +51,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=['packaging/runtime_hook_mp.py'],
-    excludes=[],
+    excludes=['pytest', '_pytest'],  # imagehash and numba bring their tests along
     noarchive=False,
     optimize=2,
 )
