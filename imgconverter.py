@@ -229,7 +229,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait as wait_fo
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from PIL import Image, ImageChops, ImageCms, ImageOps, PngImagePlugin, TiffImagePlugin
+from PIL import (
+    Image, ImageChops, ImageCms, ImageOps, PngImagePlugin, TiffImagePlugin, UnidentifiedImageError,
+)
 import pillow_heif
 from pillow_heif import register_heif_opener
 
@@ -1921,7 +1923,7 @@ def _nikon_note_has_place(data: bytes) -> bool:
 
 def _maker_note_has_place(src: Path) -> bool:
     try:
-        with Image.open(src) as img:
+        with _open_picture(src) as img:
             make = str(img.getexif().get(0x010F, "")).strip().lower()
         if make.startswith(MAKER_NOTES_WITH_PLACES):
             return True
@@ -3966,6 +3968,80 @@ FORMAT_FAMILIES = {
 }
 
 
+# The types each extension may hold. Pillow goes by the content alone, so a file
+# named .jpg could reach any decoder it has, EPS with Ghostscript included.
+TYPES_BY_EXTENSION = {
+    **dict.fromkeys(JPEG_EXTS, ("JPEG",)),
+    **dict.fromkeys(PNG_EXTS, ("PNG",)),
+    **dict.fromkeys(WEBP_EXTS, ("WEBP",)),
+    **dict.fromkeys(TIFF_EXTS | RAW_EXTS, ("TIFF",)),
+    **dict.fromkeys(BMP_EXTS, ("BMP",)),
+    **dict.fromkeys(JP2_EXTS, ("JPEG2000",)),
+    **dict.fromkeys(ICO_EXTS, ("ICO", "CUR")),
+    **dict.fromkeys(JXL_EXTS, ("JXL",)),
+    **dict.fromkeys(QOI_EXTS, ("QOI",)),
+    # Both are HEIF containers, and programs mix up the names.
+    **dict.fromkeys(HEIC_EXTS, ("HEIF", "AVIF")),
+    **dict.fromkeys(AVIF_EXTS, ("AVIF", "HEIF")),
+}
+# Where a type has its signature, for error messages.
+CONTENT_SIGNATURES = (
+    (0, b"\xff\xd8\xff", "JPEG", ".jpg"), (0, b"\x89PNG", "PNG", ".png"),
+    (8, b"WEBP", "WebP", ".webp"), (0, b"II*\0", "TIFF", ".tif"), (0, b"MM\0*", "TIFF", ".tif"),
+    (0, b"II+\0", "TIFF", ".tif"), (0, b"MM\0+", "TIFF", ".tif"), (0, b"BM", "BMP", ".bmp"),
+    (4, b"jP  ", "JPEG 2000", ".jp2"), (0, b"\xff\x4f\xff\x51", "JPEG 2000", ".j2k"),
+    # Not cursors: a TGA picture starts with the same bytes.
+    (0, b"\0\0\1\0", "icon", ".ico"),
+    (4, b"JXL ", "JPEG XL", ".jxl"), (0, b"\xff\x0a", "JPEG XL", ".jxl"), (0, b"qoif", "QOI", ".qoi"),
+    (4, b"ftypavi", "AVIF", ".avif"), (4, b"ftyphe", "HEIC", ".heic"),
+    (4, b"ftypmif1", "HEIC", ".heic"), (4, b"ftypmsf1", "HEIC", ".heic"),
+    (4, b"ftyp", "video", ""), (0, b"GIF8", "GIF", ""), (0, b"%PDF", "PDF", ""),
+    (0, b"%!PS", "PostScript", ""), (0, b"\xc5\xd0\xd3\xc6", "EPS", ""), (0, b"8BPS", "Photoshop", ""),
+)
+
+
+def _types_for(ending: str) -> tuple[str, ...]:
+    """The Pillow formats a file with this extension may be opened as."""
+    if known := TYPES_BY_EXTENSION.get(ending):
+        return known
+    # Watermark pictures and what plugins write.
+    Image.init()
+    other = Image.registered_extensions().get(ending)
+    if other:
+        return ("JPEG",) if other == "MPO" else (other,)
+    return tuple(dict.fromkeys(name for names in TYPES_BY_EXTENSION.values() for name in names))
+
+
+def _open_picture(source, types: tuple[str, ...] | None = None) -> Image.Image:
+    """Open a picture, but only as a type its name stands for. Every open goes through here."""
+    ending = "" if types else Path(source).suffix.lower()
+    types = types or _types_for(ending)
+    Image.init()
+    names = [name for name in types if name in Image.OPEN and name != "EPS"]
+    if not names and ending not in TYPES_BY_EXTENSION:
+        raise UnidentifiedImageError(f"{ending} pictures aren't supported")
+    try:
+        return Image.open(source, formats=names)
+    except UnidentifiedImageError:
+        if not ending:
+            raise
+        with open(source, "rb") as fp:
+            head = fp.read(32)
+        if not head:
+            raise UnidentifiedImageError("the file is empty") from None
+        name, right = next(
+            ((name, right) for at, sign, name, right in CONTENT_SIGNATURES if head.startswith(sign, at)),
+            ("", ""))
+        if right and set(_types_for(right)) & set(types):
+            raise  # the right type, but damaged
+        text = f"content doesn't match {ending}"
+        if name:
+            text += f": it's {'an' if name[0] in 'AEiI' else 'a'} {name} file"
+        if right:
+            text += f". Rename it to {right} to convert it"
+        raise UnidentifiedImageError(text) from None
+
+
 def get_format_families() -> dict[str, tuple[set[str], bool]]:
     families = {name: (set(exts), available) for name, (exts, available) in FORMAT_FAMILIES.items()}
     if PLUGIN_DECODERS:
@@ -4291,7 +4367,7 @@ def _probe_input_resource_policy(src: Path, policy: DecodeResourcePolicy) -> Non
                 raw.close()
         return
 
-    with Image.open(str(src)) as img:
+    with _open_picture(src) as img:
         _enforce_decode_resource_policy(
             img, policy, started_at=started_at, include_all_frames=True,
         )
@@ -4732,7 +4808,7 @@ def _verify_output(path: Path, expected: tuple[int, int]) -> tuple[int, int]:
     if not path.exists() or path.stat().st_size == 0:
         raise RuntimeError(f"Output file missing or empty: {path.name}")
     try:
-        with Image.open(str(path)) as decoded:
+        with _open_picture(path) as decoded:
             decoded.load()
             width, height = map(int, decoded.size)
             for number in range(1, getattr(decoded, "n_frames", 1)):
@@ -4754,7 +4830,7 @@ def _missing_frames(path: Path, frames: list[Image.Image]) -> str:
         one.mode != two.mode or one.size != two.size or one.tobytes() != two.tobytes()
         for one, two in zip(frames, frames[1:])
     )
-    with Image.open(str(path)) as written:
+    with _open_picture(path) as written:
         count = getattr(written, "n_frames", 1)
     return f"{count} of {len(frames)} frames written" if count < different else ""
 
@@ -5073,8 +5149,7 @@ def _apply_watermark(
     # Treat payload as a filesystem path when it exists; otherwise text.
     payload_path = Path(payload) if payload else None
     if payload_path and payload_path.is_file():
-        from PIL import Image as _Image
-        with _Image.open(payload_path) as _wm_src:
+        with _open_picture(payload_path) as _wm_src:
             _enforce_decode_resource_policy(
                 _wm_src, policy or DecodeResourcePolicy(), load=True,
             )
@@ -5536,7 +5611,7 @@ def _binary_search_quality(
                 hi = q - 1
         elif mode == "target-psnr":
             buf.seek(0)
-            with Image.open(buf) as decoded:
+            with _open_picture(buf, (out_fmt,)) as decoded:
                 metric = _psnr(img, decoded)
             if metric >= target:
                 if q < best_q or best_size < 0:
@@ -5548,7 +5623,7 @@ def _binary_search_quality(
                 lo = q + 1
         else:  # target-ssimulacra2
             buf.seek(0)
-            with Image.open(buf) as decoded:
+            with _open_picture(buf, (out_fmt,)) as decoded:
                 metric = _ssimulacra2_score(img, decoded)
             if metric >= target:
                 if q < best_q or best_size < 0:
@@ -5695,7 +5770,7 @@ def count_frames(src: Path) -> int:
     if suffix in RAW_EXTS or suffix in QOI_EXTS:
         return 1
     try:
-        with Image.open(str(src)) as img:
+        with _open_picture(src) as img:
             return _picture_count(img)
     except Exception:
         return 1
@@ -5756,7 +5831,7 @@ def _metadata_presence_from_path(path: Path | None) -> dict[str, bool]:
     if path is None or not path.exists():
         return {kind: False for kind in METADATA_KINDS}
     try:
-        with Image.open(str(path)) as img:
+        with _open_picture(path) as img:
             return _metadata_presence_from_image(img, path=path)
     except Exception:
         return {
@@ -5845,7 +5920,7 @@ def _open_image(
         return img, meta
 
     # Everything else goes through Pillow (+ plugins: pillow-heif, pillow-jxl)
-    img = Image.open(str(src))
+    img = _open_picture(src)
     try:
         meta.update(_pixel_facts(img, src))
         # Image.open() is lazy; load() makes the policy cover the actual
@@ -6144,7 +6219,7 @@ def _convert_animated_or_sequence(
         result.format = fmt_pil.lower()
         ext = ext_map.get(fmt, ".jpg")
 
-        with Image.open(str(src)) as img:
+        with _open_picture(src) as img:
             # Animated output keeps every frame in memory, so its header
             # estimate includes the complete frame set. Extraction writes one
             # frame at a time and is bounded by the per-frame estimate below.
@@ -6612,7 +6687,7 @@ def _convert_file_vips(
 
         left_out, cut_off = "", False
         try:
-            with Image.open(str(src)) as img:
+            with _open_picture(src) as img:
                 left_out = _pictures_left_out(img, src)
                 cut_off = _tiff_is_cut_off(img)
         except Exception:
@@ -6638,7 +6713,7 @@ def _convert_file_vips(
         if not temp_path.exists() or temp_path.stat().st_size == 0:
             raise RuntimeError(f"Output file missing or empty: {temp_path.name}")
         try:
-            with Image.open(str(temp_path)) as verify_img:
+            with _open_picture(temp_path) as verify_img:
                 verify_img.load()
                 result.dimensions_out = tuple(map(int, verify_img.size))
         except Exception as e:
@@ -6754,7 +6829,7 @@ def _jpeg_to_jxl(
         jpeg_path.write_bytes(_jpeg_for_repacking(original, meta, strip_fields))
         if HAS_EXIFTOOL and "all" not in strip_fields:
             _add_tags(src, jpeg_path, meta, result, strip_fields, copy=False)
-        with Image.open(jpeg_path) as image:
+        with _open_picture(jpeg_path) as image:
             image.save(dst, "JXL", lossless_jpeg=True, effort=7)
         if b"jbrd" not in dst.read_bytes():
             raise ValueError("the JPEG data is missing from the output")
@@ -7348,7 +7423,7 @@ class _ThumbnailLoader(QThread):
             if self._stop:
                 return
             try:
-                with Image.open(path) as img:
+                with _open_picture(path) as img:
                     _enforce_decode_resource_policy(
                         img, DecodeResourcePolicy(), load=True,
                     )
@@ -8554,7 +8629,7 @@ def _report_dimensions_from_path(path: Path | None) -> tuple[int, int] | None:
     if path is None:
         return None
     try:
-        with Image.open(str(path)) as image:
+        with _open_picture(path) as image:
             width, height = image.size
             return int(width), int(height)
     except Exception:
@@ -18836,7 +18911,7 @@ def _dedup_scan(
         if cancel_check is not None and cancel_check():
             return []
         try:
-            with Image.open(str(f)) as img:
+            with _open_picture(f) as img:
                 h = imagehash.average_hash(_reduce_depth(img).convert("RGB"))
                 hashes.append((f, h))
         except Exception:

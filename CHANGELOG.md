@@ -86,6 +86,7 @@ All notable changes to ImgConverter will be documented in this file.
 - JPEG XL files made from pictures without EXIF keep their caption and other XMP details when ExifTool is installed. ExifTool refused to write them, and every such file got a warning.
 - File name templates can't hide or mix up results anymore. `{date:%H:%M}` wrote the photo into an invisible part of an empty file, and `Scan 2026.01.05` lost its last part. Characters Windows doesn't allow become a hyphen, also in the prefix and suffix, and the extension is always added at the end.
 - `{fmt}` in a template gives the real format when you convert with Auto, and `{rel_dir}/{stem}` no longer warns about files right in the source folder.
+- Files are opened only as the type their extension stands for. A renamed EPS, TGA or other picture the app doesn't support is refused, so Ghostscript never runs on one. When the file is really another supported type, the message names it and says what to rename it to: "content doesn't match .jpg: it's a WebP file. Rename it to .webp to convert it".
 
 ## [v3.9.3] — 2026-08-12
 
