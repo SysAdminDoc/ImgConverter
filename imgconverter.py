@@ -6408,9 +6408,141 @@ def _save_jpeg_with_gain_map(
             interlace=bool(arguments.get("progressive")),
             subsample_mode="off" if arguments.get("subsampling") == 0 else "on",
         )
+        _add_gain_map_xmp(path, {field: source.get(field) for field in source.get_fields()
+                                 if field.startswith("gainmap-") and field != "gainmap-data"})
         return ""
     except (pyvips.Error, OSError, ValueError) as exc:
         return str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+
+
+_XMP_APP1_HEADER = b"http://ns.adobe.com/xap/1.0/\0"
+_HDRGM_NS = 'xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"'
+
+
+def _jpeg_header_segments(data: bytes, start: int = 0):
+    """(start, marker, end) of each segment between SOI and the scan."""
+    pos = start + 2
+    while pos + 4 <= len(data) and data[pos] == 0xFF and data[pos + 1] not in (0xDA, 0xD9):
+        end = pos + 2 + int.from_bytes(data[pos + 2:pos + 4], "big")
+        yield pos, data[pos + 1], end
+        pos = end
+
+
+def _app1_xmp(xmp: bytes) -> bytes:
+    body = _XMP_APP1_HEADER + xmp
+    if len(body) + 2 > 0xFFFF:
+        raise OverflowError("XMP too big for one segment")
+    return b"\xff\xe1" + (len(body) + 2).to_bytes(2, "big") + body
+
+
+def _mpf_entries(data: bytes):
+    """(TIFF header offset, byte order, MP entry offset, entry count) of the primary's MPF."""
+    for pos, marker, end in _jpeg_header_segments(data):
+        if marker == 0xE2 and data[pos + 4:pos + 8] == b"MPF\0":
+            tiff = pos + 8
+            order = "big" if data[tiff:tiff + 2] == b"MM" else "little"
+            ifd = tiff + int.from_bytes(data[tiff + 4:tiff + 8], order)
+            for i in range(int.from_bytes(data[ifd:ifd + 2], order)):
+                tag = ifd + 2 + 12 * i
+                if int.from_bytes(data[tag:tag + 2], order) == 0xB002:
+                    count = int.from_bytes(data[tag + 4:tag + 8], order) // 16
+                    return tiff, order, tiff + int.from_bytes(data[tag + 8:tag + 12], order), count
+    raise ValueError("the saved JPEG has no MPF index for its gain map")
+
+
+def _add_gain_map_xmp(path: Path, fields: dict) -> None:
+    """Add the Ultra HDR v1 `hdrgm` XMP next to the ISO 21496-1 metadata libvips writes.
+
+    Android 14, older Chrome and older editors read only the XMP. The gain map
+    image gets the hdrgm values, the primary gets the Container directory, and
+    the MPF index is rewritten for the new sizes. A primary whose XMP is too big
+    to grow stays ISO-only.
+    """
+    data = path.read_bytes()
+    tiff, order, entries, count = _mpf_entries(data)
+    if count < 2:
+        raise ValueError("the saved JPEG's MPF index lists no gain map")
+
+    def entry(i, field):
+        at = entries + 16 * i + 4 + 4 * field
+        return int.from_bytes(data[at:at + 4], order)
+
+    map_start = tiff + entry(1, 1)
+    map_end = map_start + entry(1, 0)
+    gain_map = data[map_start:map_end]
+    if gain_map[:2] != b"\xff\xd8":
+        raise ValueError("the MPF index doesn't point at the gain map")
+
+    def per_channel(name, value, log):
+        values = list(value) if isinstance(value, (list, tuple)) else [value]
+        if log:
+            if min(values) <= 0:
+                raise ValueError(f"gain map {name} isn't positive")
+            values = [math.log2(v) for v in values]
+        text = [f"{v:.6g}" for v in values]
+        if len(set(text)) == 1:
+            return f' hdrgm:{name}="{text[0]}"', ""
+        items = "".join(f"<rdf:li>{t}</rdf:li>" for t in text)
+        return "", f"<hdrgm:{name}><rdf:Seq>{items}</rdf:Seq></hdrgm:{name}>"
+
+    attributes, elements = [], []
+    for name, field, log in (
+        ("GainMapMin", "gainmap-min-content-boost", True),
+        ("GainMapMax", "gainmap-max-content-boost", True),
+        ("Gamma", "gainmap-gamma", False),
+        ("OffsetSDR", "gainmap-offset-sdr", False),
+        ("OffsetHDR", "gainmap-offset-hdr", False),
+        ("HDRCapacityMin", "gainmap-hdr-capacity-min", True),
+        ("HDRCapacityMax", "gainmap-hdr-capacity-max", True),
+    ):
+        if field not in fields:
+            raise ValueError(f"libvips gave no {field}")
+        attribute, element = per_channel(name, fields[field], log)
+        attributes.append(attribute)
+        elements.append(element)
+    rdf = '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+    body = "".join(elements)
+    description = (f'<rdf:Description rdf:about="" {_HDRGM_NS} hdrgm:Version="1.0"'
+                   f'{"".join(attributes)} hdrgm:BaseRenditionIsHDR="False"'
+                   + (f">{body}</rdf:Description>" if body else "/>"))
+    map_xmp = f'<x:xmpmeta xmlns:x="adobe:ns:meta/">{rdf}{description}</rdf:RDF></x:xmpmeta>'
+    gain_map = gain_map[:2] + _app1_xmp(map_xmp.encode("utf-8")) + gain_map[2:]
+
+    container = (
+        f'<rdf:Description rdf:about="" {_HDRGM_NS}'
+        ' xmlns:Container="http://ns.google.com/photos/1.0/container/"'
+        ' xmlns:Item="http://ns.google.com/photos/1.0/container/item/" hdrgm:Version="1.0">'
+        '<Container:Directory><rdf:Seq>'
+        '<rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="Primary" Item:Mime="image/jpeg"/></rdf:li>'
+        '<rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="GainMap" Item:Mime="image/jpeg"'
+        f' Item:Length="{len(gain_map)}"/></rdf:li>'
+        '</rdf:Seq></Container:Directory></rdf:Description>'
+    ).encode("utf-8")
+    primary = data[:map_start]
+    segments = list(_jpeg_header_segments(primary))
+    old = next(((s, e) for s, m, e in segments
+                if m == 0xE1 and primary[s + 4:s + 4 + len(_XMP_APP1_HEADER)] == _XMP_APP1_HEADER), None)
+    try:
+        if old is not None:
+            xmp = primary[old[0] + 4 + len(_XMP_APP1_HEADER):old[1]]
+            close = xmp.rfind(b"</rdf:RDF>")
+            if close < 0:
+                return
+            primary = (primary[:old[0]] + _app1_xmp(xmp[:close] + container + xmp[close:])
+                       + primary[old[1]:])
+        else:
+            at = next((s for s, m, _e in segments if m not in (0xE0, 0xE1)), segments[0][0] if segments else 2)
+            new = f'<x:xmpmeta xmlns:x="adobe:ns:meta/">{rdf}'.encode("utf-8") + container + b"</rdf:RDF></x:xmpmeta>"
+            primary = primary[:at] + _app1_xmp(new) + primary[at:]
+    except OverflowError:
+        return
+
+    tiff, order, entries, _count = _mpf_entries(primary)
+    patched = bytearray(primary)
+    for at, value in ((entries + 4, len(primary)), (entries + 16 + 4, len(gain_map)),
+                      (entries + 16 + 8, len(primary) - tiff)):
+        patched[at:at + 4] = value.to_bytes(4, order)
+    path.write_bytes(bytes(patched) + gain_map + data[map_end:])
 
 
 # How Google and Adobe, Apple, and the ISO standard mark the map in a JPEG.

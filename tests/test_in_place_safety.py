@@ -1,5 +1,6 @@
 """An in-place run must never lose a picture, whatever goes wrong around it."""
 import json
+import math
 import multiprocessing
 import os
 import stat
@@ -975,6 +976,17 @@ def test_an_ultra_hdr_jpeg_keeps_its_gain_map_when_resized(tmp_path, monkeypatch
     assert (out.width, out.height) == (256, 128)
     assert out.get_typeof("gainmap-data")
     assert out.uhdr2scRGB().max() == pytest.approx(peak, rel=0.15)
+    # Both the ISO 21496-1 block and the older hdrgm XMP, with an MPF index that still adds up.
+    data = result.dst.read_bytes()
+    with Image.open(result.dst) as picture:  # Pillow opens Ultra HDR as a plain JPEG
+        gain_entry = picture._getmp()[0xB002][1]
+        start = gain_entry["DataOffset"] + picture.info["mpoffset"]
+    gain_map = data[start:start + gain_entry["Size"]]
+    assert gain_map[:2] == b"\xff\xd8" and gain_map[-2:] == b"\xff\xd9"
+    assert b"urn:iso:std:iso:ts:21496:-1\0" in gain_map
+    boost = pyvips.Image.new_from_file(str(src)).get("gainmap-max-content-boost")[0]
+    assert f'hdrgm:GainMapMax="{math.log2(boost):.6g}"'.encode() in gain_map
+    assert f'Item:Semantic="GainMap" Item:Mime="image/jpeg" Item:Length="{gain_entry["Size"]}"'.encode() in data
 
     # A camera that stores the photo sideways: the gain map turns with it.
     turned = tmp_path / "turned.jpg"
