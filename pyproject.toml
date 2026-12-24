@@ -67,7 +67,8 @@ include-package-data = true
 "translations" = ["translations/*.qm"]
 
 [tool.pytest.ini_options]
-# pytest-qt eagerly loads PySide6, which collides with PyQt6 DLLs on Windows.
-# Disable the plugin globally; ImgConverter's tests never touch a live Qt event loop.
-addopts = "-p no:pytestqt -v"
+# pytest-qt would pick PySide6 when both are installed, and its DLLs collide
+# with PyQt6's on Windows. The window tests need its qtbot fixture.
+qt_api = "pyqt6"
+addopts = "-v"
 testpaths = ["tests"]

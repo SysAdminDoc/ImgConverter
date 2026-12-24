@@ -480,6 +480,13 @@ def test_plugin_review_inventory_reads_declarations_without_execution(tmp_workdi
     assert row["capabilities"]["network"] is True
 
 
+def _symlink_or_skip(link, target):
+    try:
+        link.symlink_to(target)
+    except OSError as exc:  # Windows without Developer Mode or admin rights
+        pytest.skip(f"this system refuses symlinks: {exc}")
+
+
 def test_symlink_plugin_rejected_on_trust(tmp_workdir, monkeypatch):
     import imgconverter
 
@@ -488,7 +495,7 @@ def test_symlink_plugin_rejected_on_trust(tmp_workdir, monkeypatch):
     real = plugin_dir / "real.py"
     real.write_text("def register(opts):\n    return None\n", encoding="utf-8")
     link = plugin_dir / "link.py"
-    link.symlink_to(real)
+    _symlink_or_skip(link, real)
 
     monkeypatch.setattr(imgconverter, "_plugin_dir", lambda: plugin_dir)
     ok, msg = imgconverter._trust_plugin(link)
@@ -510,7 +517,7 @@ def test_symlink_plugin_blocked_on_load(tmp_workdir, monkeypatch):
 
     real.unlink()
     link = plugin_dir / "real.py"
-    link.symlink_to(tmp_workdir / "nowhere.py")
+    _symlink_or_skip(link, tmp_workdir / "nowhere.py")
 
     rows = imgconverter.get_plugin_trust_rows()
     real_row = [r for r in rows if r["name"] == "real.py"]

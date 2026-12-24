@@ -4498,6 +4498,8 @@ class TestVipsBackend:
         captured = {}
 
         class FakeImage:
+            format = "uchar"
+
             @staticmethod
             def new_from_file(_path, **_kwargs):
                 return FakeImage()
