@@ -81,7 +81,7 @@ def test_translation_assets_and_workflow_are_shipped():
 
 
 def test_an_unfinished_catalog_is_not_offered(tmp_path):
-    payload = _qt_probe(tmp_path, "es-MX")
+    payload = _qt_probe(tmp_path, "es-MX", min_done=1.01)  # no catalog can reach this
 
     assert payload["active"] == "en"
     assert payload["workflow"] == "Ready to scan"
@@ -89,8 +89,7 @@ def test_an_unfinished_catalog_is_not_offered(tmp_path):
 
 
 def test_spanish_catalog_translates_status_dialog_accessibility_and_keyboard_flow(tmp_path):
-    # The pipeline itself, as it works once the catalog is done.
-    payload = _qt_probe(tmp_path, "es-MX", persist_locale=True, min_done=0.0)
+    payload = _qt_probe(tmp_path, "es-MX", persist_locale=True)
 
     assert payload["active"] == "es"
     assert payload["catalog"].endswith("translations\\imgconverter_es.qm")
