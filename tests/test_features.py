@@ -1655,7 +1655,7 @@ class _FakePresetWindow:
             "progressive_jpeg_chk", "lossless_webp_chk", "chroma_chk", "srgb_chk",
             "inplace_chk", "skip_existing_chk", "xmp_sidecar_chk", "recompress_chk",
             "png_lossy_chk", "strip_meta_chk", "meta_chk", "structure_chk",
-            "recursive_chk", "resize_chk", "only_if_smaller_chk",
+            "recursive_chk", "resize_chk", "only_if_smaller_chk", "verify_quality_chk",
         ):
             setattr(self, attr, _FakeCheck())
         for attr in (
@@ -1663,7 +1663,7 @@ class _FakePresetWindow:
             "resize_spin", "tiff_comp_combo", "png_level_spin", "dpi_spin",
             "avif_speed_spin", "avif_codec_combo", "frames_combo",
             "tone_map_combo", "only_if_smaller_spin", "target_kb_spin",
-            "meta_combo",
+            "target_psnr_spin", "target_ssim2_spin", "meta_combo",
         ):
             setattr(self, attr, _FakeValue())
         for attr in (
@@ -1761,6 +1761,7 @@ class TestPresets:
         assert fake.exclude_edit.text == "cache/**; *.tmp"
         assert fake.max_file_size_edit.text == "500MB"
         assert fake.target_kb_spin.value == 200
+        assert fake.target_psnr_spin.value == 40.0
         assert fake.xmp_sidecar_chk.checked is True
         assert fake.meta_combo.value == 3
         assert fake.structure_chk.checked is False
@@ -3767,7 +3768,7 @@ class TestQtAccessibility:
         assert w.paste_btn.text() == "Paste image"
         assert w.open_output_btn.text() == "Open output"
         assert w.export_log_btn.text() == "Export log"
-        assert w.export_csv_btn.text() == "Export CSV"
+        assert w.export_csv_btn.text() == "Export report"
         assert [w.when_done_combo.itemText(i) for i in range(4)] == [
             "Do nothing", "Close app", "Sleep", "Shutdown",
         ]

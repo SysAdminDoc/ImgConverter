@@ -6,6 +6,7 @@ All notable changes to ImgConverter will be documented in this file.
 
 ### Added
 
+- **Quality targets and reports in the window.** Advanced options now has Target PSNR and Target SSIMULACRA2 next to Target KB, plus a quality check after saving. They load from presets and stay set between launches. The report button exports JSON as well as CSV.
 - **Undo for in-place batches.** When a batch finishes, one click puts every original back from the Recycle Bin and moves the new files there instead. A file it can't put back is named in the activity log.
 - **Pick the color behind transparent images.** JPEG can't store transparency, so see-through areas used to turn black or show hidden colors. They're white now, and you can choose another color in the Output recipe or with `--background`. The libvips backend follows it too.
 - **JPEG to JPEG XL without any loss.** A JPEG that isn't resized or edited is repacked, which usually saves around 20%, and the original JPEG can be restored from it bit for bit. The log says when that wasn't possible.

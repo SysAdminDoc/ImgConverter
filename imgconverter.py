@@ -22,6 +22,7 @@ import stat
 import struct
 import sys, os, subprocess, importlib, platform, ctypes, argparse, shutil, tempfile, shlex, math
 import contextlib
+import importlib.util
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -8395,6 +8396,7 @@ def _restore_process_priority():
 
 
 class ConvertWorker(QThread):
+    verify_quality = False  # check each output with butteraugli or ffmpeg-quality-metrics
     progress = pyqtSignal(int, int)       # current, total
     current_file = pyqtSignal(str)        # filename currently processing
     file_done = pyqtSignal(object)        # ConvertResult
@@ -8466,6 +8468,14 @@ class ConvertWorker(QThread):
             self.opts, journal_batch_id=journal["batch_id"], journal_output_root=self.output_dir,
         )
         return True
+
+    def _convert_one(self, f: Path, seq_i: int) -> ConvertResult:
+        result = convert_file(f, self.output_dir, seq=seq_i, opts=self.opts)
+        if self.verify_quality and result.success and not result.skipped and result.dst:
+            line = _verify_quality(result.src_trash_path or result.src, result.dst)
+            if line:
+                result.warnings.append(f"verify: {line}")
+        return result
 
     def _close_journal(self):
         opened = _OPEN_JOURNALS.get(self.opts.journal_batch_id)
@@ -8540,10 +8550,7 @@ class ConvertWorker(QThread):
                     except StopIteration:
                         return
                     self.current_file.emit(f.name)
-                    fut = pool.submit(
-                        convert_file, f, self.output_dir, seq=seq_i,
-                        opts=self.opts,
-                    )
+                    fut = pool.submit(self._convert_one, f, seq_i)
                     futures[fut] = f
                     queued += 1
 
@@ -9694,6 +9701,81 @@ def _redact_report_message(value, paths: tuple[Path, ...] = ()) -> str:
     return text[:1000]
 
 
+def build_json_report(
+    results, *, input_dir, output_dir, fmt, backend, quality, workers,
+    total, ok, skipped, failed, cancelled, elapsed, memory=None,
+) -> dict:
+    """The JSON report that --report writes and the window exports."""
+    warnings = [
+        _redact_report_message(warning, (result.src, result.dst))
+        for result in results
+        for warning in result.warnings
+    ]
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "evidence_schema_version": PERFORMANCE_EVIDENCE_SCHEMA,
+        "native_codecs": _native_codec_versions(),
+        "performance": {
+            "schema_version": PERFORMANCE_EVIDENCE_SCHEMA,
+            "format": fmt,
+            "backend": backend,
+            "bytes": {
+                "input": sum(int(result.size_before or 0) for result in results),
+                "output": sum(int(result.size_after or 0) for result in results),
+            },
+            "elapsed_seconds": round(elapsed, 6),
+            "warnings": warnings,
+            "memory": memory,
+        },
+        "summary": {
+            "version": APP_VERSION,
+            "input": _redact_history_path(input_dir),
+            "output": _redact_history_path(output_dir),
+            "format": fmt,
+            "backend": backend,
+            "quality": quality,
+            "workers": workers,
+            "total": total,
+            "ok": ok,
+            "skipped": skipped,
+            "failed": failed,
+            "cancelled": cancelled,
+            "elapsed_seconds": elapsed,
+            "files_per_second": ok / elapsed if elapsed > 0 else 0,
+            "warnings": warnings,
+        },
+        "files": [
+            {
+                "src": _redact_history_path(r.src),
+                "dst": _redact_history_path(r.dst),
+                "ok": r.success,
+                "skipped": r.skipped,
+                "format": r.format or fmt,
+                "backend": r.backend or backend,
+                "size_in": r.size_before,
+                "size_out": r.size_after,
+                "elapsed": r.elapsed,
+                "src_deleted": r.src_deleted,
+                "src_replaced": r.src_replaced,
+                "src_kept_reason": r.src_kept_reason or None,
+                "metadata": r.metadata_report,
+                "error": _redact_report_message(r.error, (r.src, r.dst)) or None,
+                "error_code": r.error_code,
+                "warnings": [
+                    _redact_report_message(warning, (r.src, r.dst))
+                    for warning in r.warnings
+                ],
+                "evidence": _result_performance_evidence(
+                    r,
+                    default_format=fmt,
+                    default_backend=backend,
+                ),
+            }
+            for r in results
+        ],
+    }
+
+
 def _result_performance_evidence(
     result: ConvertResult,
     *,
@@ -10639,6 +10721,12 @@ def _apply_preset_to_gui_controls(window, preset: dict):
         window.only_if_smaller_spin.setValue(int(norm["only_if_smaller"]))
     if "target_kb" in norm:
         window.target_kb_spin.setValue(int(norm["target_kb"]))
+    if "target_psnr" in norm:
+        window.target_psnr_spin.setValue(norm["target_psnr"])
+    if "target_ssimulacra2" in norm:
+        window.target_ssim2_spin.setValue(norm["target_ssimulacra2"])
+    if "verify_quality" in norm:
+        window.verify_quality_chk.setChecked(norm["verify_quality"])
     for key, attr in (
         ("brightness", "brightness_spin"),
         ("contrast", "contrast_spin"),
@@ -12197,6 +12285,9 @@ MAIN_WINDOW_ACCESSIBILITY_LABELS = (
     ("recompress_chk",      "Lossless JPEG recompress", "Pixel-lossless JPEG size reduction via jpegoptim/jpegtran"),
     ("only_if_smaller_chk", "Only if smaller",          "Discard output when not meaningfully smaller than input"),
     ("target_kb_spin",      "Target file size KB",      "Binary-search quality to hit a target output size in KB"),
+    ("target_psnr_spin",    "Target PSNR",              "Use the lowest quality whose PSNR reaches this many dB"),
+    ("target_ssim2_spin",   "Target SSIMULACRA2",       "Use the lowest quality whose SSIMULACRA2 score reaches this"),
+    ("verify_quality_chk",  "Check quality after saving", "Score each output against its original"),
     ("avif_codec_combo",    "AVIF codec",               "AVIF encoder: auto, aom, rav1e, or svt"),
     ("png_lossy_chk",       "Lossy PNG",                "Run pngquant for lossy PNG size reduction"),
     ("chroma_chk",          "Chroma subsampling",       "Use 4:2:0 chroma for smaller JPEG files"),
@@ -12222,7 +12313,7 @@ MAIN_WINDOW_ACCESSIBILITY_LABELS = (
     ("when_done_combo",     "When done action",         "Choose what happens after conversion finishes"),
     ("open_output_btn",     "Open output folder",       "Open the most recent output folder"),
     ("export_log_btn",      "Export log",               "Save the conversion log as a text file"),
-    ("export_csv_btn",      "Export CSV",               "Export conversion results as a CSV report"),
+    ("export_csv_btn",      "Export report",            "Export conversion results as a CSV or JSON report"),
     ("export_support_btn",  "Export support bundle",    "Save redacted diagnostics for support"),
     ("clear_log_btn",       "Clear log",                "Clear the activity log"),
     ("log_view",             "Activity log",             "Conversion activity log showing scan and conversion messages"),
@@ -14936,8 +15027,51 @@ class MainWindow(QMainWindow):
             "Converted files get the original's modified date (and on Windows, its created "
             "date), so albums still sort by when the photos were taken"
         ))
-        adv_grid.addWidget(self.keep_dates_chk, 12, 0, 1, 4)
-        adv_grid.addWidget(self.edit_group, 13, 0, 1, 4)
+        psnr_label = QLabel(self.tr("Target PSNR"))
+        psnr_label.setObjectName("fieldLabel")
+        adv_grid.addWidget(psnr_label, 12, 0)
+        self.target_psnr_spin = QDoubleSpinBox()
+        self.target_psnr_spin.setRange(0, 99)
+        self.target_psnr_spin.setDecimals(1)
+        self.target_psnr_spin.setSingleStep(0.5)
+        self.target_psnr_spin.setSuffix(" dB")
+        self.target_psnr_spin.setSpecialValueText(self.tr("(disabled)"))
+        self.target_psnr_spin.setToolTip(self.tr(
+            "Use the lowest quality whose PSNR still reaches this many dB (0 = disabled)"
+        ))
+        adv_grid.addWidget(self.target_psnr_spin, 12, 1)
+
+        ssim2_label = QLabel(self.tr("Target SSIMULACRA2"))
+        ssim2_label.setObjectName("fieldLabel")
+        adv_grid.addWidget(ssim2_label, 12, 2)
+        self.target_ssim2_spin = QDoubleSpinBox()
+        self.target_ssim2_spin.setRange(0, 100)
+        self.target_ssim2_spin.setDecimals(1)
+        self.target_ssim2_spin.setSpecialValueText(self.tr("(disabled)"))
+        self._ssim2_ready = importlib.util.find_spec("ssimulacra2") is not None
+        self.target_ssim2_spin.setEnabled(self._ssim2_ready)
+        self.target_ssim2_spin.setToolTip(
+            self.tr("Use the lowest quality whose SSIMULACRA2 score still reaches this (0 = disabled)")
+            if self._ssim2_ready
+            else self.tr("Needs the ssimulacra2 package (pip install ssimulacra2)")
+        )
+        adv_grid.addWidget(self.target_ssim2_spin, 12, 3)
+        self._quality_target_spins = (self.target_kb_spin, self.target_psnr_spin, self.target_ssim2_spin)
+        for spin in self._quality_target_spins:
+            spin.valueChanged.connect(lambda value, spin=spin: self._keep_one_quality_target(spin, value))
+
+        self.verify_quality_chk = QCheckBox(self.tr("Check quality after saving"))
+        self._verify_ready = bool(BUTTERAUGLI_PATH or HAS_FQM)
+        self.verify_quality_chk.setEnabled(self._verify_ready)
+        self.verify_quality_chk.setToolTip(
+            self.tr("Compare each output with its original and add the score to the activity log and reports")
+            if self._verify_ready
+            else self.tr("Needs butteraugli or ffmpeg-quality-metrics on PATH")
+        )
+        adv_grid.addWidget(self.verify_quality_chk, 13, 0, 1, 4)
+
+        adv_grid.addWidget(self.keep_dates_chk, 14, 0, 1, 4)
+        adv_grid.addWidget(self.edit_group, 15, 0, 1, 4)
 
         scroll_layout.addWidget(adv_group)
 
@@ -15317,9 +15451,9 @@ class MainWindow(QMainWindow):
         self.export_log_btn.clicked.connect(self._export_log)
         log_header.addWidget(self.export_log_btn)
 
-        self.export_csv_btn = QPushButton(self.tr("Export CSV"))
+        self.export_csv_btn = QPushButton(self.tr("Export report"))
         self.export_csv_btn.setObjectName("miniBtn")
-        self.export_csv_btn.setToolTip(self.tr("Export conversion results as a CSV report"))
+        self.export_csv_btn.setToolTip(self.tr("Export conversion results as a CSV or JSON report"))
         self.export_csv_btn.setIcon(_create_line_icon("export"))
         self.export_csv_btn.clicked.connect(self._export_csv)
         log_header.addWidget(self.export_csv_btn)
@@ -15939,7 +16073,7 @@ class MainWindow(QMainWindow):
             "background_edit", "background_btn",
             "exclude_edit", "max_file_size_edit",
             "xmp_sidecar_chk", "keep_dates_chk", "recompress_chk", "only_if_smaller_chk",
-            "only_if_smaller_spin", "target_kb_spin", "png_lossy_chk",
+            "only_if_smaller_spin", "target_kb_spin", "target_psnr_spin", "png_lossy_chk",
             "paste_btn", "manage_plugins_btn", "watch_folders_btn", "history_btn",
             "shell_btn", "dedup_btn", "more_btn",
             "auto_open_chk", "when_done_combo",
@@ -15948,6 +16082,9 @@ class MainWindow(QMainWindow):
             w = getattr(self, attr, None)
             if w is not None:
                 w.setEnabled(enabled)
+        if hasattr(self, "verify_quality_chk"):
+            self.target_ssim2_spin.setEnabled(enabled and self._ssim2_ready)
+            self.verify_quality_chk.setEnabled(enabled and self._verify_ready)
         for chk in getattr(self, "_format_filters", {}).values():
             if chk.property("decoderAvailable") is False:
                 chk.setEnabled(False)
@@ -16434,6 +16571,23 @@ class MainWindow(QMainWindow):
                 est_item.setData(Qt.ItemDataRole.UserRole, est)
 
     # ── Resize controls ──
+    def _keep_one_quality_target(self, changed, value):
+        if value <= 0:
+            return
+        for spin in self._quality_target_spins:
+            if spin is not changed and spin.value() > 0:
+                spin.setValue(0)
+
+    def _gui_quality_mode(self) -> tuple[str, float] | None:
+        for mode, spin in (
+            ("target-kb", self.target_kb_spin),
+            ("target-psnr", self.target_psnr_spin),
+            ("target-ssimulacra2", self.target_ssim2_spin),
+        ):
+            if spin.value() > 0:
+                return mode, float(spin.value())
+        return None
+
     def _gui_strip_fields(self) -> frozenset[str]:
         idx = self.meta_combo.currentIndex()
         if idx == 0:
@@ -16475,17 +16629,42 @@ class MainWindow(QMainWindow):
                 return
             self._log(f"Log exported to {path}")
 
+    def _json_report(self) -> dict:
+        batch = getattr(self, "_last_batch", None) or {}
+        results = self._results
+        ok = sum(1 for r in results if r.success and not r.skipped)
+        skipped = sum(1 for r in results if r.skipped)
+        return build_json_report(
+            results,
+            input_dir=batch.get("input"), output_dir=batch.get("output"),
+            fmt=batch.get("format", "auto"), backend="pillow",
+            quality=batch.get("quality"), workers=batch.get("workers"),
+            total=len(results), ok=ok, skipped=skipped, failed=len(results) - ok - skipped,
+            cancelled=bool(batch.get("cancelled")),
+            elapsed=float(batch.get("elapsed") or sum(r.elapsed for r in results)),
+        )
+
     def _export_csv(self):
-        """Export conversion results as a CSV report."""
+        """Export conversion results as a CSV or JSON report."""
         if not self._results:
             self._log("[ERROR] No conversion results to export.")
-            self._set_workflow_state(self.tr("No report"), self.tr("Run a conversion before exporting a CSV report."))
+            self._set_workflow_state(self.tr("No report"), self.tr("Run a conversion before exporting a report."))
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, self.tr("Export CSV report"), str(Path.home() / "imgconverter_report.csv"),
-            self.tr("CSV Files (*.csv);;All Files (*)")
+        path, chosen = QFileDialog.getSaveFileName(
+            self, self.tr("Export report"), str(Path.home() / "imgconverter_report.csv"),
+            self.tr("CSV Files (*.csv);;JSON Files (*.json);;All Files (*)")
         )
-        if path:
+        if path and (path.lower().endswith(".json") or "*.json" in (chosen or "")):
+            text = json.dumps(self._json_report(), indent=2, default=str) + "\n"
+            try:
+                _write_text_atomic(Path(path), text, encoding="utf-8")
+            except OSError as e:
+                self._log(f"[ERROR] Could not export JSON report: {e}")
+                self._set_workflow_state(self.tr("Export failed"), self.tr("Choose a writable folder and try again."))
+                return
+            _update_batch_history_artifact(self._last_history_id, "report", Path(path))
+            self._log(f"JSON report exported to {path}")
+        elif path:
             import csv
             buffer = io.StringIO(newline="")
             writer = csv.writer(buffer)
@@ -16546,6 +16725,9 @@ class MainWindow(QMainWindow):
                 else None
             ),
             "target_kb": float(self.target_kb_spin.value()) if self.target_kb_spin.value() > 0 else None,
+            "target_psnr": self.target_psnr_spin.value() or None,
+            "target_ssimulacra2": self.target_ssim2_spin.value() or None,
+            "verify_quality": self.verify_quality_chk.isChecked(),
             "filters": {
                 ext: chk.isChecked()
                 for ext, chk in sorted(getattr(self, "_format_filters", {}).items())
@@ -16903,7 +17085,7 @@ class MainWindow(QMainWindow):
             emit_xmp_sidecar=self.xmp_sidecar_chk.isChecked(),
             keep_dates=self.keep_dates_chk.isChecked(),
             recompress_lossless=self.recompress_chk.isChecked(),
-            quality_mode=("target-kb", float(self.target_kb_spin.value())) if self.target_kb_spin.value() > 0 else None,
+            quality_mode=self._gui_quality_mode(),
             watermark=self.watermark_edit.text() or None,
             canvas=edit_values["canvas"],
             canvas_bg=self.canvas_bg_edit.text().strip() or "transparent",
@@ -17051,6 +17233,7 @@ class MainWindow(QMainWindow):
             frames=frames,
             resume_from=resume_from,
         )
+        self._worker.verify_quality = self.verify_quality_chk.isChecked()
         self._worker.log.connect(self._log)
         self._worker.progress.connect(self._on_progress)
         self._worker.current_file.connect(self._on_current_file)
@@ -17158,6 +17341,16 @@ class MainWindow(QMainWindow):
         self._fold_open_pause_span()
         _restore_process_priority()
         cancelled = bool(self._worker and self._worker._stop_event.is_set())
+        if self._worker is not None:
+            self._last_batch = {
+                "input": self._worker.opts.base_dir,
+                "output": self._worker.output_dir,
+                "format": self._worker.opts.fmt,
+                "quality": self._worker.opts.jpeg_quality,
+                "workers": self._worker.workers,
+                "cancelled": cancelled,
+                "elapsed": time.perf_counter() - self._convert_start_time - self._paused_total,
+            }
         in_place = [
             r for r in results
             if r.src_deleted or r.src_replaced or (r.src_kept_reason and r.written)
@@ -17506,6 +17699,9 @@ class MainWindow(QMainWindow):
         self.settings.setValue("only_if_smaller_enabled", self.only_if_smaller_chk.isChecked())
         self.settings.setValue("only_if_smaller_pct", self.only_if_smaller_spin.value())
         self.settings.setValue("target_kb", self.target_kb_spin.value())
+        self.settings.setValue("target_psnr", self.target_psnr_spin.value())
+        self.settings.setValue("target_ssimulacra2", self.target_ssim2_spin.value())
+        self.settings.setValue("verify_quality", self.verify_quality_chk.isChecked())
         self.settings.setValue("png_lossy", self.png_lossy_chk.isChecked())
         self.settings.setValue("edit_preset", self.edit_preset_combo.currentData() or "")
         self.settings.setValue("social_canvas", self.social_combo.currentData() or "")
@@ -17694,6 +17890,13 @@ class MainWindow(QMainWindow):
             self.only_if_smaller_spin.setValue(n)
         if (n := self._safe_int(self.settings.value("target_kb"))) is not None:
             self.target_kb_spin.setValue(n)
+        for key, spin in (("target_psnr", self.target_psnr_spin), ("target_ssimulacra2", self.target_ssim2_spin)):
+            try:
+                spin.setValue(float(self.settings.value(key) or 0))
+            except (TypeError, ValueError):
+                pass
+        if (v := self.settings.value("verify_quality")) is not None:
+            self.verify_quality_chk.setChecked(v == "true" or v is True)
         if (v := self.settings.value("png_lossy")) is not None:
             self.png_lossy_chk.setChecked(v == "true" or v is True)
         for key, widget in (
@@ -18115,7 +18318,7 @@ CLI_FLAG_PARITY = {
     "--in-place": {"surface": "gui", "gui": ("inplace_chk",), "readme": True, "note": "Verified in-place conversion"},
     "--recursive": {"surface": "gui", "gui": ("recursive_chk",), "readme": True, "note": "Recursive scan toggle"},
     "--no-recursive": {"surface": "gui", "gui": ("recursive_chk",), "readme": True, "note": "Recursive scan toggle inverse"},
-    "--dry-run": {"surface": "cli-only", "gui": (), "readme": True, "note": "Headless preview"},
+    "--dry-run": {"surface": "gui", "gui": ("scan_btn", "_review_table"), "readme": True, "note": "Scan lists what a batch would convert and writes nothing"},
     "--proof": {"surface": "cli-only", "gui": (), "readme": True, "note": "Sample proof run"},
     "--strip-metadata": {"surface": "gui", "gui": ("meta_combo",), "readme": True, "note": "Metadata removal (meta_combo index 3)"},
     "--strip-gps": {"surface": "gui", "gui": ("meta_combo",), "readme": True, "note": "GPS/location privacy strip"},
@@ -18138,7 +18341,7 @@ CLI_FLAG_PARITY = {
     "--no-exiftool": {"surface": "cli-only", "gui": (), "readme": True, "note": "CLI metadata backend override"},
     "--no-keep-dates": {"surface": "gui", "gui": ("keep_dates_chk",), "readme": True, "note": "Original file dates (inverse)"},
     "--template": {"surface": "gui", "gui": ("template_edit",), "readme": True, "note": "Filename template"},
-    "--report": {"surface": "cli-only", "gui": ("export_csv_btn",), "readme": True, "note": "CLI JSON report; GUI has CSV export"},
+    "--report": {"surface": "gui", "gui": ("export_csv_btn",), "readme": True, "note": "JSON report; the window exports JSON or CSV"},
     "--support-bundle": {"surface": "admin-only", "gui": ("export_support_btn",), "readme": True, "note": "Redacted diagnostics export"},
     "--history": {"surface": "gui", "gui": ("history_btn",), "readme": True, "note": "Redacted local batch history"},
     "--preset": {"surface": "gui", "gui": ("_preset_btn",), "readme": True, "note": "Preset loader"},
@@ -18154,8 +18357,8 @@ CLI_FLAG_PARITY = {
     "--xmp-sidecar": {"surface": "gui", "gui": ("xmp_sidecar_chk",), "readme": True, "note": "XMP sidecar"},
     "--recompress": {"surface": "gui", "gui": ("recompress_chk",), "readme": True, "note": "Lossless JPEG recompress"},
     "--target-kb": {"surface": "gui", "gui": ("target_kb_spin",), "readme": True, "note": "Target file size"},
-    "--target-psnr": {"surface": "cli-only", "gui": (), "readme": True, "note": "Quality metric automation"},
-    "--target-ssimulacra2": {"surface": "cli-only", "gui": (), "readme": True, "note": "Perceptual quality targeting"},
+    "--target-psnr": {"surface": "gui", "gui": ("target_psnr_spin",), "readme": True, "note": "Quality metric automation"},
+    "--target-ssimulacra2": {"surface": "gui", "gui": ("target_ssim2_spin",), "readme": True, "note": "Perceptual quality targeting"},
     "--watermark": {"surface": "gui", "gui": ("watermark_edit",), "readme": True, "note": "Watermark spec"},
     "--canvas": {"surface": "gui", "gui": ("canvas_edit",), "readme": True, "note": "Canvas size"},
     "--canvas-bg": {"surface": "gui", "gui": ("canvas_bg_edit",), "readme": True, "note": "Canvas fill"},
@@ -18200,7 +18403,7 @@ CLI_FLAG_PARITY = {
     "--backend-info": {"surface": "admin-only", "gui": (), "readme": True, "note": "Backend capability report"},
     "--backend-benchmark": {"surface": "admin-only", "gui": (), "readme": True, "note": "Optional backend benchmark input"},
     "--format-matrix": {"surface": "admin-only", "gui": (), "readme": True, "note": "Input/output format capability matrix"},
-    "--verify-quality": {"surface": "cli-only", "gui": (), "readme": True, "note": "External quality metric checks"},
+    "--verify-quality": {"surface": "gui", "gui": ("verify_quality_chk",), "readme": True, "note": "External quality metric checks"},
     "--progress": {"surface": "cli-only", "gui": (), "readme": True, "note": "JSON Lines machine-readable progress events"},
     "--when-done": {"surface": "gui", "gui": ("when_done_combo",), "readme": True, "note": "Post-batch action"},
     "--max-memory": {"surface": "cli-only", "gui": (), "readme": True, "note": "RAM pressure warning threshold"},
@@ -21218,74 +21421,12 @@ def _run_cli(args):
     if getattr(args, "report", None):
         report_target = Path(args.report).expanduser()
         memory_sample = _finish_optional_memory_sample(memory_sampler)
-        report_warnings = [
-            _redact_report_message(warning, (result.src, result.dst))
-            for result in all_results
-            for warning in result.warnings
-        ]
-        report = {
-            "schema_version": REPORT_SCHEMA_VERSION,
-            "evidence_schema_version": PERFORMANCE_EVIDENCE_SCHEMA,
-            "native_codecs": _native_codec_versions(),
-            "performance": {
-                "schema_version": PERFORMANCE_EVIDENCE_SCHEMA,
-                "format": args.format,
-                "backend": args.backend,
-                "bytes": {
-                    "input": sum(int(result.size_before or 0) for result in all_results),
-                    "output": sum(int(result.size_after or 0) for result in all_results),
-                },
-                "elapsed_seconds": round(wall_time, 6),
-                "warnings": report_warnings,
-                "memory": memory_sample,
-            },
-            "summary": {
-                "version": APP_VERSION,
-                "input": _redact_history_path(input_dir),
-                "output": _redact_history_path(output_dir),
-                "format": args.format,
-                "backend": args.backend,
-                "quality": args.quality,
-                "workers": args.workers,
-                "total": total,
-                "ok": ok_count,
-                "skipped": skip_count,
-                "failed": fail_count,
-                "cancelled": interrupted,
-                "elapsed_seconds": wall_time,
-                "files_per_second": speed,
-                "warnings": report_warnings,
-            },
-            "files": [
-                {
-                    "src": _redact_history_path(r.src),
-                    "dst": _redact_history_path(r.dst),
-                    "ok": r.success,
-                    "skipped": r.skipped,
-                    "format": r.format or args.format,
-                    "backend": r.backend or args.backend,
-                    "size_in": r.size_before,
-                    "size_out": r.size_after,
-                    "elapsed": r.elapsed,
-                    "src_deleted": r.src_deleted,
-                    "src_replaced": r.src_replaced,
-                    "src_kept_reason": r.src_kept_reason or None,
-                    "metadata": r.metadata_report,
-                    "error": _redact_report_message(r.error, (r.src, r.dst)) or None,
-                    "error_code": r.error_code,
-                    "warnings": [
-                        _redact_report_message(warning, (r.src, r.dst))
-                        for warning in r.warnings
-                    ],
-                    "evidence": _result_performance_evidence(
-                        r,
-                        default_format=args.format,
-                        default_backend=args.backend,
-                    ),
-                }
-                for r in all_results
-            ],
-        }
+        report = build_json_report(
+            all_results, input_dir=input_dir, output_dir=output_dir,
+            fmt=args.format, backend=args.backend, quality=args.quality, workers=args.workers,
+            total=total, ok=ok_count, skipped=skip_count, failed=fail_count,
+            cancelled=interrupted, elapsed=wall_time, memory=memory_sample,
+        )
         try:
             _write_text_atomic(report_target, json.dumps(report, indent=2, default=str) + "\n")
             print(f"\n[report] wrote {report_target}")

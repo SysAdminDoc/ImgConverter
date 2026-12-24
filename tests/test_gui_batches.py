@@ -1,4 +1,5 @@
 """Whole batches through the window: drop, paste, convert, cancel and undo."""
+import json
 import os
 import threading
 import time
@@ -187,6 +188,39 @@ def test_a_long_review_list_fills_in_chunks_and_loads_only_visible_thumbnails(
     sizes = [table.item(row, 3).data(Qt.ItemDataRole.UserRole) for row in range(table.rowCount())]
     assert sizes == sorted(sizes)
     assert table.item(0, 3).text() == "0.0 B" and table.item(999, 3).text().endswith("KB")
+
+
+def test_quality_targets_checks_and_json_reports_work_from_the_window(window, tmp_path, monkeypatch):
+    window.target_kb_spin.setValue(300)
+    window.target_psnr_spin.setValue(42)
+    assert window.target_kb_spin.value() == 0  # one target at a time, as on the command line
+    assert window._gui_quality_mode() == ("target-psnr", 42.0)
+
+    imgconverter._apply_preset_to_gui_controls(window, {"target_ssimulacra2": 80, "verify_quality": True})
+    assert window._gui_quality_mode() == ("target-ssimulacra2", 80.0)
+    assert window.target_psnr_spin.value() == 0
+    assert window.verify_quality_chk.isChecked()
+
+    monkeypatch.setattr(imgconverter, "_verify_quality", lambda src, dst: "butteraugli: 1.2")
+    worker = imgconverter.ConvertWorker([], tmp_path / "out", imgconverter.ConvertOptions(fmt="png"))
+    worker.verify_quality = True
+    source = tmp_path / "v.bmp"
+    Image.new("RGB", (8, 8)).save(source)
+    assert "verify: butteraugli: 1.2" in worker._convert_one(source, 1).warnings
+
+    target = tmp_path / "report.json"
+    monkeypatch.setattr(
+        imgconverter.QFileDialog, "getSaveFileName", lambda *a, **k: (str(target), "JSON Files (*.json)"),
+    )
+    window._results = [imgconverter.ConvertResult(
+        src=tmp_path / "a.png", dst=tmp_path / "out" / "a.jpg",
+        success=True, size_before=100, size_after=40, elapsed=0.5,
+    )]
+    window._export_csv()
+    report = json.loads(target.read_text(encoding="utf-8"))
+    assert report["schema_version"] == imgconverter.REPORT_SCHEMA_VERSION
+    assert report["summary"]["ok"] == 1
+    assert report["files"][0]["size_out"] == 40
 
 
 def test_finding_similar_images_ends_its_thread_before_deleting_it(
