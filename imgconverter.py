@@ -13972,6 +13972,8 @@ class MainWindow(QMainWindow):
         brand_copy.addWidget(self.nav_version)
         brand_layout.addLayout(brand_copy, 1)
         layout.addWidget(brand)
+        self.nav_brand = brand
+        brand.installEventFilter(self)
 
         self._nav_buttons: dict[str, QPushButton] = {}
         nav_items = (
@@ -16808,6 +16810,7 @@ class MainWindow(QMainWindow):
         workspace.setStretchFactor(1, 0)
         workspace.setSizes([820, 320])
         summary_panel.setMaximumHeight(240)
+        summary_panel.installEventFilter(self)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         self.main_splitter = splitter
@@ -16882,12 +16885,12 @@ class MainWindow(QMainWindow):
             return
         self._compact_layout = compact
         self._rail_compact = rail_compact
-        self.nav_rail.setFixedWidth(72 if rail_compact else 214)
         self.nav_brand_title.setVisible(not rail_compact)
         self.nav_version.setVisible(not rail_compact)
         self.nav_privacy_label.setVisible(not rail_compact)
         self.nav_privacy_hint.setVisible(not rail_compact)
         self.nav_locale_combo.setVisible(not rail_compact)
+        self.nav_rail.setFixedWidth(72 if rail_compact else self._full_rail_width())
         for button in self._nav_buttons.values():
             button.setText("" if rail_compact else str(button.property("fullText") or ""))
         self.workspace_splitter.setOrientation(
@@ -16903,8 +16906,9 @@ class MainWindow(QMainWindow):
         self.summary_panel.setMinimumWidth(0 if compact else 272)
         self.summary_panel.setMaximumWidth(16777215 if compact else 360)
         self.summary_panel.setMinimumHeight(220 if compact else 0)
-        self.summary_panel.setMaximumHeight(16777215 if compact else 240)
-        self.log_container.setMaximumHeight(16777215 if compact else 240)
+        if compact:
+            self.summary_panel.setMaximumHeight(16777215)
+            self.log_container.setMaximumHeight(16777215)
         has_scan = self._scan_result is not None and bool(self._scan_result.files)
         self.summary_empty.setVisible(not compact and not has_scan)
         self.summary_separator.setVisible(not compact)
@@ -16915,8 +16919,31 @@ class MainWindow(QMainWindow):
         self.stats_frame.setVisible(
             not compact and has_scan
         )
+        self._fit_workspace_height()
         self.workspace_splitter.setSizes([420, 240] if compact else [820, 320])
         self.main_splitter.setSizes([500, 330] if compact else [590, 220])
+
+    def _full_rail_width(self) -> int:
+        """214 px, or wider when the app name needs it in this font (DejaVu Sans on Linux)."""
+        margins = self.nav_rail.layout().contentsMargins()
+        return max(214, self.nav_brand.minimumSizeHint().width() + margins.left() + margins.right())
+
+    def _fit_rail(self):
+        if hasattr(self, "nav_rail") and not getattr(self, "_rail_compact", False):
+            self.nav_rail.setFixedWidth(self._full_rail_width())
+
+    def _fit_workspace_height(self):
+        """Keep the Activity and Batch summary row at 240 px, or at what the summary needs.
+
+        A taller font (DejaVu Sans on Linux, a bigger system font) needs more
+        than 240 px for the tiles and buttons, and a lower cap makes Qt print
+        each tile's number over its label.
+        """
+        if not hasattr(self, "log_container") or getattr(self, "_compact_layout", False):
+            return
+        cap = max(240, self.summary_panel.minimumSizeHint().height())
+        self.summary_panel.setMaximumHeight(cap)
+        self.log_container.setMaximumHeight(cap)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -16929,6 +16956,10 @@ class MainWindow(QMainWindow):
             self._sync_recipe_orientation()
         elif event.type() in (event.Type.Resize, event.Type.Show) and watched is getattr(self, "_review_viewport", None):
             self._thumb_timer.start()
+        elif event.type() == event.Type.LayoutRequest and watched is getattr(self, "summary_panel", None):
+            self._fit_workspace_height()
+        elif event.type() == event.Type.LayoutRequest and watched is getattr(self, "nav_brand", None):
+            self._fit_rail()
         return super().eventFilter(watched, event)
 
     def _sync_recipe_orientation(self):

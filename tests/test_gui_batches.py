@@ -793,6 +793,58 @@ def test_the_convert_page_fits_at_the_default_and_minimum_sizes(window, qtbot):
     assert window.recipe_splitter.orientation() == Qt.Orientation.Horizontal
 
 
+def settle(window, rounds=6):
+    from PyQt6.QtWidgets import QApplication
+
+    for _ in range(rounds):
+        QApplication.processEvents()
+
+
+def test_the_batch_summary_tiles_keep_their_labels_with_a_taller_font(window, qtbot, tmp_path):
+    # DejaVu Sans on Linux is taller than Segoe UI, and so is a bigger system font.
+    window.show()
+    window.resize(1280, 800)
+    drop(window, photos(tmp_path / "in", "a.jpg"))
+    qtbot.waitUntil(lambda: window._scan_result is not None, timeout=30000)
+    window.summary_panel.setStyleSheet(
+        "QLabel#statValue { font-size: 24px; } QLabel#statLabel { font-size: 14px; }"
+    )
+    settle(window)
+
+    panel = window.summary_panel
+    assert panel.height() >= panel.minimumSizeHint().height()
+    assert window.log_container.height() == panel.height()
+    cards = panel.findChildren(imgconverter.QFrame, "statCard")
+    assert cards
+    for card in cards:
+        label = next(w for w in card.findChildren(imgconverter.QLabel) if w.objectName() == "statLabel")
+        assert card._val.geometry().bottom() < label.geometry().top(), card._stat_label
+        assert label.height() >= label.sizeHint().height(), card._stat_label
+
+
+def test_the_sidebar_shows_the_whole_app_name_in_a_wider_font(window):
+    from PyQt6.QtCore import QPoint
+
+    def name_fits():
+        rail = window.nav_rail
+        right = title.mapTo(rail, QPoint(title.width(), 0)).x()
+        return title.width() >= title.minimumSizeHint().width() and right <= rail.width()
+
+    window.show()
+    window.resize(1280, 800)
+    title = window.nav_brand_title
+    title.setStyleSheet("font-size: 48px; font-weight: 800;")
+    settle(window)
+    assert name_fits()
+
+    window.resize(820, 700)
+    settle(window)
+    assert window.nav_rail.width() == 72
+    window.resize(1280, 800)
+    settle(window)
+    assert name_fits()
+
+
 def test_htj2k_is_offered_only_when_imagecodecs_can_write_it(window, monkeypatch):
     if imgconverter._htj2k_codec() is None:
         pytest.skip("imagecodecs isn't installed")
