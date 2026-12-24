@@ -151,6 +151,22 @@ def test_oversized_jxl_and_webp_are_refused_from_their_header(tmp_workdir, monke
     assert imgconverter.count_frames(source) == 1
 
 
+@pytest.mark.parametrize("quality", [50, 90, 95, 100])
+def test_a_noise_image_saves_as_jpeg_at_any_quality(tmp_workdir, quality):
+    import numpy as np
+    from PIL import Image
+    from imgconverter import ConvertOptions
+
+    noise = np.random.default_rng(7).integers(0, 256, (2250, 3000, 3), dtype=np.uint8)
+    source = tmp_workdir / "noise.bmp"
+    Image.fromarray(noise, "RGB").save(source)
+    opts = ConvertOptions(fmt="jpeg", jpeg_quality=quality, progressive_jpeg=quality == 95)
+    result = convert_file(source, tmp_workdir / "out", opts=opts)
+    assert result.success, result.error
+    with Image.open(result.dst) as output:
+        assert output.size == (3000, 2250)
+
+
 def test_auto_rgb_selects_jpeg(rgb_image, tmp_workdir):
     """auto-mode RGB input (no alpha) should pick JPEG, not PNG."""
     src = tmp_workdir / "solid.bmp"

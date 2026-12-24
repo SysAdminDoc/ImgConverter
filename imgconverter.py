@@ -236,8 +236,46 @@ from PIL import (
 )
 import pillow_heif
 from pillow_heif import register_heif_opener
+from PIL import ImageFile, JpegImagePlugin
 
 register_heif_opener()
+
+_PILLOW_JPEG_SAVE = JpegImagePlugin._save
+_JPEG_ROOM_LOCK = threading.Lock()
+
+
+def _save_jpeg_with_room(im, fp, filename):
+    """Pillow's JPEG writer, with room for the whole file when it needs it.
+
+    With ``optimize`` or ``progressive``, libjpeg writes the file in one piece.
+    Pillow's buffer for that holds one byte per pixel, two from quality 95, but
+    noise and very detailed photos need up to three, and the save fails with
+    "broken data stream". Those few are written again with a bigger buffer.
+    """
+    try:
+        start = fp.tell()
+    except (AttributeError, OSError):
+        start = None
+    try:
+        _PILLOW_JPEG_SAVE(im, fp, filename)
+        return
+    except OSError:
+        info = getattr(im, "encoderinfo", {})
+        whole = info.get("optimize") or info.get("progressive") or info.get("progression")
+        if start is None or not whole:
+            raise
+    fp.seek(start)
+    fp.truncate()
+    with _JPEG_ROOM_LOCK:
+        before = ImageFile.MAXBLOCK
+        ImageFile.MAXBLOCK = max(before, 4 * im.size[0] * im.size[1] + (1 << 20))
+        try:
+            _PILLOW_JPEG_SAVE(im, fp, filename)
+        finally:
+            ImageFile.MAXBLOCK = before
+
+
+Image.register_save(JpegImagePlugin.JpegImageFile.format, _save_jpeg_with_room)
 
 # AVIF — Pillow 11.3+ ships native libaom/dav1d AVIF support. Prefer it
 # over pillow_heif's AVIF path (which itself was deprecated in
