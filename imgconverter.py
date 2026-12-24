@@ -5479,6 +5479,25 @@ def _clean_name(name: str) -> str:
     return f"_{name}" if _DEVICE_NAMES.match(name) else name
 
 
+MAX_NAME_LENGTH = 240  # file systems allow 255; the rest is room for "_12" and ".xmp"
+
+
+def _name_length(name: str) -> int:
+    """A name's length as the file system counts it: UTF-16 units on Windows, bytes elsewhere."""
+    return len(name.encode("utf-16-le")) // 2 if os.name == "nt" else len(os.fsencode(name))
+
+
+def _long_paths_work() -> bool:
+    """Whether a whole path may pass 259 characters. On Windows that's a system setting."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        return bool(ctypes.windll.ntdll.RtlAreLongPathsEnabled())
+    except (AttributeError, OSError):
+        return False
+
+
 def _path_from_template(
     opts: "ConvertOptions", src: Path, dest_dir: Path, size: tuple[int, int],
     fmt: str, ext: str, seq: int, page: str = "",
@@ -5502,8 +5521,22 @@ def _path_from_template(
         name = name[:-len(ending)]
     if re.search(r"\{seq(:[^}]*)?\}", opts.name_template):
         page = ""
-    name = _clean_name(f"{name}{page}{ext}")
+    if not name.strip(" ."):
+        # {rel_dir} alone, for a file right in the source folder.
+        notes.append("template: the name came out empty, so the source's name was used")
+        name = src.stem
     folders = [part if part == ".." else _clean_name(part) for part in folders]
+    tail = f"{page}{ext}"
+    room = MAX_NAME_LENGTH
+    if not _long_paths_work():
+        room = min(room, 259 - 4 - len(os.path.abspath(dest_dir.joinpath(*folders))) - 1)
+    room = max(room, _name_length(tail) + 8)
+    if _name_length(name + tail) > room:
+        name = name[:room]
+        while name and _name_length(name + tail) > room:
+            name = name[:-1]
+        notes.append("template: the name was too long for the file system and was shortened")
+    name = _clean_name(f"{name}{tail}")
     path = dest_dir.joinpath(*folders, name)
     if not path.resolve().is_relative_to(dest_dir.resolve()):
         notes.append("template: path escapes output dir, flattened")

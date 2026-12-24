@@ -192,6 +192,25 @@ def test_rel_dir_of_a_top_level_file(photo, tmp_workdir):
     assert not any("template" in note for note in result.warnings)
 
 
+def test_a_template_that_renders_empty_uses_the_source_name(photo, rgb_image, tmp_workdir):
+    """{rel_dir} alone is empty for a file at the top, which used to give ".png" and ".png_1"."""
+    out = tmp_workdir / "out"
+    first = named(photo, out, "{rel_dir}", base_dir=tmp_workdir)
+    assert first.dst == out / "Scan 2026.01.05.png"
+    assert any("template" in note and "empty" in note for note in first.warnings)
+    twin = tmp_workdir / "Scan 2026.01.05.tif"
+    rgb_image.save(twin)
+    assert named(twin, out, "{rel_dir}", base_dir=tmp_workdir).dst == out / "Scan 2026.01.05_1.png"
+
+
+def test_a_name_longer_than_the_file_system_allows_is_shortened(photo, tmp_workdir):
+    result = named(photo, tmp_workdir / "out", "{stem}-" + "long" * 80)
+    name = result.dst.name
+    assert name.startswith("Scan 2026.01.05-longlong") and name.endswith("long.png")
+    assert len(name) <= 240
+    assert any("template" in note and "shortened" in note for note in result.warnings)
+
+
 def test_prefix_and_suffix(photo, tmp_workdir):
     for number, backend in enumerate(("pillow", "vips")):
         if backend == "vips" and not imgconverter.HAS_VIPS:
