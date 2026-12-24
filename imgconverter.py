@@ -4326,6 +4326,8 @@ JXL_EXTS = {".jxl"}
 RAW_EXTS = {".cr2", ".cr3", ".nef", ".arw", ".dng", ".orf", ".rw2", ".raf"}
 SVG_EXTS = {".svg", ".svgz"}
 PDF_EXTS = {".pdf"}
+PSD_EXTS = {".psd"}
+FITS_EXTS = {".fits", ".fit", ".fts"}
 QOI_EXTS = {".qoi"}
 
 # Family name -> (extension set, availability flag)
@@ -4345,6 +4347,8 @@ FORMAT_FAMILIES = {
     "QOI":         (QOI_EXTS, True),
     "SVG":         (SVG_EXTS, HAS_RESVG),
     "PDF":         (PDF_EXTS, HAS_PDFIUM),
+    "PSD":         (PSD_EXTS, True),
+    "FITS":        (FITS_EXTS, True),
 }
 # What to install for a family whose package is missing.
 MISSING_DECODER_HINTS = {
@@ -4385,6 +4389,8 @@ TYPES_BY_EXTENSION = {
     **dict.fromkeys(GIF_EXTS, ("GIF",)),
     **dict.fromkeys(JXL_EXTS, ("JXL",)),
     **dict.fromkeys(QOI_EXTS, ("QOI",)),
+    **dict.fromkeys(PSD_EXTS, ("PSD",)),
+    **dict.fromkeys(FITS_EXTS, ("FITS",)),
     # Both are HEIF containers, and programs mix up the names.
     **dict.fromkeys(HEIC_EXTS, ("HEIF", "AVIF")),
     **dict.fromkeys(AVIF_EXTS, ("AVIF", "HEIF")),
@@ -4401,7 +4407,8 @@ CONTENT_SIGNATURES = (
     (4, b"ftypavi", "AVIF", ".avif"), (4, b"ftyphe", "HEIC", ".heic"),
     (4, b"ftypmif1", "HEIC", ".heic"), (4, b"ftypmsf1", "HEIC", ".heic"),
     (4, b"ftyp", "video", ""), (0, b"GIF8", "GIF", ".gif"), (0, b"%PDF", "PDF", ""),
-    (0, b"%!PS", "PostScript", ""), (0, b"\xc5\xd0\xd3\xc6", "EPS", ""), (0, b"8BPS", "Photoshop", ""),
+    (0, b"%!PS", "PostScript", ""), (0, b"\xc5\xd0\xd3\xc6", "EPS", ""), (0, b"8BPS", "Photoshop", ".psd"),
+    (0, b"SIMPLE  =", "FITS", ".fits"),
 )
 
 
@@ -4469,7 +4476,7 @@ def get_format_families() -> dict[str, tuple[set[str], bool]]:
 def get_supported_extensions() -> set[str]:
     """Return all input extensions we can currently decode."""
     exts = (JPEG_EXTS | PNG_EXTS | HEIC_EXTS | AVIF_EXTS | WEBP_EXTS | TIFF_EXTS | BMP_EXTS | JP2_EXTS
-            | ICO_EXTS | GIF_EXTS | QOI_EXTS)
+            | ICO_EXTS | GIF_EXTS | QOI_EXTS | PSD_EXTS | FITS_EXTS)
     if HAS_JXL:
         exts |= JXL_EXTS
     if HAS_RAWPY:
@@ -4485,7 +4492,7 @@ def get_supported_extensions() -> set[str]:
 def get_format_support_summary() -> str:
     """Human-readable list of supported format families."""
     families = ["JPEG", "PNG", "HEIC/HEIF", "AVIF", "WebP", "TIFF", "BMP", "JPEG 2000", "ICO/CUR", "GIF"]
-    families.append("QOI")
+    families += ["QOI", "PSD", "FITS"]
     if HAS_JXL:
         families.append("JPEG XL")
     if HAS_RAWPY:
@@ -6824,7 +6831,7 @@ def count_frames(src: Path) -> int:
     suffix = src.suffix.lower()
     # pillow-jxl reads JPEG XL animations as one frame, and decodes the whole
     # file to say so.
-    if suffix in RAW_EXTS or suffix in QOI_EXTS or suffix in JXL_EXTS:
+    if suffix in RAW_EXTS or suffix in QOI_EXTS or suffix in JXL_EXTS or suffix in PSD_EXTS:
         return 1
     if suffix in WEBP_EXTS and (frames := _webp_frame_count(src)):
         return frames
@@ -7195,6 +7202,37 @@ class _PdfPages(Image.Image):
         return self._page
 
 
+def _fits_card(src: Path, key: bytes) -> float | None:
+    """A number from a FITS file's primary header, or None."""
+    with open(src, "rb") as fp:
+        while block := fp.read(2880):
+            for at in range(0, len(block) - 79, 80):
+                card = block[at:at + 80]
+                name = card[:8].rstrip()
+                if name == b"END":
+                    return None
+                if name == key and card[8:10] == b"= ":
+                    try:
+                        return float(card[10:].split(b"/")[0])
+                    except ValueError:
+                        return None
+    return None
+
+
+def _fits_values(img: Image.Image, src: Path) -> Image.Image:
+    """Give 16-bit FITS pixels their real values. Pillow reads the signed numbers as unsigned.
+
+    With BZERO = 32768 (how cameras store 0 to 65535) the result is unsigned
+    16-bit; otherwise the numbers are signed and come back as 32-bit gray.
+    """
+    import numpy as np
+
+    stored = np.asarray(img).astype(np.uint16).view(np.int16).astype(np.int32)
+    if _fits_card(src, b"BZERO") == 32768:
+        return Image.fromarray((stored + 32768).astype(np.uint16))
+    return Image.fromarray(stored)
+
+
 def _decode_picture_pixels(src: str, policy: "DecodeResourcePolicy"):
     """Decode a one-frame picture. Returns ``(None, b"")`` for animations."""
     started_at = time.perf_counter()
@@ -7277,6 +7315,10 @@ def _open_image(
             # Image.open() is lazy; load() makes the policy cover the actual
             # decompression rather than only the container header.
             _enforce_decode_resource_policy(img, policy, started_at=started_at, load=True)
+            if img.format == "FITS" and img.mode == "I;16":
+                stored, img = img, _fits_values(img, src)
+                stored.close()
+                img.format = "FITS"
 
         # Extract metadata from Pillow's info dict
         if exif := _exif_from_image(img):
@@ -11150,6 +11192,15 @@ def build_format_capability_matrix() -> list[dict[str, object]]:
             entry["metadata"] = "limited (no EXIF/XMP)"
         elif name == "GIF":
             entry["metadata"] = "limited (comment and XMP only)"
+        elif name == "PSD":
+            entry["metadata"] = "limited (the flattened image and its ICC profile; layers are left out)"
+        elif name in ("FITS", "SVG", "PDF"):
+            entry["metadata"] = "none (nothing in these maps to EXIF or XMP)"
+            if name in MISSING_DECODER_HINTS and not available:
+                entry["support"] = "unavailable"
+                entry["install_hint"] = MISSING_DECODER_HINTS[name]
+            elif name in MISSING_DECODER_HINTS:
+                entry["support"] = "optional"
         elif name == "JPEG 2000":
             entry["output"] = _htj2k_codec() is not None
             entry["metadata"] = ("limited (ICC only, no EXIF via Pillow); "
@@ -17853,6 +17904,9 @@ class MainWindow(QMainWindow):
                     ext_counts["ICO"] = ext_counts.get("ICO", 0) + 1
                 elif s in GIF_EXTS:
                     ext_counts["GIF"] = ext_counts.get("GIF", 0) + 1
+                else:
+                    kind = s.lstrip(".").upper()
+                    ext_counts[kind] = ext_counts.get(kind, 0) + 1
             breakdown = ", ".join(f"{v} {k}" for k, v in sorted(ext_counts.items(), key=lambda x: -x[1]))
             self._log(f"Breakdown: {breakdown}")
             self.progress_bar.setFormat(self.tr("Ready to convert"))

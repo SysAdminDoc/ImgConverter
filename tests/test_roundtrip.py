@@ -2,6 +2,7 @@
 import pytest
 
 from imgconverter import convert_file, HAS_JXL
+from imgconverter import ConvertOptions as imgconverter_options
 
 
 OUTPUT_FORMATS_BASE = ["jpeg", "png", "webp", "avif", "tiff"]
@@ -345,3 +346,42 @@ def test_a_scan_names_the_add_on_a_left_out_file_needs(tmp_workdir, monkeypatch)
     assert [path.name for path in scan.files] == ["a.png"]
     assert scan.missing == {"PDF (pip install pypdfium2)": 1}
     assert "pip install pypdfium2" in imgconverter._missing_note(scan.missing)
+
+
+def test_a_photoshop_file_converts_as_its_flattened_image(tmp_workdir):
+    import struct
+    from PIL import Image
+    psd = tmp_workdir / "layout.psd"
+    planes = bytes([255, 0, 0, 255]) + bytes([0, 255, 0, 0]) + bytes([0, 0, 255, 0])  # R, G and B planes
+    psd.write_bytes(
+        b"8BPS" + struct.pack(">H6xHIIHH", 1, 3, 2, 2, 8, 3)  # version, channels, height, width, depth, RGB
+        + struct.pack(">III", 0, 0, 0)  # no color table, resources or layers
+        + struct.pack(">H", 0) + planes)  # raw pixel data
+    result = convert_file(psd, tmp_workdir / "out", opts=imgconverter_options(fmt="png"))
+    assert result.success, result.error
+    with Image.open(result.dst) as image:
+        assert image.size == (2, 2)
+        assert [image.getpixel(xy) for xy in ((0, 0), (1, 0), (0, 1), (1, 1))] == [
+            (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 0, 0)]
+
+
+def test_unsigned_16_bit_fits_keeps_its_values(tmp_workdir):
+    import struct
+    from PIL import Image
+
+    def cards(*lines):
+        header = b"".join(line.ljust(80).encode("ascii") for line in (*lines, "END"))
+        return header.ljust(-(-len(header) // 2880) * 2880)
+
+    values = [0, 1000, 40000, 65535]  # 2 by 2, bottom row first as FITS stores it
+    fits = tmp_workdir / "m42.fits"
+    data = struct.pack(">4h", *(value - 32768 for value in values))
+    fits.write_bytes(cards("SIMPLE  =                    T", "BITPIX  =                   16",
+                           "NAXIS   =                    2", "NAXIS1  =                    2",
+                           "NAXIS2  =                    2", "BZERO   =                32768",
+                           "BSCALE  =                    1") + data.ljust(2880, b"\0"))
+    result = convert_file(fits, tmp_workdir / "out", opts=imgconverter_options(fmt="png"))
+    assert result.success, result.error
+    with Image.open(result.dst) as image:
+        assert image.mode in ("I;16", "I")
+        assert [image.getpixel(xy) for xy in ((0, 1), (1, 1), (0, 0), (1, 0))] == values

@@ -51,6 +51,8 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | JPEG XL | `.jxl` | pillow-jxl-plugin | Optional |
 | Camera RAW | `.cr2` `.cr3` `.nef` `.arw` `.dng` `.orf` `.rw2` `.raf` | rawpy/libraw | Optional |
 | QOI | `.qoi` | Pillow | Required |
+| Photoshop | `.psd` (the flattened image Photoshop saved, without layers) | Pillow | Required |
+| FITS | `.fits` `.fit` `.fts` (stretched from darkest to brightest value) | Pillow | Required |
 | SVG | `.svg` `.svgz` | resvg-py | Optional |
 | PDF | `.pdf` (each page becomes its own picture, `<name>-p<n>`) | pypdfium2 | Optional |
 
