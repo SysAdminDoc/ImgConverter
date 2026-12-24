@@ -1,4 +1,9 @@
 """Smoke-test: every supported output format produces a valid file with matching dimensions."""
+import os
+import struct
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
 from imgconverter import convert_file, HAS_JXL
@@ -101,6 +106,184 @@ def test_raw_input_roundtrips_through_the_rawpy_decoder(tmp_workdir, monkeypatch
     assert calls["closed"] is True
     with Image.open(result.dst) as output:
         assert output.size == (8, 6)
+
+
+def _tiff_directory(entries, at):
+    """One big-endian TIFF directory placed at ``at``; entries are (tag, type, count, bytes)."""
+    data_at = at + 2 + 12 * len(entries) + 4
+    body, data = b"", b""
+    for tag, kind, count, payload in sorted(entries):
+        if len(payload) <= 4:
+            body += struct.pack(">HHI", tag, kind, count) + payload.ljust(4, b"\0")
+        else:
+            body += struct.pack(">HHII", tag, kind, count, data_at + len(data))
+            data += payload + b"\0" * (len(payload) % 2)
+    return struct.pack(">H", len(entries)) + body + b"\0\0\0\0" + data
+
+
+def _gain_table(gains, spacing=(1.0, 1.0), origin=(0.0, 0.0), weights=(0, 0, 0, 0, 1)):
+    """A ProfileGainTableMap: rows x columns x brightness steps of gains."""
+    import numpy as np
+    gains = np.asarray(gains, dtype=">f4")
+    rows, cols, steps = gains.shape
+    return struct.pack(">IIddddI5f", rows, cols, *spacing, *origin, steps, *weights) + gains.tobytes()
+
+
+def _write_proraw_dng(path, curve=None, exposure=None, table=None, table_in_ifd0=False):
+    """A pixel-less DNG holding the tags ProRAW renders with, laid out like an iPhone's."""
+    ifd0 = [(254, 4, 1, struct.pack(">I", 1))]
+    if curve is not None:
+        flat = [value for point in curve for value in point]
+        ifd0.append((50940, 11, len(flat), struct.pack(f">{len(flat)}f", *flat)))
+    if exposure is not None:
+        ifd0.append((50730, 10, 1, struct.pack(">ii", *exposure)))
+    raw_ifd = [(254, 4, 1, struct.pack(">I", 0))]
+    if table is not None:
+        (ifd0 if table_in_ifd0 else raw_ifd).append((52525, 7, len(table), table))
+    sub_at = 8 + len(_tiff_directory(ifd0 + [(330, 4, 1, b"\0" * 4)], 8))
+    first = _tiff_directory(ifd0 + [(330, 4, 1, struct.pack(">I", sub_at))], 8)
+    path.write_bytes(b"MM\0*" + struct.pack(">I", 8) + first + _tiff_directory(raw_ifd, sub_at))
+    return path
+
+
+def test_a_proraw_dng_gives_its_tone_curve_exposure_and_gain_table(tmp_workdir):
+    import numpy as np
+    import imgconverter
+
+    gains = np.arange(24, dtype=np.float32).reshape(2, 3, 4) / 8
+    src = _write_proraw_dng(tmp_workdir / "IMG_0001.DNG", curve=[(0, 0), (0.5, 0.25), (1, 1)],
+                            exposure=(-3, 10), table=_gain_table(gains, (0.5, 0.25), (0.25, 0.125)))
+
+    rendering = imgconverter._proraw_rendering(src)
+
+    assert rendering is not None
+    assert rendering["exposure"] == pytest.approx(-0.3)
+    assert rendering["curve"][0].tolist() == [0, 0.5, 1]
+    assert rendering["curve"][1].tolist() == [0, 0.25, 1]
+    assert rendering["gains"].tolist() == gains.tolist()
+    assert rendering["spacing"] == (0.5, 0.25)
+    assert rendering["origin"] == (0.25, 0.125)
+    assert rendering["weights"].tolist() == [0, 0, 0, 0, 1]
+    moved = _write_proraw_dng(tmp_workdir / "IMG_0002.DNG", curve=[(0, 0), (1, 1)],
+                              table=_gain_table(gains), table_in_ifd0=True)
+    assert imgconverter._proraw_rendering(moved)["exposure"] == 0
+
+
+def test_a_raw_file_without_both_proraw_tags_is_not_rendered_as_proraw(tmp_workdir):
+    import numpy as np
+    import imgconverter
+
+    curve = [(0, 0), (0.5, 0.25), (1, 1)]
+    table = _gain_table(np.ones((2, 2, 3)))
+    unread = {
+        "no_table.dng": dict(curve=curve, exposure=(1, 2)),
+        "no_curve.dng": dict(exposure=(1, 2), table=table),
+        "short_table.dng": dict(curve=curve, table=table[:-4]),
+        "empty_table.dng": dict(curve=curve, table=_gain_table(np.ones((0, 2, 3)))),
+        "backwards_curve.dng": dict(curve=[(0, 0), (1, 1), (0.5, 0.25)], table=table),
+    }
+    for name, tags in unread.items():
+        assert imgconverter._proraw_rendering(_write_proraw_dng(tmp_workdir / name, **tags)) is None, name
+    for name, data in {"cr2.cr2": b"II*\0\x10\0\0\0CR\x02\0", "junk.dng": b"synthetic raw payload",
+                       "empty.dng": b""}.items():
+        (tmp_workdir / name).write_bytes(data)
+        assert imgconverter._proraw_rendering(tmp_workdir / name) is None, name
+
+
+def test_a_gain_table_scales_each_pixel_by_its_place_and_brightness():
+    import numpy as np
+    import imgconverter
+
+    # Two columns sit on the two table columns. The left one's gain rises
+    # from 1 to 3 with the brightest channel; the right one's is always 2.
+    rendering = {
+        "gains": np.array([[[1, 3], [2, 2]]], dtype=np.float32),
+        "spacing": (1.0, 0.5), "origin": (0.0, 0.25),
+        "weights": np.array([0, 0, 0, 0, 1], dtype=np.float32),
+    }
+    pixels = np.array([[[0.5, 0.25, 0.1], [0.5, 0.5, 0.5]]], dtype=np.float32)
+
+    gains = imgconverter._proraw_gains(pixels, rendering, 0, 1)
+
+    assert gains.shape == (1, 2)
+    assert gains[0].tolist() == pytest.approx([2.0, 2.0])
+    rendering["weights"] = np.array([1, 0, 0, 0, 0], dtype=np.float32)
+    pixels[0, 0, 0] = 0.25
+    assert imgconverter._proraw_gains(pixels, rendering, 0, 1)[0].tolist() == pytest.approx([1.5, 2.0])
+
+
+def test_a_proraw_file_is_rendered_with_its_own_curve_gain_table_and_exposure(tmp_workdir, monkeypatch):
+    import numpy as np
+    import imgconverter
+    from PIL import Image
+
+    source = _write_proraw_dng(tmp_workdir / "IMG_0001.DNG", curve=[(0, 0), (0.5, 0.25), (1, 1)],
+                               exposure=(1, 1), table=_gain_table(np.full((1, 1, 2), 1.0)))
+    linear = np.full((6, 8, 3), 16384, dtype=np.uint16)
+    linear[0, 0] = 32768
+    calls = {}
+
+    class FakeRaw:
+        sizes = SimpleNamespace(width=8, height=6, flip=6)
+
+        def postprocess(self, **kwargs):
+            calls["postprocess"] = kwargs
+            return linear
+
+        def close(self):
+            calls["closed"] = True
+
+    class FakeRawPy:
+        ColorSpace = SimpleNamespace(ProPhoto="prophoto")
+
+        @staticmethod
+        def imread(path):
+            return FakeRaw()
+
+    monkeypatch.setattr(imgconverter, "HAS_RAWPY", True)
+    monkeypatch.setattr(imgconverter, "rawpy", FakeRawPy)
+    monkeypatch.setattr(imgconverter, "ISOLATE_DECODERS", False)
+    result = convert_file(source, tmp_workdir / "out", fmt="png")
+
+    assert result.success, result.error
+    assert calls["postprocess"] == {"use_camera_wb": True, "output_bps": 16, "gamma": (1, 1),
+                                    "no_auto_bright": True, "user_flip": 0, "output_color": "prophoto"}
+    assert calls["closed"] is True
+    with Image.open(result.dst) as output:
+        # Turned a quarter clockwise, as LibRaw would have: the stored
+        # top-left corner is now top right.
+        assert output.size == (6, 8)
+        # 0.25 linear, +1 EV, through the curve to 0.25, sRGB-encoded.
+        assert all(abs(value - 137) <= 1 for value in output.getpixel((0, 0)))
+        # 0.5 linear, +1 EV, is white.
+        assert output.getpixel((5, 0)) == (255, 255, 255)
+
+
+@pytest.mark.skipif(not os.environ.get("IMGCONVERTER_PRORAW_SAMPLE"),
+                    reason="set IMGCONVERTER_PRORAW_SAMPLE to a ProRAW DNG, e.g. raw.pixls.us "
+                           "Apple/iPhone 12 Pro/IMG_1361.DNG")
+def test_the_proraw_sample_comes_closer_to_apples_own_rendering():
+    import numpy as np
+    import imgconverter
+    from PIL import Image
+    rawpy = pytest.importorskip("rawpy")
+    pytest.importorskip("ssimulacra2")
+
+    sample = Path(os.environ["IMGCONVERTER_PRORAW_SAMPLE"])
+    with rawpy.imread(str(sample)) as raw:
+        thumb = raw.extract_thumb()
+        flip = raw.sizes.flip
+        before = Image.fromarray(raw.postprocess(use_camera_wb=True, output_bps=8, gamma=(2.4, 12.92)))
+    assert thumb.format == rawpy.ThumbFormat.JPEG
+    import io
+    with Image.open(io.BytesIO(thumb.data)) as preview:
+        apple = Image.fromarray(imgconverter._libraw_flip(np.asarray(preview.convert("RGB")), flip))
+    header, data = imgconverter._decode_raw_pixels(str(sample), imgconverter.DecodeResourcePolicy())
+    after = Image.frombytes(header[0], header[1], data)
+
+    size = (apple.width // 4, apple.height // 4)
+    apple, before, after = (image.resize(size, Image.BOX) for image in (apple, before, after))
+    assert imgconverter._ssimulacra2_score(apple, after) > 45 > imgconverter._ssimulacra2_score(apple, before)
 
 
 @pytest.mark.skipif(not HAS_JXL, reason="pillow-jxl-plugin missing")

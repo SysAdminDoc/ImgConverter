@@ -7121,6 +7121,159 @@ def _decode_isolated(func, src: str, policy: "DecodeResourcePolicy"):
     return _run_in_decoder_helper(func, (src, policy), limit, seconds, Path(src).name)
 
 
+# DNG tags an Apple ProRAW file is rendered with. LibRaw reads none of the last three.
+DNG_SUBIFDS, DNG_NEW_SUBFILE_TYPE = 330, 254
+DNG_BASELINE_EXPOSURE, DNG_BASELINE_EXPOSURE_OFFSET = 50730, 51109
+DNG_PROFILE_TONE_CURVE, DNG_PROFILE_GAIN_TABLE_MAP = 50940, 52525
+# Linear ProPhoto RGB (D50) to linear sRGB (D65), Bradford-adapted.
+PROPHOTO_TO_SRGB = (
+    (2.0341926, -0.7274198, -0.3067728),
+    (-0.2288016, 1.2317387, -0.0029371),
+    (-0.0085516, -0.1532646, 1.1618162),
+)
+
+
+def _proraw_gain_table(blob) -> dict | None:
+    """Parse a DNG ProfileGainTableMap, or None if it isn't one this code can use."""
+    import numpy as np
+    if not isinstance(blob, bytes) or len(blob) < 64:
+        return None
+    # Read big-endian, as iPhones write it. Read in the wrong order, the
+    # counts come out huge and fail the size check, so the file develops as before.
+    rows, cols, spacing_v, spacing_h, origin_v, origin_h, steps = struct.unpack_from(">IIddddI", blob)
+    weights = np.array(struct.unpack_from(">5f", blob, 44), dtype=np.float32)
+    numbers = (spacing_v, spacing_h, origin_v, origin_h, *weights.tolist())
+    if (not rows or not cols or not steps or len(blob) != 64 + 4 * rows * cols * steps
+            or not all(math.isfinite(n) for n in numbers) or spacing_v <= 0 or spacing_h <= 0):
+        return None
+    gains = np.frombuffer(blob, dtype=">f4", offset=64).astype(np.float32).reshape(rows, cols, steps)
+    if not np.isfinite(gains).all():
+        return None
+    return {"gains": gains, "spacing": (spacing_v, spacing_h), "origin": (origin_v, origin_h),
+            "weights": weights}
+
+
+def _proraw_rendering(src) -> dict | None:
+    """Read the rendering a ProRAW DNG carries: exposure, a gain table and a tone curve.
+
+    Returns None unless the file has both a tone curve and a gain table this
+    code can read, so every other RAW file develops as before.
+    """
+    import numpy as np
+    try:
+        with open(src, "rb") as fp:
+            head = fp.read(16)
+            if head[:4] not in (b"II*\0", b"MM\0*"):
+                return None
+            first = TiffImagePlugin.ImageFileDirectory_v2(head[:8])
+            fp.seek(first.next)
+            first.load(fp)
+            curve = first.get(DNG_PROFILE_TONE_CURVE)
+            table = _proraw_gain_table(first.get(DNG_PROFILE_GAIN_TABLE_MAP))
+            subs = first.get(DNG_SUBIFDS) or ()
+            for offset in (subs,) if isinstance(subs, int) else tuple(subs)[:8]:
+                if table is not None:
+                    break
+                sub = TiffImagePlugin.ImageFileDirectory_v2(head[:8])
+                fp.seek(offset)
+                sub.load(fp)
+                if sub.get(DNG_NEW_SUBFILE_TYPE, 0) == 0:
+                    table = _proraw_gain_table(sub.get(DNG_PROFILE_GAIN_TABLE_MAP))
+            exposure = sum(float(first.get(tag, 0) or 0)
+                           for tag in (DNG_BASELINE_EXPOSURE, DNG_BASELINE_EXPOSURE_OFFSET))
+    except Exception:  # Pillow's TIFF reader raises all sorts on a broken file
+        return None
+    if table is None or not isinstance(curve, tuple) or len(curve) < 4 or len(curve) % 2:
+        return None
+    points = np.array(curve, dtype=np.float64).reshape(-1, 2)
+    if not np.isfinite(points).all() or (np.diff(points[:, 0]) <= 0).any() or not math.isfinite(exposure):
+        return None
+    table["curve"] = (points[:, 0], points[:, 1])
+    table["exposure"] = exposure
+    return table
+
+
+def _proraw_gains(pixels, rendering: dict, first_row: int, height: int):
+    """Per-pixel gains from a ProfileGainTableMap for a strip of linear RGB pixels.
+
+    The table is a grid over the image, each point holding gains for steps
+    of a brightness that its weights mix from red, green, blue, the smallest
+    and the largest channel. Gains blend between grid points and steps.
+    """
+    import numpy as np
+    gains, weights = rendering["gains"], rendering["weights"]
+    grid_rows, grid_cols, steps = gains.shape
+    red, green, blue = pixels[..., 0], pixels[..., 1], pixels[..., 2]
+    level = red * weights[0] + green * weights[1] + blue * weights[2]
+    if weights[3]:
+        level += np.minimum(np.minimum(red, green), blue) * weights[3]
+    if weights[4]:
+        level += np.maximum(np.maximum(red, green), blue) * weights[4]
+    level = np.clip(level, 0, 1) * np.float32(steps - 1)
+    low = np.minimum(level.astype(np.int32), max(steps - 2, 0))
+    high, part = np.minimum(low + 1, steps - 1), level - low.astype(np.float32)
+
+    def grid(count, first, total, origin, spacing, points):
+        at = np.clip(((np.arange(first, first + count) + 0.5) / total - origin) / spacing, 0, points - 1)
+        start = np.minimum(at.astype(np.intp), max(points - 2, 0))
+        return start, np.minimum(start + 1, points - 1), (at - start).astype(np.float32)
+
+    rows, cols = level.shape
+    top, bottom, down = grid(rows, first_row, height, rendering["origin"][0],
+                             rendering["spacing"][0], grid_rows)
+    left, right, across = grid(cols, 0, cols, rendering["origin"][1],
+                               rendering["spacing"][1], grid_cols)
+    # Blend the grid's rows for each pixel row first: a small table, so the
+    # per-pixel work is four lookups into it.
+    by_row = (gains[top] * (1 - down)[:, None, None] + gains[bottom] * down[:, None, None]).ravel()
+    row_at = (np.arange(rows, dtype=np.intp) * (grid_cols * steps))[:, None]
+    out = np.zeros(level.shape, dtype=np.float32)
+    for col, col_weight in ((left, 1 - across), (right, across)):
+        at = row_at + (col * steps)[None, :]
+        out += (by_row[at + low] * (1 - part) + by_row[at + high] * part) * col_weight[None, :]
+    return out
+
+
+def _libraw_flip(pixels, flip: int):
+    """Turn pixels the way LibRaw's ``flip`` value says, as ``postprocess`` does by default."""
+    import numpy as np
+    if flip & 2:
+        pixels = pixels[::-1]
+    if flip & 1:
+        pixels = pixels[:, ::-1]
+    if flip & 4:
+        pixels = pixels.swapaxes(0, 1)
+    return np.ascontiguousarray(pixels)
+
+
+def _render_proraw(linear, rendering: dict, flip: int):
+    """Render 16-bit linear ProPhoto pixels as the DNG asks, to 8-bit sRGB.
+
+    Baseline exposure, then the gain table, then the tone curve, the order
+    Apple's own preview matches. Strips keep the float copies small.
+    """
+    import numpy as np
+    height = linear.shape[0]
+    out = np.empty(linear.shape[:2] + (3,), dtype=np.uint8)
+    scale = np.float32(2.0 ** rendering["exposure"] / 65535)
+    to_srgb = np.array(PROPHOTO_TO_SRGB, dtype=np.float32).T
+    # The curve and sRGB's own curve as 16-bit tables: a lookup is several
+    # times faster than working them out per value, and finer than 8-bit output.
+    steps = np.linspace(0, 1, 65536)
+    curve = np.interp(steps, *rendering["curve"]).astype(np.float32)
+    encode = np.where(steps <= 0.0031308, 12.92 * steps, 1.055 * np.power(steps, 1 / 2.4) - 0.055)
+    encode = np.rint(encode * 255).astype(np.uint8)
+
+    def index(values):
+        return (np.clip(values, 0, 1) * 65535 + 0.5).astype(np.uint16)
+
+    for first in range(0, height, 256):
+        pixels = linear[first:first + 256, :, :3].astype(np.float32) * scale
+        pixels *= _proraw_gains(pixels, rendering, first, height)[..., None]
+        out[first:first + 256] = encode[index(curve[index(pixels)] @ to_srgb)]
+    return _libraw_flip(out, flip)
+
+
 def _decode_raw_pixels(src: str, policy: "DecodeResourcePolicy"):
     """Develop a RAW file. Returns ``(header, pixel bytes)``."""
     started_at = time.perf_counter()
@@ -7140,9 +7293,22 @@ def _decode_raw_pixels(src: str, policy: "DecodeResourcePolicy"):
             _check_decode_resource_budget(
                 (int(width), int(height)), "RGB", 1, policy, started_at,
             )
-        # rawpy's default curve is BT.709's. Everything after this treats
-        # the pixels as sRGB, so they need its curve.
-        rgb = raw.postprocess(use_camera_wb=True, output_bps=8, gamma=(2.4, 12.92))
+        rendering = _proraw_rendering(src)
+        if rendering is None:
+            # rawpy's default curve is BT.709's. Everything after this treats
+            # the pixels as sRGB, so they need its curve.
+            rgb = raw.postprocess(use_camera_wb=True, output_bps=8, gamma=(2.4, 12.92))
+        else:
+            # Apple ProRAW: LibRaw ignores its gain table and tone curve, and
+            # without them the photo is flat and too dark in the shadows.
+            linear = raw.postprocess(
+                use_camera_wb=True, output_bps=16, gamma=(1, 1), no_auto_bright=True,
+                user_flip=0, output_color=rawpy.ColorSpace.ProPhoto,
+            )
+            flip = int(getattr(sizes, "flip", 0) or 0)
+            raw.close()
+            raw = None
+            rgb = _render_proraw(linear, rendering, flip)
     finally:
         if raw is not None:
             raw.close()
