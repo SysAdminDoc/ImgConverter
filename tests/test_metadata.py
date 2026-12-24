@@ -787,7 +787,7 @@ def test_xmp_in_a_jpeg_xl_source_is_read_without_exiftool(tmp_path, monkeypatch)
         assert "xmp" not in out.info
 
 
-FAKE_EXIFTOOL = r'''
+STUCK_EXIFTOOL = r'''
 import os
 import sys
 import time
@@ -834,7 +834,7 @@ def _process_alive(pid: int) -> bool:
 
 def test_a_stuck_exiftool_behind_a_wrapper_ends_on_time(tmp_path, monkeypatch):
     fake = tmp_path / "fake_exiftool.py"
-    fake.write_text(FAKE_EXIFTOOL, encoding="utf-8")
+    fake.write_text(STUCK_EXIFTOOL, encoding="utf-8")
     pid_file = tmp_path / "pid"
     monkeypatch.setenv("FAKE_EXIFTOOL_PID", str(pid_file))
     if os.name == "nt":
