@@ -629,3 +629,33 @@ def test_clearing_history_and_removing_a_profile_happen_at_once_with_undo(window
     assert [p["source"] for p in imgconverter._load_watch_profiles()] == [str(tmp_path / "b")]
     window._notices["watch"].action_btn.click()
     assert [p["source"] for p in imgconverter._load_watch_profiles()] == [str(tmp_path / n) for n in "ab"]
+
+
+def test_every_control_has_a_name_and_high_contrast_uses_system_colors(window, monkeypatch):
+    from PyQt6.QtWidgets import QAbstractButton, QApplication, QLabel, QWidget
+
+    unnamed = []
+    for widget in window.findChildren(QWidget):
+        kind = widget.metaObject().className()
+        if widget.focusPolicy() == Qt.FocusPolicy.NoFocus or isinstance(widget, QLabel):
+            continue
+        if kind in ("QComboBoxListView", "QScrollBar", "QSplitterHandle", "QHeaderView", "QTabBar") \
+                or widget.objectName().startswith("qt_"):
+            continue  # parts of a named control
+        if widget.accessibleName() or isinstance(widget, QAbstractButton) and widget.text().strip():
+            continue
+        unnamed.append(f"{kind} {widget.objectName()}")
+    assert unnamed == []
+
+    app = QApplication.instance()
+    monkeypatch.setattr(imgconverter, "_high_contrast", lambda _app: True)
+    imgconverter._apply_app_theme(app)
+    assert app.styleSheet() == ""
+    window_color = app.palette().color(app.palette().ColorRole.Window).name()
+    assert window_color == app.style().standardPalette().color(app.palette().ColorRole.Window).name()
+    assert window_color != imgconverter.CAT["base"]
+    monkeypatch.setattr(imgconverter, "_high_contrast", lambda _app: False)
+    imgconverter._apply_app_theme(app)
+    assert app.palette().color(app.palette().ColorRole.Window).name() == imgconverter.CAT["base"]
+    assert app.styleSheet()
+    app.setStyleSheet("")

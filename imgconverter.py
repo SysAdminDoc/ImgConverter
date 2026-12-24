@@ -9236,6 +9236,55 @@ def _save_crash_log(details: str) -> Path | None:
     return path
 
 
+def _high_contrast(app) -> bool:
+    """True when Windows (or the desktop) asks for high contrast colors."""
+    hints = getattr(app.styleHints(), "accessibility", None)
+    return hints is not None and hints().contrastPreference() == Qt.ContrastPreference.HighContrast
+
+
+_SYSTEM_STYLE: list[str] = []
+
+
+def _apply_app_theme(app) -> None:
+    """The dark theme, or the system's own colors under high contrast."""
+    if not _SYSTEM_STYLE:
+        _SYSTEM_STYLE.append(app.style().name())
+    if _high_contrast(app):
+        app.setStyleSheet("")
+        app.setStyle(_SYSTEM_STYLE[0])
+        app.setPalette(app.style().standardPalette())
+        return
+    app.setStyle("Fusion")
+    app.setStyleSheet(_style_with_check_mark())
+
+    # Dark palette fallback
+    palette = QPalette()
+    palette.setColor(QPalette.ColorRole.Window, QColor(CAT["base"]))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor(CAT["text"]))
+    palette.setColor(QPalette.ColorRole.Base, QColor(CAT["crust"]))
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor(CAT["surface0"]))
+    palette.setColor(QPalette.ColorRole.Text, QColor(CAT["text"]))
+    palette.setColor(QPalette.ColorRole.Button, QColor(CAT["surface0"]))
+    palette.setColor(QPalette.ColorRole.ButtonText, QColor(CAT["text"]))
+    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(CAT["overlay2"]))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(CAT["surface0"]))
+    palette.setColor(QPalette.ColorRole.ToolTipText, QColor(CAT["text"]))
+    palette.setColor(QPalette.ColorRole.Highlight, QColor(CAT["blue"]))
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor(CAT["crust"]))
+    for role in (
+        QPalette.ColorRole.WindowText,
+        QPalette.ColorRole.Text,
+        QPalette.ColorRole.ButtonText,
+    ):
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(CAT["overlay2"]))
+    palette.setColor(
+        QPalette.ColorGroup.Disabled,
+        QPalette.ColorRole.Highlight,
+        QColor(CAT["surface2"]),
+    )
+    app.setPalette(palette)
+
+
 def _style_with_check_mark() -> str:
     """The stylesheet, with a check mark. A checkbox with a styled outline loses Qt's own."""
     from PyQt6.QtCore import QPointF
@@ -12607,6 +12656,7 @@ class MainWindow(QMainWindow):
         page_layout.addWidget(header)
 
         scroll = QScrollArea()
+        scroll.setAccessibleName(title)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -12781,6 +12831,12 @@ class MainWindow(QMainWindow):
         self.history_surface_filter.addItem(self.tr("Watch folder"), "watch")
         self.history_time_filter = QComboBox()
         self.history_time_filter.addItem(self.tr("All time"), "all")
+        for combo, name in (
+            (self.history_result_filter, self.tr("Filter history by result")),
+            (self.history_surface_filter, self.tr("Filter history by where it ran")),
+            (self.history_time_filter, self.tr("Filter history by time")),
+        ):
+            combo.setAccessibleName(name)
         filters.addWidget(self.history_result_filter)
         filters.addWidget(self.history_surface_filter)
         filters.addStretch(1)
@@ -13099,7 +13155,9 @@ class MainWindow(QMainWindow):
         self.watch_search_edit = QLineEdit()
         self.watch_search_edit.setPlaceholderText(self.tr("Search profiles"))
         self.watch_search_edit.setClearButtonEnabled(True)
+        self.watch_search_edit.setAccessibleName(self.tr("Search watch profiles"))
         self.watch_status_filter = QComboBox()
+        self.watch_status_filter.setAccessibleName(self.tr("Filter watch profiles by status"))
         self.watch_status_filter.addItem(self.tr("All statuses"), "all")
         self.watch_status_filter.addItem(self.tr("Ready"), "ready")
         self.watch_status_filter.addItem(self.tr("Needs attention"), "error")
@@ -13190,6 +13248,7 @@ class MainWindow(QMainWindow):
         activity_layout.setSpacing(8)
         activity_layout.addWidget(self._make_card_header(self.tr("Recent automation activity")))
         self.watch_activity_table = QTableWidget(0, 3)
+        self.watch_activity_table.setAccessibleName(self.tr("Recent automation activity"))
         self.watch_activity_table.setHorizontalHeaderLabels([
             self.tr("Status"), self.tr("Profile"), self.tr("Last run"),
         ])
@@ -13395,12 +13454,14 @@ class MainWindow(QMainWindow):
         ))
         filter_row = QHBoxLayout()
         self.plugins_status_filter = QComboBox()
+        self.plugins_status_filter.setAccessibleName(self.tr("Filter plugins by status"))
         self.plugins_status_filter.addItem(self.tr("All statuses"), "all")
         self.plugins_status_filter.addItem(self.tr("Trusted"), "trusted")
         self.plugins_status_filter.addItem(self.tr("Needs review"), "review")
         self.plugins_status_filter.addItem(self.tr("Blocked"), "blocked")
         self.plugins_search_edit = QLineEdit()
         self.plugins_search_edit.setPlaceholderText(self.tr("Search plugins"))
+        self.plugins_search_edit.setAccessibleName(self.tr("Search plugins"))
         self.plugins_search_edit.setClearButtonEnabled(True)
         filter_row.addWidget(self.plugins_status_filter)
         filter_row.addWidget(self.plugins_search_edit, 1)
@@ -13814,6 +13875,7 @@ class MainWindow(QMainWindow):
         preset_label = QLabel(self.tr("Default preset"))
         preset_label.setObjectName("fieldLabel")
         self.tools_shell_preset = QComboBox()
+        self.tools_shell_preset.setAccessibleName(self.tr("Default preset for the right-click command"))
         self.tools_shell_preset.addItem(self.tr("(none)"), None)
         for preset_name in sorted(list_presets().keys()):
             self.tools_shell_preset.addItem(preset_name, preset_name)
@@ -13845,6 +13907,7 @@ class MainWindow(QMainWindow):
         language_label = QLabel(self.tr("Language"))
         language_label.setObjectName("fieldLabel")
         self.tools_locale_combo = QComboBox()
+        self.tools_locale_combo.setAccessibleName(self.tr("Application language"))
         locale_preference = _gui_locale_preference()
         locale_index = 0
         for index, (code, _name) in enumerate(GUI_LOCALE_OPTIONS):
@@ -14028,6 +14091,7 @@ class MainWindow(QMainWindow):
 
         # ── Scroll area for controls ──
         scroll = QScrollArea()
+        scroll.setAccessibleName(self.tr("Conversion settings"))
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -21280,35 +21344,10 @@ def main():
     branding_icon = _create_app_icon()
 
     app.setWindowIcon(branding_icon)
-    app.setStyle("Fusion")
-    app.setStyleSheet(_style_with_check_mark())
-
-    # Dark palette fallback
-    palette = QPalette()
-    palette.setColor(QPalette.ColorRole.Window, QColor(CAT["base"]))
-    palette.setColor(QPalette.ColorRole.WindowText, QColor(CAT["text"]))
-    palette.setColor(QPalette.ColorRole.Base, QColor(CAT["crust"]))
-    palette.setColor(QPalette.ColorRole.AlternateBase, QColor(CAT["surface0"]))
-    palette.setColor(QPalette.ColorRole.Text, QColor(CAT["text"]))
-    palette.setColor(QPalette.ColorRole.Button, QColor(CAT["surface0"]))
-    palette.setColor(QPalette.ColorRole.ButtonText, QColor(CAT["text"]))
-    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(CAT["overlay2"]))
-    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(CAT["surface0"]))
-    palette.setColor(QPalette.ColorRole.ToolTipText, QColor(CAT["text"]))
-    palette.setColor(QPalette.ColorRole.Highlight, QColor(CAT["blue"]))
-    palette.setColor(QPalette.ColorRole.HighlightedText, QColor(CAT["crust"]))
-    for role in (
-        QPalette.ColorRole.WindowText,
-        QPalette.ColorRole.Text,
-        QPalette.ColorRole.ButtonText,
-    ):
-        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(CAT["overlay2"]))
-    palette.setColor(
-        QPalette.ColorGroup.Disabled,
-        QPalette.ColorRole.Highlight,
-        QColor(CAT["surface2"]),
-    )
-    app.setPalette(palette)
+    _apply_app_theme(app)
+    hints = getattr(app.styleHints(), "accessibility", None)
+    if hints is not None:
+        hints().contrastPreferenceChanged.connect(lambda *_args: _apply_app_theme(app))
 
     window = MainWindow()
     window.setWindowIcon(branding_icon)
