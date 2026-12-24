@@ -1657,6 +1657,7 @@ class _FakePresetWindow:
             "inplace_chk", "skip_existing_chk", "xmp_sidecar_chk", "recompress_chk",
             "png_lossy_chk", "strip_meta_chk", "meta_chk", "structure_chk",
             "recursive_chk", "resize_chk", "only_if_smaller_chk", "verify_quality_chk",
+            "jpegli_chk",
         ):
             setattr(self, attr, _FakeCheck())
         for attr in (

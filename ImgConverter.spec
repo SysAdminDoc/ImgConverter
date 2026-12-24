@@ -10,6 +10,10 @@ BUNDLED = ('pillow_heif', 'pillow_jxl', 'rawpy', 'watchdog', 'imagehash', 'ssimu
 missing = [name for name in BUNDLED if importlib.util.find_spec(name) is None]
 if missing:
     raise SystemExit(f"Can't build without {', '.join(missing)}. Run: pip install .[all,dev]")
+# The Jpegli encoder is one small extension inside imagecodecs (about 45 MB in
+# all), so only that module goes in rather than the whole package.
+if importlib.util.find_spec('imagecodecs') is None:
+    raise SystemExit("Can't build without imagecodecs. Run: pip install .[all,dev]")
 
 # Every bundled component with its license and source, rebuilt from the
 # packages that go into this build.
@@ -55,6 +59,7 @@ def collect_module(module_name):
 for bundled_module in BUNDLED:
     hiddenimports.append(bundled_module)
     collect_module(bundled_module)
+hiddenimports.append('imagecodecs._jpegli')
 
 
 a = Analysis(

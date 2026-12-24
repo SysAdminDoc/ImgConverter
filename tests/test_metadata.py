@@ -301,6 +301,33 @@ def test_gps_strip_keeps_everything_else(tmp_path, exiftool):
         assert COPYRIGHT.encode() in image.info["xmp"]
 
 
+def test_jpegli_writes_the_jpeg_and_keeps_the_metadata(tmp_path, monkeypatch, exiftool):
+    if imgconverter._jpegli_encoder() is None:
+        pytest.skip("imagecodecs isn't installed")
+    src = build_jpeg(tmp_path / "photo.jpg", profile=wide_profile())
+    # Dropping GPS makes JPEG to JPEG re-encode instead of skipping the file.
+    gps = frozenset({"gps"})
+    pillow = convert_file(src, tmp_path / "pillow", opts=ConvertOptions(fmt="jpeg", strip_fields=gps))
+    jpegli = convert_file(src, tmp_path / "jpegli", opts=ConvertOptions(
+        fmt="jpeg", strip_fields=gps, jpegli=True, dpi=(300, 300)))
+    assert pillow.success and jpegli.success, (pillow.error, jpegli.error)
+    assert jpegli.dst.read_bytes() != pillow.dst.read_bytes()
+    with Image.open(jpegli.dst) as image, Image.open(pillow.dst) as reference:
+        assert image.size == reference.size
+        assert image.info["icc_profile"] == wide_profile()
+        assert image.info["dpi"] == (300, 300)
+        exif = image.getexif()
+        assert exif[0x8298] == COPYRIGHT and exif[0x010F] == "SecretMake"
+        assert COPYRIGHT.encode() in image.info["xmp"]
+        diff = ImageChops.difference(image.convert("RGB"), reference.convert("RGB"))
+        assert max(high for _low, high in diff.getextrema()) < 24
+
+    monkeypatch.setattr(imgconverter, "_jpegli_encoder", lambda: None)
+    fallback = convert_file(src, tmp_path / "fallback", opts=ConvertOptions(fmt="jpeg", strip_fields=gps, jpegli=True))
+    assert fallback.success, fallback.error
+    assert any("imagecodecs" in warning for warning in fallback.warnings)
+
+
 @pytest.mark.parametrize("strip", ["none", "gps", "device"])
 @pytest.mark.parametrize("compression", ["none", "lzw", "deflate", "big"])
 def test_tiff_output_keeps_xmp_and_camera_details(tmp_path, monkeypatch, exiftool, compression, strip):

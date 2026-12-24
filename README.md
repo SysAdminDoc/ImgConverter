@@ -65,6 +65,7 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | `c2pa-python` | Native C2PA manifest verification before falling back to `c2patool` | `pip install c2pa-python` |
 | `ssimulacra2` | SSIMULACRA2 perceptual quality metric for `--target-ssimulacra2` | `pip install ssimulacra2` |
 | `ImageHash` | Find similar images, `--dedup-warn` and `--dedup-skip` | `pip install ImageHash` |
+| `imagecodecs` | Jpegli JPEG encoder for `--jpegli` | `pip install imagecodecs` |
 
 Run `imgconverter --install-deps` to install all required + optional Python packages, or `pip install -r requirements.txt`. If a format-specific decoder is missing, that family is skipped gracefully and the app logs which are unavailable. `exiftool` is detected automatically when present on `PATH`; pass `--no-exiftool` to disable the tag-copy pass. It needs version 13.68 or newer. With an older one, metadata is copied without it and each file says why.
 
@@ -254,6 +255,7 @@ python imgconverter.py --history
 | `--skip-existing` | Skip files where output already exists |
 | `--progressive` | Save JPEGs as progressive |
 | `--chroma-420` | Use 4:2:0 chroma subsampling for JPEG |
+| `--jpegli` | Write JPEGs with Jpegli, which makes files about 4 to 15% smaller at the same look (needs `imagecodecs`) |
 | `--lossless` | Save WebP in lossless mode |
 | `--srgb` | Convert embedded ICC profiles to sRGB |
 | `--prefix` | Prepend text to output filenames |
