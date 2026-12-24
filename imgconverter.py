@@ -9625,15 +9625,51 @@ def _crash_dir() -> Path:
     return USER_LOG_PATH.parent / "crashes"
 
 
-_QUOTED_PATH = re.compile(
-    r"""(?P<quote>["'])(?P<path>(?:[A-Za-z]:[\\/]|\\\\|/)[^\n]*?)(?P=quote)(?!\w|[^'"\n]*[\\/])""")
+_PATH_START = re.compile(r"[A-Za-z]:[\\/]|\\\\|/")
+# C:\a, C:a\b (relative to the drive's current folder), \\server and /a/b.
 _BARE_PATH = re.compile(
-    r"""(?:(?<![A-Za-z])[A-Za-z]:[\\/]|\\\\(?=\w)|(?<![\w.~:/\\<>])/(?=[^"\n/]+/))[^"<>|*?\n]*""")
+    r"""(?:(?<![A-Za-z])[A-Za-z]:(?:[\\/]|(?=[^\s\\/:"'<>|*?]+[\\/]))|\\\\(?=\w)|(?<![\w.~:/\\<>])/(?=[^"\n/]+/))[^"<>|*?\n]*""")
+# Photos/Jane Doe/x.jpg. Only the first folder has to be free of spaces.
+_RELATIVE_PATH = re.compile(r"""(?<![\w.~:/\\<>'"-])[^\s\\/:"'<>|*?]+(?:[\\/]+[^\\/:"<>|*?\n]+)+""")
 _FILE_NAME = re.compile(r"[^\\/]*?\.(?=\d*[A-Za-z])\w{1,8}(?!\w)")
 
 
+def _quoted_paths(line: str) -> list[tuple[int, int]]:
+    """Where each quoted path in a line opens and closes, found in one pass.
+
+    A path closes at the first matching quote that doesn't run into a word and
+    has no path separator between it and the next quote, so an apostrophe in a
+    folder name doesn't close it early. A regular expression for this rule
+    took seconds on a long line of quotes and slashes.
+    """
+    size = len(line)
+    closing = {"'": [size] * (size + 1), '"': [size] * (size + 1)}
+    clean = True  # no separator between here and the next quote to the right
+    for at in range(size - 1, -1, -1):
+        char = line[at]
+        closing["'"][at] = closing["'"][at + 1]
+        closing['"'][at] = closing['"'][at + 1]
+        if char in "'\"":
+            follows = line[at + 1:at + 2]
+            if clean and not (follows.isalnum() or follows == "_"):
+                closing[char][at] = at
+            clean = True
+        elif char in "\\/":
+            clean = False
+    found, at = [], 0
+    while at < size:
+        char = line[at]
+        if char in "'\"" and (start := _PATH_START.match(line, at + 1)):
+            end = closing[char][start.end()]
+            if end < size:
+                found.append((at, end))
+                at = end
+        at += 1
+    return found
+
+
 def _redact_traceback(text: str) -> str:
-    """Take folder names out of error messages. Lines that point into the code stay readable."""
+    """Take folder names out of error messages and log lines. Lines that point into the code stay readable."""
     def shorten(path: str, quoted: bool) -> str:
         last = re.split(r"[\\/]", path)[-1]
         if name := _FILE_NAME.match(last):
@@ -9641,12 +9677,22 @@ def _redact_traceback(text: str) -> str:
         # It may be a folder. Without quotes its name can run into the message.
         return "<path>" if quoted else "<path>" + (re.search(r"[:;,)'].*|$", last)[0])
 
+    def relative(found) -> str:
+        # "files/sec" and "JPEG/PNG" aren't paths: only a file name at the end says so.
+        last = re.split(r"[\\/]", found[0])[-1]
+        return f"<path>{os.sep}{last}" if _FILE_NAME.match(last) else found[0]
+
     lines = []
     for line in text.splitlines():
         if not line.lstrip().startswith('File "'):
-            line = _QUOTED_PATH.sub(
-                lambda found: found["quote"] + shorten(found["path"], True) + found["quote"], line)
+            if "'" in line or '"' in line:
+                pieces, done = [], 0
+                for start, end in _quoted_paths(line):
+                    pieces += [line[done:start + 1], shorten(line[start + 1:end], True)]
+                    done = end
+                line = "".join(pieces) + line[done:]
             line = _BARE_PATH.sub(lambda found: shorten(found[0], False), line)
+            line = _RELATIVE_PATH.sub(relative, line)
         lines.append(_redact_text(line))
     return "\n".join(lines) + "\n"
 
@@ -10726,8 +10772,8 @@ def export_support_bundle(
     bundle_path.parent.mkdir(parents=True, exist_ok=True)
 
     payload = _build_support_bundle_payload(settings_snapshot=settings_snapshot)
-    disk_log = _redact_text(_tail_text(USER_LOG_PATH))
-    gui_log = _redact_text(recent_log or "")
+    disk_log = _redact_traceback(_tail_text(USER_LOG_PATH))
+    gui_log = _redact_traceback(recent_log) if recent_log else ""
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{bundle_path.name}.",

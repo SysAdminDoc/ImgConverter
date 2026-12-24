@@ -308,8 +308,8 @@ class TestSupportBundle:
         assert any(row["name"] == "JPEG" for row in support["formats"])
         assert str(home) not in recent_log
         assert str(home) not in gui_log
-        assert "~" in recent_log
-        assert "~" in gui_log
+        for text in (recent_log, gui_log):
+            assert "private.heic" in text and "Pictures" not in text
 
 
 class TestBackendInfo:

@@ -4,6 +4,7 @@ import os
 import shlex
 import sys
 import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -140,6 +141,37 @@ def test_folder_names_never_reach_a_crash_log(message):
     text = imgconverter._redact_traceback(message)
     assert not any(private in text for private in ("Bob", "Photos", "Secret", "Trip", "Smith", "nas")), text
     assert ("x.jpg" in message) == ("x.jpg" in text), text
+
+
+@pytest.mark.parametrize("line", [
+    r"[ERROR] couldn't move D:\Photos\Jane Doe\x.jpg: access denied",
+    "[ERROR] couldn't open Photos/Jane Doe/x.jpg",
+    r"[ERROR] couldn't open D:Photos\Jane\x.jpg",
+])
+def test_folder_names_never_reach_the_support_bundle(tmp_path, monkeypatch, line):
+    log = tmp_path / "imgconverter.log"
+    log.write_text(line + "\n[INFO] 3 converted (1.5 files/sec), see https://example.org/a/b\n", encoding="utf-8")
+    monkeypatch.setattr(imgconverter, "USER_LOG_PATH", log)
+    bundle = imgconverter.export_support_bundle(tmp_path / "support.zip", recent_log=line)
+    with zipfile.ZipFile(bundle) as archive:
+        disk, window = (archive.read(name).decode("utf-8") for name in ("recent-log.txt", "gui-log.txt"))
+    for text in (disk, window):
+        assert "x.jpg" in text
+        assert not any(private in text for private in ("Photos", "Jane", "Doe")), text
+    assert "(1.5 files/sec), see https://example.org/a/b" in disk
+
+
+@pytest.mark.parametrize("piece", ["'/", "\"/'", "'C:\\", "a/", "a b/c d.jpg "])
+def test_cleaning_a_long_text_takes_time_in_step_with_its_length(piece):
+    def took(length):
+        text = piece * (length // len(piece))
+        start = time.perf_counter()
+        imgconverter._redact_traceback(text)
+        return time.perf_counter() - start
+
+    short = min(took(15_000) for _ in range(3))
+    long = min(took(60_000) for _ in range(3))
+    assert long < 0.5 and long < 10 * short + 0.05, (short, long)
 
 
 def test_a_percent_sign_in_a_preset_name(monkeypatch):
