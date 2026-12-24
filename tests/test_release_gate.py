@@ -47,6 +47,7 @@ def test_release_gate_cleans_only_generated_outputs_and_redacts_temp_paths(tmp_p
     output_dir = tmp_path / "release"
     output_dir.mkdir()
     (output_dir / "ImgConverter.exe").write_bytes(b"old")
+    (output_dir / "ImgConverter-Setup-3.9.2.exe").write_bytes(b"old")
     (output_dir / "logs").mkdir()
     (output_dir / "logs" / "old.log").write_text("old", encoding="utf-8")
     keep = output_dir / "operator-note.txt"
@@ -55,6 +56,7 @@ def test_release_gate_cleans_only_generated_outputs_and_redacts_temp_paths(tmp_p
     gate._reset_output_dir(output_dir)
 
     assert not (output_dir / "ImgConverter.exe").exists()
+    assert not (output_dir / "ImgConverter-Setup-3.9.2.exe").exists()
     assert not (output_dir / "logs").exists()
     assert keep.read_text(encoding="utf-8") == "keep"
     assert gate._redact_temporary({"path": str(tmp_path)}, tmp_path) == {

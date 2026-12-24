@@ -18817,6 +18817,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("-i", "--input", type=str, help="Source file or directory to scan")
     p.add_argument("--files", nargs="+", metavar="PATH",
                    help="One or more selected image files/directories to convert (used by shell integration)")
+    p.add_argument("paths", nargs="*", metavar="FILE",
+                   help="Open these images, or a folder, in the window (what Open with and dropping "
+                        "files on the app icon do)")
     p.add_argument("-o", "--output", type=str, help="Output directory (default: <input>/converted)")
     p.add_argument("-f", "--format", type=str, default="auto",
                    help="Output format (default: auto)")
@@ -22485,6 +22488,9 @@ def main():
         print(f"[plugins] loaded: {', '.join(plugins)}")
 
     if args.input or getattr(args, "files", None) or getattr(args, "stdin_files", False):
+        if args.paths:
+            parser.error(f"unrecognized arguments: {' '.join(args.paths)} "
+                         "(to convert files from the command line, put them after --files)")
         if args.show_errors:
             _run_cli_showing_errors(args)
         else:
@@ -22516,6 +22522,8 @@ def main():
     window = MainWindow()
     window.setWindowIcon(branding_icon)
     window.show()
+    if args.paths:
+        window._take_paths([Path(path) for path in args.paths])
     sys.exit(app.exec())
 
 

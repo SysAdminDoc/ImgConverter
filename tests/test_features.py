@@ -930,6 +930,15 @@ class TestSelectedFileCLI:
         assert exc.value.code == EXIT_OK
         assert (out / "single.png").exists()
 
+    def test_bare_paths_open_the_window_but_never_ride_along_a_cli_run(self, tmp_workdir, monkeypatch):
+        import imgconverter
+        photo = tmp_workdir / "photo.jpg"
+        assert _build_parser().parse_args([str(photo)]).paths == [str(photo)]
+        monkeypatch.setattr(sys, "argv", ["imgconverter", "--input", str(tmp_workdir), str(photo)])
+        with pytest.raises(SystemExit) as exc:
+            imgconverter.main()
+        assert exc.value.code == 2
+
     def test_files_converts_multiple_selected_files(self, rgb_image, tmp_workdir):
         first = tmp_workdir / "first.bmp"
         second = tmp_workdir / "second.bmp"

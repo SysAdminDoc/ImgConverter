@@ -160,6 +160,8 @@ def _reset_output_dir(output_dir: Path) -> None:
         path = output_dir / name
         if path.is_file() or path.is_symlink():
             path.unlink()
+    for path in output_dir.glob("ImgConverter-Setup-*.exe"):
+        path.unlink()
     logs = output_dir / "logs"
     if logs.is_dir():
         shutil.rmtree(logs)
@@ -495,6 +497,20 @@ def _run_gate(args: argparse.Namespace) -> Path:
             if not (photo.parent / "converted" / "red barn.jpg").is_file():
                 raise GateError(f"the Explorer command converted nothing: {command}")
 
+        installer = None
+        if os.name == "nt":
+            _run(
+                [str(python), str(repo_root / "packaging" / "installers" / "build_installer.py"),
+                 "--exe", str(artifact), "--output", str(output_dir)],
+                cwd=repo_root,
+                env=env,
+                log_path=logs / "installer.log",
+                timeout=gate_timeout,
+            )
+            installer = output_dir / f"ImgConverter-Setup-{version}.exe"
+            if not installer.is_file():
+                raise GateError(f"Inno Setup did not produce {installer.name}")
+
         artifact_hash = _sha256(artifact)
         sha_path = output_dir / f"{artifact.name}.sha256"
         sha_path.write_text(f"{artifact_hash}  {artifact.name}\n", encoding="utf-8")
@@ -531,7 +547,7 @@ def _run_gate(args: argparse.Namespace) -> Path:
             }
             for name in (
                 artifact.name, f"{artifact.name}.sha256", "dependencies.txt",
-                "sbom.json", "provenance.json",
+                "sbom.json", "provenance.json", *([installer.name] if installer else []),
             )
             for path in [output_dir / name]
         }
@@ -549,7 +565,7 @@ def _run_gate(args: argparse.Namespace) -> Path:
         checksum_files = [
             artifact, sha_path, output_dir / "dependencies.txt",
             output_dir / "sbom.json", output_dir / "provenance.json",
-            output_dir / "release-manifest.json",
+            output_dir / "release-manifest.json", *([installer] if installer else []),
         ]
         (output_dir / "SHA256SUMS").write_text(
             "".join(f"{_sha256(path)}  {path.name}\n" for path in checksum_files),
