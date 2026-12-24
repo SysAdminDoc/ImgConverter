@@ -165,6 +165,15 @@ python imgconverter.py
 
 Dependencies are explicit and are not installed silently at startup. Run `python imgconverter.py --install-deps` if you want ImgConverter to install or upgrade its required and optional Python packages for you.
 
+To run the tests from a checkout:
+
+```bash
+python -m pip install -e .[all,dev]
+python -m pytest
+```
+
+That runs about 980 tests, the window tests included, in a few minutes. Set `QT_QPA_PLATFORM=offscreen` to keep their windows off your screen; on Windows set `QT_QPA_FONTDIR=C:\Windows\Fonts` with it, or text measures as zero width. With ExifTool 13.68 or newer on `PATH`, the metadata tests that need it run instead of skipping. Tests that need pyvips, jpegtran or jpegoptim skip when those aren't installed.
+
 GitHub release binaries are unsigned until platform signing infrastructure is available. Each release includes `SHA256SUMS`, per-binary `.sha256`, `.dependencies.txt`, `.sbom.json`, and `.provenance.json` files so downloads can be verified before use.
 
 Before publishing a local release candidate, run `python packaging/release_gate.py`. The gate uses a temporary virtual environment with the runtime, all optional, and development floors, runs the full suite, builds the unsigned PyInstaller artifact, smoke-tests `--version`, `--format-matrix`, `--backend-info`, and a representative conversion, then writes `dist/release-gate/release-manifest.json`, `SHA256SUMS`, dependency/SBOM/provenance evidence, and step logs. The suite also has to pass on the oldest and newest Python the package claims, so pass those interpreters too: `python packaging/release_gate.py --test-python <python3.11> --test-python <python3.14>`. The gate fails when either end wasn't tested, and the manifest lists every version it ran on. Its temporary environment and build directories are removed automatically.
