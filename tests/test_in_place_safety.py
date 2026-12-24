@@ -959,6 +959,46 @@ def test_a_lost_hdr_layer_is_reported(tmp_path, rgb_image, optimizer, mark):
     assert not says_so(convert_file(plain, tmp_path / "out", opts=ConvertOptions(fmt="webp")))
 
 
+@pytest.mark.skipif(not imgconverter.UHDR_READY, reason="needs libvips 8.18 with Ultra HDR")
+def test_an_ultra_hdr_jpeg_keeps_its_gain_map_when_resized(tmp_path, monkeypatch):
+    pyvips = imgconverter.pyvips
+    ramp = pyvips.Image.xyz(512, 256)[0].cast("float") / 128.0  # up to 4x SDR white
+    src = tmp_path / "ultra.jpg"
+    ramp.bandjoin([ramp * 0.8, ramp * 0.6]).copy(interpretation="scrgb").uhdrsave(str(src))
+    peak = pyvips.Image.new_from_file(str(src)).uhdr2scRGB().max()
+
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(
+        fmt="jpeg", resize_mode="scale", resize_value=50))
+    assert result.success, result.error
+    assert not any("HDR layer" in warning for warning in result.warnings), result.warnings
+    out = pyvips.Image.new_from_file(str(result.dst))
+    assert (out.width, out.height) == (256, 128)
+    assert out.get_typeof("gainmap-data")
+    assert out.uhdr2scRGB().max() == pytest.approx(peak, rel=0.15)
+
+    # A camera that stores the photo sideways: the gain map turns with it.
+    turned = tmp_path / "turned.jpg"
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    sideways = pyvips.Image.new_from_file(str(src))
+    sideways.set_type(pyvips.GValue.blob_type, "exif-data", exif.tobytes())
+    sideways.jpegsave(str(turned))
+    result = convert_file(turned, tmp_path / "turned-out", opts=ConvertOptions(
+        fmt="jpeg", jpeg_quality=80, resize_mode="max_dim", resize_value=512))
+    assert result.success, result.error
+    out = pyvips.Image.new_from_file(str(result.dst))
+    assert (out.width, out.height) == (256, 512)
+    hdr = out.uhdr2scRGB()
+    assert hdr.max() == pytest.approx(peak, rel=0.15)
+    # The ramp's bright end was on the right, so it's at the bottom now.
+    assert hdr.crop(0, 448, 256, 64).max() > 2 * hdr.crop(0, 0, 256, 128).max()
+
+    monkeypatch.setattr(imgconverter, "UHDR_READY", False)
+    result = convert_file(src, tmp_path / "plain", opts=ConvertOptions(
+        fmt="jpeg", resize_mode="scale", resize_value=50))
+    assert any("HDR layer was left out" in w and "pyvips" in w for w in result.warnings), result.warnings
+
+
 def test_an_iphone_hdr_layer_is_found(tmp_path):
     photo = Image.new("RGB", (8, 8))
     assert not imgconverter._has_hdr_layer(photo, tmp_path / "x.heic")

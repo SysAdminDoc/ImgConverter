@@ -6,6 +6,7 @@ All notable changes to ImgConverter will be documented in this file.
 
 ### Added
 
+- **Ultra HDR JPEGs stay HDR.** Converting one to JPEG keeps its gain map through resizing, turning and color edits, so HDR screens still brighten its highlights. This needs pyvips. Without it, the log says the layer was dropped and how to keep it. Outputs that lose the layer no longer carry XMP that still points at it.
 - **Compare before and after.** Double-click a file in the scan table, or right-click it, to see the original and the output side by side with a draggable divider. Zoom and pan move both sides together, both file sizes are shown, and the quality slider re-encodes the preview as you move it.
 - **Quality targets and reports in the window.** Advanced options now has Target PSNR and Target SSIMULACRA2 next to Target KB, plus a quality check after saving. They load from presets and stay set between launches. The report button exports JSON as well as CSV.
 - GIF files are accepted as input. An animated GIF becomes an animated WebP or PNG with the same frames and timing when Multi-frame is set to animate, and its first frame otherwise. The frame and pixel limits apply to it like to any other animation.

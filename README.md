@@ -437,7 +437,7 @@ Source Directory          ImgConverter                 Output
 
 ## Known Limitations
 
-- **HDR layers** (gain maps) are left out of converted photos, and the log says so. The photo looks normal, but an HDR screen won't brighten its highlights. A HEIC converted into another folder keeps a copy of the original as `.gainmap.heic`. Lossless recompress keeps the layer.
+- **HDR layers** (gain maps) stay in Ultra HDR JPEGs converted to JPEG, resized, turned or color-edited, when pyvips 3.2 with libvips 8.18 is installed. They're written the ISO 21496-1 way. Other formats, padding, borders and installs without pyvips leave the layer out, and the log says so. The photo looks normal, but an HDR screen won't brighten its highlights. A HEIC converted into another folder keeps a copy of the original as `.gainmap.heic`. Lossless recompress keeps the layer.
 - **Depth.** Photos are written with 8 bits per color in every format, so 10-bit HEIC and 16-bit color sources are reduced and the log says so. 16-bit gray stays 16-bit in PNG, TIFF and JPEG XL.
 - **Apple Live Photo** motion data and depth maps cannot be preserved in any static format.
 - **Camera RAW metadata** — rawpy performs a full demosaic; EXIF is not carried through. Use ExifTool as a post-pass if needed.

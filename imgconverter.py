@@ -374,6 +374,10 @@ VIPS_SAVERS = {
 }
 
 
+# libvips 8.18 reads and writes the gain map of an Ultra HDR JPEG.
+UHDR_READY = HAS_VIPS and pyvips.type_find("VipsForeignSave", "uhdrsave") != 0
+
+
 def _vips_format_available(fmt: str) -> bool:
     """Return whether the installed libvips build has a saver for fmt."""
     if not HAS_VIPS or fmt not in VIPS_SAVERS:
@@ -6292,6 +6296,70 @@ def _has_hdr_layer(img: Image.Image, src: Path) -> bool:
         return False
 
 
+_ORIENTATION_TURNS = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM, 5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE, 8: Image.Transpose.ROTATE_90,
+}
+
+
+def _without_gain_map_xmp(xmp):
+    """Drop the XMP that points at a gain map: its sizes and offsets are the original's."""
+    text = isinstance(xmp, str)
+    data = xmp.encode("utf-8") if text else bytes(xmp)
+    data = re.sub(rb'\s(?:hdrgm|Container|Item):[A-Za-z]+="[^"]*"', b"", data)
+    data = re.sub(rb"<Container:Directory>.*?</Container:Directory>", b"", data, flags=re.S)
+    data = re.sub(rb"<hdrgm:([A-Za-z]+)>.*?</hdrgm:\1>", b"", data, flags=re.S)
+    return data.decode("utf-8") if text else data
+
+
+def _save_jpeg_with_gain_map(
+    img: Image.Image, path: Path, arguments: dict, src: Path, orientation: int,
+) -> str:
+    """Write the finished picture as JPEG with the original's gain map.
+
+    The gain map gets the same turn as the picture and a size that divides
+    it evenly. Returns "" when it worked, otherwise why it didn't.
+    """
+    try:
+        source = pyvips.Image.new_from_file(str(src))
+        if not source.get_typeof("gainmap-data"):
+            return "libvips found no gain map in the original"
+        with Image.open(io.BytesIO(source.get("gainmap-data"))) as stored:
+            gain = stored.convert("L" if stored.mode in ("1", "L") else "RGB")
+        if orientation in _ORIENTATION_TURNS:
+            gain = gain.transpose(_ORIENTATION_TURNS[orientation])
+        base = img if img.mode == "RGB" else img.convert("RGB")
+        scale = max(1, round(base.width / gain.width))
+        size = (max(1, base.width // scale), max(1, base.height // scale))
+        if gain.size != size:
+            gain = gain.resize(size, Image.Resampling.LANCZOS)
+        encoded = io.BytesIO()
+        gain.save(encoded, "JPEG", quality=95)
+        image = pyvips.Image.new_from_memory(
+            base.tobytes(), base.width, base.height, 3, "uchar",
+        ).copy(interpretation="srgb")
+        for field in source.get_fields():
+            if field.startswith("gainmap-") and field != "gainmap-data":
+                image.set_type(source.get_typeof(field), field, source.get(field))
+        image.set_type(pyvips.GValue.blob_type, "gainmap-data", encoded.getvalue())
+        image.set_type(source.get_typeof("gainmap-scale-factor") or pyvips.GValue.gint_type,
+                       "gainmap-scale-factor", scale)
+        for key, field in (("exif", "exif-data"), ("icc_profile", "icc-profile-data"), ("xmp", "xmp-data")):
+            if value := arguments.get(key):
+                image.set_type(pyvips.GValue.blob_type, field,
+                               value.encode("utf-8") if isinstance(value, str) else bytes(value))
+        image.jpegsave(
+            str(path), Q=int(arguments.get("quality", 85)),
+            optimize_coding=bool(arguments.get("optimize")),
+            interlace=bool(arguments.get("progressive")),
+            subsample_mode="off" if arguments.get("subsampling") == 0 else "on",
+        )
+        return ""
+    except (pyvips.Error, OSError, ValueError) as exc:
+        return str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+
+
 # How Google and Adobe, Apple, and the ISO standard mark the map in a JPEG.
 HDR_LAYER_MARK = re.compile(
     rb"ns\.adobe\.com/hdr-gain-map/1\.0/|HDRGainMap|urn:iso:std:iso:ts:21496:-1\0")
@@ -7460,6 +7528,7 @@ def _run_sidecar_hooks(
         result.warnings.append(
             "hdr-gainmap: the HDR layer was left out. The photo looks normal, "
             "but HDR screens won't brighten its highlights"
+            + ("" if UHDR_READY else ". Install pyvips to keep it in JPEG output")
         )
 
 
@@ -7814,6 +7883,10 @@ def convert_file(
         result.dimensions_in = tuple(map(int, img.size))
         left_out = _pictures_left_out(img, src)
         hdr_layer = _has_hdr_layer(img, src)
+        gain_map_kept = False
+        orientation = img.getexif().get(0x0112, 1) if hdr_layer else 1
+        if hdr_layer and meta.get("xmp"):
+            meta["xmp"] = _without_gain_map_xmp(meta["xmp"])
 
         if preserve_metadata:
             meta = _ingest_adjacent_sidecars(src, meta, result)
@@ -8110,6 +8183,13 @@ def convert_file(
             if plugin_encoder is not None:
                 plugin_encoder.save(img, temp_path, dict(plugin_save_options or {}))
                 result.warnings.append(f"plugin encoder: {out_fmt}")
+            elif hdr_layer and UHDR_READY and out_fmt == "JPEG" and canvas is None and not opts.border_width:
+                # Turns, resizes and color edits leave the gain map lined up.
+                why = _save_jpeg_with_gain_map(img, temp_path, save_kwargs, src, orientation)
+                gain_map_kept = not why
+                if why:
+                    result.warnings.append(f"hdr-gainmap: couldn't keep the HDR layer ({why})")
+                    _save_image(img, temp_path, out_fmt, save_kwargs, result)
             else:
                 _save_image(img, temp_path, out_fmt, save_kwargs, result)
 
@@ -8236,7 +8316,7 @@ def convert_file(
         _run_sidecar_hooks(
             src, out_path, meta, result, emit_xmp_sidecar, in_place,
             stripping=bool(strip_fields),
-            hdr_layer=hdr_layer and not (
+            hdr_layer=hdr_layer and not gain_map_kept and not (
                 encoded and not repacked and preserve_metadata and not strip_fields),
         )
 
