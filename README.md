@@ -154,6 +154,8 @@ Run `imgconverter --install-deps` to install all required + optional Python pack
 
 On Windows, `ImgConverter-Setup-<version>.exe` from a release installs for your account only, so it never asks for an administrator. It adds a Start menu entry and puts ImgConverter under "Open with" for every format it reads. Opening a picture that way (or dropping files on the app icon) starts the window with that batch ready. The installer can also add the right-click menu, and its uninstaller takes all of that away again. The plain `ImgConverter.exe` still runs without installing.
 
+On Linux, install the `.deb` with `sudo apt install ./imgconverter_<version>_amd64.deb` or the Flatpak bundle with `flatpak install --user ImgConverter-<version>.flatpak`. Either one adds a menu entry and puts ImgConverter under "Open with" for the formats it reads. The one-file `ImgConverter` binary runs without installing. [packaging/installers/README.md](packaging/installers/README.md) explains how they're built.
+
 From source:
 
 ```bash

@@ -1,8 +1,9 @@
 # Packaging installers
 
 Windows gets two downloads: the one-file exe that PyInstaller builds from
-`ImgConverter.spec`, and a per-user installer wrapped around it. There are no
-macOS or Linux installer scripts in this repo yet.
+`ImgConverter.spec`, and a per-user installer wrapped around it. Linux gets the
+same one-file binary plus a `.deb` and a Flatpak (see Linux packages below).
+There are no macOS installer scripts in this repo yet.
 
 Build it from a checkout:
 
@@ -37,6 +38,30 @@ package and its certificate. It needs the Visual Studio C++ build tools and the
 Windows SDK (`makeappx`, `signtool`). Each build signs the package with a new
 self-signed key and deletes the key right after, so the certificate that
 `--register-shell` trusts can't sign anything else.
+
+## Linux packages
+
+`packaging/linux/build_linux.sh` runs on Debian or Ubuntu. It builds the
+one-file binary from the same spec and wraps it in
+`imgconverter_<version>_amd64.deb`, which adds a menu entry, an icon and
+"Open with" for the formats the app reads. With `--flatpak` it also makes
+`ImgConverter-<version>.flatpak` on the freedesktop 26.08 runtime. Then
+`smoke_linux.sh` converts a picture with the binary and with the installed
+`.deb`, and with `--flatpak` starts the Flatpak under Xvfb and saves a
+screenshot. Everything lands in `dist/linux`.
+
+From Windows, one command does all of that in a Debian 13 guest:
+
+```bash
+python packaging/linux/vm/linux_vm.py --qemu <path to qemu-system-x86_64.exe>
+```
+
+It downloads Debian's cloud image once and checks it against Debian's
+`SHA512SUMS`. Then it boots an overlay disk under WHPX, copies the working
+tree in over ssh, runs both scripts and copies `dist/linux` back. The guest
+lives in `~/VMs/imgconverter-linux` and keeps its packages and venv between
+runs, so `--fresh` is there when you want a clean disk. It takes 1.5 GB of
+memory and 2 CPUs unless you pass `--mem` and `--smp`. On Linux it uses KVM.
 
 ## Unsigned release trust artifacts
 
