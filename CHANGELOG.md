@@ -11,6 +11,7 @@ All notable changes to ImgConverter will be documented in this file.
 - **JPEG to JPEG XL without any loss.** A JPEG that isn't resized or edited is repacked, which usually saves around 20%, and the original JPEG can be restored from it bit for bit. The log says when that wasn't possible.
 - A batch started in the window can be resumed. If the app crashes or a batch is stopped, a bar offers to convert the files that are left, with the settings the batch started with, and files already done aren't converted twice.
 - The update check can be turned on. A switch on the Tools page, off by default, asks GitHub for the newest release once a day and sends nothing else. When a newer version exists, a bar says so and links to the download page.
+- Converted files keep the original's file dates, so albums still sort by when the photos were taken. The modified date is copied everywhere and the created date on Windows too. It's on by default. Turn it off with "Keep the original's file dates" in the advanced options, or `--no-keep-dates`.
 
 ### Changed
 

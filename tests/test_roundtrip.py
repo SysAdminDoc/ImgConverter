@@ -162,3 +162,30 @@ def test_1x1_pixel_converts_to_all_formats(tmp_workdir):
     for fmt in ["jpeg", "png", "webp"]:
         result = convert_file(src, tmp_workdir / f"out_{fmt}", fmt=fmt)
         assert result.success, f"1x1 -> {fmt} failed: {result.error}"
+
+
+@pytest.mark.parametrize("in_place", [False, True], ids=["to a folder", "in place"])
+def test_converted_files_keep_the_original_dates(tmp_workdir, in_place, fake_trash):
+    import os
+    import imgconverter
+    from PIL import Image
+
+    source = tmp_workdir / "photo.png"
+    Image.new("RGB", (40, 30), "teal").save(source)
+    taken = 1_500_000_000_000_000_000  # 2017
+    os.utime(source, ns=(taken, taken))
+    if os.name == "nt":
+        imgconverter._set_creation_time(source, taken)
+    out = tmp_workdir if in_place else tmp_workdir / "out"
+    opts = imgconverter.ConvertOptions(fmt="jpeg", in_place=in_place, base_dir=tmp_workdir)
+
+    result = imgconverter.convert_file(source, out, opts=opts)
+
+    assert result.success, result.error
+    written = result.dst.stat()
+    assert written.st_mtime_ns == taken
+    if os.name == "nt":
+        assert getattr(written, "st_birthtime_ns", written.st_ctime_ns) == taken
+    again = imgconverter.convert_file(
+        result.dst, tmp_workdir / "today", opts=imgconverter.ConvertOptions(fmt="png", keep_dates=False))
+    assert again.dst.stat().st_mtime_ns > taken

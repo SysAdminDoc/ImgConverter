@@ -4267,6 +4267,7 @@ class ConvertOptions:
     max_decoded_bytes: int = DEFAULT_MAX_DECODED_BYTES
     max_frames: int = DEFAULT_MAX_FRAMES
     max_decode_seconds: float = DEFAULT_MAX_DECODE_SECONDS
+    keep_dates: bool = True  # the original's modified (and on Windows, created) time
     journal_batch_id: str | None = field(default=None, repr=False, compare=False)
     journal_output_root: Path | None = field(default=None, repr=False, compare=False)
     # Called with the finished temp file right before it gets its real name.
@@ -4786,9 +4787,47 @@ def _file_fingerprint(path: Path) -> tuple[int, int] | None:
     return info.st_size, info.st_mtime_ns
 
 
+def _copy_file_dates(src: Path, dst: Path, result: "ConvertResult") -> None:
+    """Give dst the modified time of src, and on Windows its creation time too."""
+    try:
+        times = src.stat()
+        os.utime(dst, ns=(times.st_atime_ns, times.st_mtime_ns))
+        if os.name == "nt":
+            # Python 3.11 has no st_birthtime. There, st_ctime is the creation time.
+            _set_creation_time(dst, getattr(times, "st_birthtime_ns", times.st_ctime_ns))
+    except OSError as exc:
+        result.warnings.append(f"dates: couldn't copy the original's file dates ({exc})")
+
+
+def _set_creation_time(path: Path, created_ns: int) -> None:
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    kernel32.SetFileTime.argtypes = (
+        wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME), wintypes.LPVOID, wintypes.LPVOID,
+    )
+    handle = kernel32.CreateFileW(
+        str(path), 0x100, 0x7, None, 3, 0x02000000, None,  # write attributes, open existing
+    )
+    if handle in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        ticks = created_ns // 100 + 116444736000000000  # 100 ns steps since 1601
+        filetime = wintypes.FILETIME(ticks & 0xFFFFFFFF, ticks >> 32)
+        if not kernel32.SetFileTime(handle, ctypes.byref(filetime), None, None):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _commit_output(
     temp: Path, wanted: Path, src: Path, result: "ConvertResult",
     *, in_place: bool, keep_reason: str = "", source_before=None, before_publish=None,
+    keep_dates: bool = True,
 ) -> Path:
     """Publish a finished temp file and return its final path.
 
@@ -4796,6 +4835,9 @@ def _commit_output(
     has to stay, the output gets a numbered name instead.
     """
     _flush_to_disk(temp)
+    # After everything that writes to it: ExifTool would set them again.
+    if keep_dates:
+        _copy_file_dates(src, temp, result)
     if before_publish is not None:
         before_publish(temp)
     published = None
@@ -6516,11 +6558,13 @@ def _convert_animated_or_sequence(
                 temp, dst = frames_ready[0]
                 published = [_commit_output(
                     temp, dst, src, result, in_place=in_place, keep_reason=keep_reason,
-                    source_before=source_before,
+                    source_before=source_before, keep_dates=opts.keep_dates,
                 )]
             else:
                 for temp, _dst in frames_ready:
                     _flush_to_disk(temp)
+                    if opts.keep_dates:
+                        _copy_file_dates(src, temp, result)
                 published = _publish_frames(frames_ready)
                 result.written.extend(published)
             outputs = sorted(already_there + published)
@@ -6875,6 +6919,7 @@ def _convert_file_vips(
             temp_path, out_path, src, result,
             in_place=in_place, keep_reason=keep_reason, source_before=source_before,
             before_publish=journal_opts.before_publish if journal_opts else None,
+            keep_dates=journal_opts.keep_dates if journal_opts else True,
         )
         temp_path = None
         result.dst = out_path
@@ -7496,6 +7541,7 @@ def convert_file(
             temp_path, out_path, src, result,
             in_place=in_place, keep_reason=keep_reason, source_before=source_before,
             before_publish=opts.before_publish if opts else None,
+            keep_dates=opts.keep_dates if opts else True,
         )
         _discard_temp_output(temp_path)
         temp_path = None
@@ -8359,6 +8405,7 @@ def normalize_preset(preset: dict) -> dict:
         "strip_gps": ("strip_gps",),
         "strip_device": ("strip_device",),
         "no_exiftool": ("no_exiftool",),
+        "no_keep_dates": ("no_keep_dates",),
         "xmp_sidecar": ("xmp_sidecar", "emit_xmp_sidecar"),
         "recompress": ("recompress", "recompress_lossless"),
         "png_lossy": ("png_lossy",),
@@ -8471,6 +8518,7 @@ def _convert_options_from_preset(preset: dict | None, base_dir: Path | None = No
         tiff_compression=str(norm.get("tiff_compression", "none")),
         png_compress_level=int(norm.get("png_level", 6)),
         use_exiftool=not bool(norm.get("no_exiftool", False)),
+        keep_dates=not bool(norm.get("no_keep_dates", False)),
         name_template=str(norm["template"]) if norm.get("template") else None,
         only_if_smaller_pct=float(norm["only_if_smaller"]) if norm.get("only_if_smaller") is not None else None,
         dpi=(dpi_value, dpi_value) if dpi_value > 0 else None,
@@ -9791,6 +9839,8 @@ def _apply_preset_to_gui_controls(window, preset: dict):
     ):
         if key in norm:
             getattr(window, attr).setChecked(norm[key])
+    if "no_keep_dates" in norm:
+        window.keep_dates_chk.setChecked(not norm["no_keep_dates"])
     if "strip_metadata" in norm:
         if norm["strip_metadata"]:
             window.meta_combo.setCurrentIndex(3)
@@ -11387,6 +11437,7 @@ MAIN_WINDOW_ACCESSIBILITY_LABELS = (
     ("border_width_spin",   "Border width",              "Add a solid border from 0 to 100 pixels"),
     ("border_color_edit",   "Border color",              "Choose border color as #RRGGBB or a named color"),
     ("xmp_sidecar_chk",     "Emit XMP sidecar",         "Write .xmp sidecar alongside output"),
+    ("keep_dates_chk",      "Keep file dates",          "Give converted files the original's modified and created dates"),
     ("recompress_chk",      "Lossless JPEG recompress", "Pixel-lossless JPEG size reduction via jpegoptim/jpegtran"),
     ("only_if_smaller_chk", "Only if smaller",          "Discard output when not meaningfully smaller than input"),
     ("target_kb_spin",      "Target file size KB",      "Binary-search quality to hit a target output size in KB"),
@@ -14078,7 +14129,14 @@ class MainWindow(QMainWindow):
         self.border_color_edit.setToolTip(self.tr("Border color as #RRGGBB or a named color"))
         edit_grid.addWidget(self.border_color_edit, 7, 1, 1, 3)
 
-        adv_grid.addWidget(self.edit_group, 12, 0, 1, 4)
+        self.keep_dates_chk = QCheckBox(self.tr("Keep the original's file dates"))
+        self.keep_dates_chk.setChecked(True)
+        self.keep_dates_chk.setToolTip(self.tr(
+            "Converted files get the original's modified date (and on Windows, its created "
+            "date), so albums still sort by when the photos were taken"
+        ))
+        adv_grid.addWidget(self.keep_dates_chk, 12, 0, 1, 4)
+        adv_grid.addWidget(self.edit_group, 13, 0, 1, 4)
 
         scroll_layout.addWidget(adv_group)
 
@@ -14994,7 +15052,7 @@ class MainWindow(QMainWindow):
             "watermark_edit", "canvas_edit", "canvas_bg_edit",
             "background_edit", "background_btn",
             "exclude_edit", "max_file_size_edit",
-            "xmp_sidecar_chk", "recompress_chk", "only_if_smaller_chk",
+            "xmp_sidecar_chk", "keep_dates_chk", "recompress_chk", "only_if_smaller_chk",
             "only_if_smaller_spin", "target_kb_spin", "png_lossy_chk",
             "paste_btn", "manage_plugins_btn", "watch_folders_btn", "history_btn",
             "shell_btn", "dedup_btn", "more_btn",
@@ -15596,6 +15654,7 @@ class MainWindow(QMainWindow):
             "png_level": self.png_level_spin.value(),
             "tiff_compression": ["none", "lzw", "deflate"][self.tiff_comp_combo.currentIndex()],
             "xmp_sidecar": self.xmp_sidecar_chk.isChecked(),
+            "no_keep_dates": not self.keep_dates_chk.isChecked(),
             "recompress": self.recompress_chk.isChecked(),
             "png_lossy": self.png_lossy_chk.isChecked(),
             "only_if_smaller": (
@@ -15960,6 +16019,7 @@ class MainWindow(QMainWindow):
             dpi=(self.dpi_spin.value(), self.dpi_spin.value()) if self.dpi_spin.value() > 0 else None,
             icc_override=self.icc_edit.text() or None,
             emit_xmp_sidecar=self.xmp_sidecar_chk.isChecked(),
+            keep_dates=self.keep_dates_chk.isChecked(),
             recompress_lossless=self.recompress_chk.isChecked(),
             quality_mode=("target-kb", float(self.target_kb_spin.value())) if self.target_kb_spin.value() > 0 else None,
             watermark=self.watermark_edit.text() or None,
@@ -16559,6 +16619,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("max_frames", self.max_frames_spin.value())
         self.settings.setValue("max_decode_seconds", self.max_decode_seconds_spin.value())
         self.settings.setValue("xmp_sidecar", self.xmp_sidecar_chk.isChecked())
+        self.settings.setValue("keep_dates", self.keep_dates_chk.isChecked())
         self.settings.setValue("recompress", self.recompress_chk.isChecked())
         self.settings.setValue("only_if_smaller_enabled", self.only_if_smaller_chk.isChecked())
         self.settings.setValue("only_if_smaller_pct", self.only_if_smaller_spin.value())
@@ -16741,6 +16802,8 @@ class MainWindow(QMainWindow):
             self.max_decode_seconds_spin.setValue(max(0.0, stored_decode_seconds))
         if (v := self.settings.value("xmp_sidecar")) is not None:
             self.xmp_sidecar_chk.setChecked(v == "true" or v is True)
+        if (v := self.settings.value("keep_dates")) is not None:
+            self.keep_dates_chk.setChecked(v == "true" or v is True)
         if (v := self.settings.value("recompress")) is not None:
             self.recompress_chk.setChecked(v == "true" or v is True)
         if (v := self.settings.value("only_if_smaller_enabled")) is not None:
@@ -16954,6 +17017,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         "Use --stdin-null for NUL-delimited input (find -print0 compatible).")
     p.add_argument("--stdin-null", action="store_true",
                    help="With --stdin-files, use NUL byte as delimiter instead of newline (for find -print0)")
+    p.add_argument("--no-keep-dates", action="store_true",
+                   help="Give converted files today's date instead of the original's modified "
+                        "(and on Windows, created) date")
     p.add_argument("--no-exiftool", action="store_true",
                    help="Skip ExifTool tag-copy pass even when exiftool is on PATH (uses Pillow EXIF/ICC/XMP only)")
     p.add_argument("--template", type=str, default=None, metavar="STR",
@@ -17188,6 +17254,7 @@ CLI_FLAG_PARITY = {
     "--stdin-files": {"surface": "cli-only", "gui": (), "readme": True, "note": "Read file paths from stdin"},
     "--stdin-null": {"surface": "cli-only", "gui": (), "readme": True, "note": "NUL-delimited stdin paths"},
     "--no-exiftool": {"surface": "cli-only", "gui": (), "readme": True, "note": "CLI metadata backend override"},
+    "--no-keep-dates": {"surface": "gui", "gui": ("keep_dates_chk",), "readme": True, "note": "Original file dates (inverse)"},
     "--template": {"surface": "gui", "gui": ("template_edit",), "readme": True, "note": "Filename template"},
     "--report": {"surface": "cli-only", "gui": ("export_csv_btn",), "readme": True, "note": "CLI JSON report; GUI has CSV export"},
     "--support-bundle": {"surface": "admin-only", "gui": ("export_support_btn",), "readme": True, "note": "Redacted diagnostics export"},
@@ -17321,7 +17388,7 @@ _PRESET_ARG_KEYS = (
     "format", "quality", "progressive", "chroma_420", "lossless", "srgb",
     "tiff_compression", "png_level", "prefix", "suffix", "template",
     "strip_metadata", "in_place", "skip_existing", "resize",
-    "no_structure", "workers", "no_exiftool", "exclude", "report",
+    "no_structure", "workers", "no_exiftool", "no_keep_dates", "exclude", "report",
     "only_if_smaller", "dpi", "icc", "xmp_sidecar", "recompress",
     "target_kb", "target_psnr", "target_ssimulacra2", "watermark", "canvas", "canvas_bg",
     "background", "avif_speed", "avif_codec", "max_file_size", "max_pixels", "max_decoded_bytes",
@@ -19071,6 +19138,7 @@ def _build_convert_options(args, *, resize_mode: str = "none",
         tiff_compression=getattr(args, "tiff_compression", "none"),
         png_compress_level=getattr(args, "png_level", 6),
         use_exiftool=not getattr(args, "no_exiftool", False),
+        keep_dates=not getattr(args, "no_keep_dates", False),
         name_template=getattr(args, "template", None),
         only_if_smaller_pct=getattr(args, "only_if_smaller", None),
         dpi=(args.dpi, args.dpi) if getattr(args, "dpi", None) else None,
