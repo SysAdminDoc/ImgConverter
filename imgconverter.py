@@ -298,6 +298,11 @@ except ImportError:
 # community complaint about HEIC->JPG converters. See ROADMAP Appendix A3.
 EXIFTOOL_PATH = shutil.which("exiftool")
 HAS_EXIFTOOL = EXIFTOOL_PATH is not None
+# 13.20 to 13.67 run Perl code hidden in a photo's tags while copying them
+# (CVE-2026-151084). An older ExifTool is asked nothing about a photo.
+EXIFTOOL_MIN_VERSION = (13, 68)
+# Why the ExifTool found can't be used, once it has said its version.
+_exiftool_refused: str | None = None
 
 # Optional pyvips backend — streaming pipeline that beats Pillow on >100 MP
 # scans because it tile-processes instead of holding the full bitmap.
@@ -518,6 +523,10 @@ def _exiftool_line(argument: str) -> str:
     return "#[CSTR]" + escaped
 
 
+class _ExifToolTooOld(Exception):
+    pass
+
+
 class _ExifTool:
     """A running ExifTool that answers one request at a time.
 
@@ -543,6 +552,17 @@ class _ExifTool:
         self.errors: queue.SimpleQueue[bytes] = queue.SimpleQueue()
         self.error_reader = threading.Thread(target=self._collect_errors, daemon=True)
         self.error_reader.start()
+        try:
+            version = self.ask(["-ver"], 15).stdout.strip()
+        except BaseException:
+            self.close()
+            raise
+        if tuple(int(part) for part in re.findall(r"\d+", version)[:2]) < EXIFTOOL_MIN_VERSION:
+            self.close()
+            raise _ExifToolTooOld(
+                f"ExifTool {version or '(unknown version)'} is too old to use safely. "
+                f"{'.'.join(map(str, EXIFTOOL_MIN_VERSION))} or newer is needed, from exiftool.org"
+            )
 
     def _collect_errors(self) -> None:
         for line in iter(self.process.stderr.readline, b""):
@@ -623,12 +643,19 @@ def _close_idle_exiftool() -> None:
 
 def _run_exiftool(arguments, *, timeout: float = 30) -> subprocess.CompletedProcess:
     """Run one ExifTool command in a process that's kept for the next one."""
-    global _exiftool_timer
+    global _exiftool_timer, _exiftool_refused
     while True:
+        if _exiftool_refused:
+            return subprocess.CompletedProcess(list(arguments), 1, "", _exiftool_refused)
         with _exiftool_lock:
             session = _exiftool_idle.pop() if _exiftool_idle else None
         reused = session is not None
-        session = session or _ExifTool()
+        try:
+            session = session or _ExifTool()
+        except _ExifToolTooOld as exc:
+            _exiftool_refused = str(exc)
+            _diag_log(_exiftool_refused, level="WARNING")
+            continue
         try:
             answer = session.ask(arguments, timeout)
         except BaseException as exc:
@@ -6883,7 +6910,9 @@ def _add_tags(
         return False
     written, message = _run_exiftool_copy(
         src, path, strip_fields, copy=copy, dpi=dpi, changes=changes)
-    if not written:
+    if not written and _exiftool_refused:
+        notes = [f"metadata: copied without ExifTool, because {_exiftool_refused}"]
+    elif not written:
         notes = [f"metadata: exiftool failed ({message}); Pillow fallback applied"]
     for note in notes:
         _warn(result, note)

@@ -7,8 +7,10 @@ import dataclasses
 import functools
 import io
 import json
+import os
 import struct
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -680,3 +682,48 @@ def test_stray_bytes_behind_the_photoshop_block_keep_the_caption():
     block = photoshop_resource(0x0404, records)
     clean = imgconverter._strip_photoshop_block(block + b"stray", frozenset({"gps"}))
     assert CAPTION.encode() in clean and CITY.encode() not in clean and b"stray" not in clean
+
+
+FAKE_EXIFTOOL = """
+import sys
+asked = open(sys.argv[1], "a", encoding="utf-8")
+arguments = []
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").rstrip("\\r\\n")
+    if not line.startswith("-execute"):
+        arguments.append(line)
+        continue
+    number = line[len("-execute"):]
+    asked.write(" ".join(arguments) + "\\n")
+    asked.flush()
+    answer = "13.67\\n" if arguments[:1] == ["-ver"] else ""
+    sys.stdout.write(answer + "{ready" + number + "}\\n")
+    sys.stdout.flush()
+    sys.stderr.write("{done" + number + ":0}\\n")
+    sys.stderr.flush()
+    arguments = []
+"""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the stand-in ExifTool is a Windows command file")
+def test_exiftool_older_than_13_68_is_never_given_a_photo(tmp_path, monkeypatch):
+    asked = tmp_path / "asked.txt"
+    script = tmp_path / "fake_exiftool.py"
+    script.write_text(FAKE_EXIFTOOL, encoding="utf-8")
+    command = tmp_path / "exiftool.cmd"
+    command.write_text(f'@"{sys.executable}" "{script}" "{asked}"\n', encoding="utf-8")
+    imgconverter._close_idle_exiftool()
+    monkeypatch.setattr(imgconverter, "EXIFTOOL_PATH", str(command))
+    monkeypatch.setattr(imgconverter, "HAS_EXIFTOOL", True)
+    monkeypatch.setattr(imgconverter, "_exiftool_refused", None)
+    src = tmp_path / "photo.jpg"
+    exif = Image.Exif()
+    exif[0x0110] = "Secret X100"
+    Image.new("RGB", (40, 30), "teal").save(src, exif=exif)
+
+    result = imgconverter.convert_file(
+        src, tmp_path / "out", opts=imgconverter.ConvertOptions(fmt="png"))
+
+    assert result.success
+    assert "-tagsFromFile" not in asked.read_text(encoding="utf-8")
+    assert [note for note in result.warnings if "copied without ExifTool" in note and "13.68" in note]

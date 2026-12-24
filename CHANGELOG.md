@@ -98,6 +98,10 @@ All notable changes to ImgConverter will be documented in this file.
 - Crash logs leave out folder names with apostrophes in them, and harmless Windows errors no longer create a crash log.
 - Batches of thousands of files no longer slow down as they go. Progress is added to the end of a file per batch instead of rewriting one big file for every step, and a second batch no longer replaces the record of the first, so `--resume` can still pick up an older one.
 
+### Security
+
+- ExifTool older than 13.68 is no longer used. Versions 13.20 to 13.67 can run code hidden in a photo's tags while copying them (CVE-2026-151084). With an older ExifTool, metadata is copied without it and each file says that 13.68 or newer is needed.
+
 ## [v3.9.3] — 2026-08-12
 
 ### Changed

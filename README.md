@@ -59,13 +59,13 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 |---|---|---|
 | `pillow-jxl-plugin` | JPEG XL input + output | `pip install pillow-jxl-plugin` |
 | `rawpy` | Camera RAW | `pip install rawpy` |
-| `exiftool` | Recovers MakerNotes / GPS sub-IFDs / IPTC / sidecar XMP that Pillow drops silently | [exiftool.org](https://exiftool.org/) |
+| `exiftool` 13.68 or newer | Recovers MakerNotes / GPS sub-IFDs / IPTC / sidecar XMP that Pillow drops silently. Older versions aren't used, because 13.20 to 13.67 can run code hidden in a photo's tags | [exiftool.org](https://exiftool.org/) |
 | `watchdog` | Lower-latency filesystem events for `--watch` mode; polling remains the fallback | `pip install watchdog` |
 | `c2pa-python` | Native C2PA manifest verification before falling back to `c2patool` | `pip install c2pa-python` |
 | `ssimulacra2` | SSIMULACRA2 perceptual quality metric for `--target-ssimulacra2` | `pip install ssimulacra2` |
 | `ImageHash` | Find similar images, `--dedup-warn` and `--dedup-skip` | `pip install ImageHash` |
 
-Run `imgconverter --install-deps` to install all required + optional Python packages, or `pip install -r requirements.txt`. If a format-specific decoder is missing, that family is skipped gracefully and the app logs which are unavailable. `exiftool` is detected automatically when present on `PATH`; pass `--no-exiftool` to disable the tag-copy pass.
+Run `imgconverter --install-deps` to install all required + optional Python packages, or `pip install -r requirements.txt`. If a format-specific decoder is missing, that family is skipped gracefully and the app logs which are unavailable. `exiftool` is detected automatically when present on `PATH`; pass `--no-exiftool` to disable the tag-copy pass. It needs version 13.68 or newer. With an older one, metadata is copied without it and each file says why.
 
 ## Features
 
