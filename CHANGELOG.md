@@ -33,6 +33,7 @@ All notable changes to ImgConverter will be documented in this file.
 
 ### Fixed
 
+- A stuck ExifTool started through a wrapper script (a `.cmd` file or a shell script) now ends when its time is up, along with everything it started. Before, the conversion waited on it for good, and so did Stop.
 - **No more half-Spanish pages.** A language now shows up in the language picker only when at least 95% of its text is translated. Spanish is about 9% done, so it's hidden for now and the app stays in English. A saved Spanish choice falls back to English too.
 - **Big folders no longer freeze the window.** With 10,000 files, loading previews locked the app for about half a minute. The scan table now fills in small steps, makes previews only for the rows you can see, and sorts the Size and Est. Output columns by size instead of alphabetically.
 - XMP stored in a JPEG XL source (titles, ratings, edits) is copied without ExifTool. It used to vanish unless ExifTool was installed. When the XMP is Brotli-compressed inside the file, the log says it wasn't copied.

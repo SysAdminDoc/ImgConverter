@@ -11,6 +11,7 @@ import os
 import struct
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -784,3 +785,75 @@ def test_xmp_in_a_jpeg_xl_source_is_read_without_exiftool(tmp_path, monkeypatch)
     assert any("Brotli" in warning for warning in result.warnings)
     with Image.open(result.dst) as out:
         assert "xmp" not in out.info
+
+
+FAKE_EXIFTOOL = r'''
+import os
+import sys
+import time
+
+with open(os.environ["FAKE_EXIFTOOL_PID"], "w") as pid:
+    pid.write(str(os.getpid()))
+answered = False
+marker = ""
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8").strip()
+    if line.startswith("{done"):
+        marker = line
+    elif line.startswith("-execute"):
+        if answered:
+            time.sleep(3600)  # stuck, the way a wedged ExifTool is
+        number = line[len("-execute"):]
+        sys.stdout.write("13.70\n{ready%s}\n" % number)
+        sys.stdout.flush()
+        sys.stderr.write(marker.replace("${status}", "0") + "\n")
+        sys.stderr.flush()
+        answered = True
+'''
+
+
+def _process_alive(pid: int) -> bool:
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def test_a_stuck_exiftool_behind_a_wrapper_ends_on_time(tmp_path, monkeypatch):
+    fake = tmp_path / "fake_exiftool.py"
+    fake.write_text(FAKE_EXIFTOOL, encoding="utf-8")
+    pid_file = tmp_path / "pid"
+    monkeypatch.setenv("FAKE_EXIFTOOL_PID", str(pid_file))
+    if os.name == "nt":
+        wrapper = tmp_path / "exiftool.cmd"
+        wrapper.write_text(f'@"{sys.executable}" "{fake}" %*\r\n', encoding="utf-8")
+    else:
+        wrapper = tmp_path / "exiftool"
+        wrapper.write_text(f'#!/bin/sh\n"{sys.executable}" "{fake}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+    monkeypatch.setattr(imgconverter, "EXIFTOOL_PATH", str(wrapper))
+
+    tool = imgconverter._ExifTool()
+    child = int(pid_file.read_text())
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        tool.ask(["-ver"], 1)
+    assert time.monotonic() - started < 3
+    tool.close()
+    deadline = time.monotonic() + 2
+    while _process_alive(child) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _process_alive(child)

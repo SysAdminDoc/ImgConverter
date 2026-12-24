@@ -592,6 +592,8 @@ class _ExifTool:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             # Its working folder can't be deleted while it runs.
             cwd=os.path.dirname(EXIFTOOL_PATH) or None,
+            # A wrapper script's children share the group, so they end together.
+            start_new_session=os.name != "nt",
         )
         # Read apart from the answers: ExifTool stops when either pipe is full.
         self.errors: queue.SimpleQueue[bytes] = queue.SimpleQueue()
@@ -621,7 +623,7 @@ class _ExifTool:
 
         def give_up():
             timed_out.set()
-            self.process.kill()
+            self._kill()
 
         timer = threading.Timer(timeout, give_up)
         timer.daemon = True
@@ -655,6 +657,24 @@ class _ExifTool:
                 return "".join(lines), after.strip()
         raise OSError("ExifTool stopped unexpectedly")
 
+    def _kill(self) -> None:
+        """End ExifTool and anything it started.
+
+        Behind a wrapper script the real ExifTool is a child, and it keeps
+        the pipes open after the wrapper alone is killed.
+        """
+        if os.name == "nt":
+            # /T follows the parent links, so it has to run before the parent ends.
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(self.process.pid)],
+                capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.process.pid, 9)
+        with contextlib.suppress(OSError):
+            self.process.kill()
+
     def close(self) -> None:
         for stream in (self.process.stdin, self.process.stdout):
             try:
@@ -664,7 +684,7 @@ class _ExifTool:
         try:
             self.process.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            self.process.kill()
+            self._kill()
             self.process.wait()
         # Its reader ends with the process. Closing earlier would wait for it.
         self.error_reader.join(timeout=2)
