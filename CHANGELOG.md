@@ -102,12 +102,14 @@ All notable changes to ImgConverter will be documented in this file.
 - Two crashes at the same moment no longer overwrite each other's crash log.
 - Camera RAW files come out brighter, with the right mid-tones. They were developed with the video (BT.709) curve and then treated as sRGB, which made every RAW conversion darker than it should be.
 - Checkboxes that are off now have a visible outline. Before, an option that was off looked like plain text, the one that replaces originals included. Checked boxes are filled blue with a check mark, and disabled ones are dimmer but still visible.
+- Starting a batch with JPEG XL files no longer decodes each of them once just to count frames, which made the start slow on big files.
 - A photo saved with the wrong extension converts again, for example a WebP that a browser saved as `.jpg`. It's opened with the decoder for what it really is, and the log says "photo.jpg is a WebP file". Content the app has no decoder for, such as a PDF or a video, is still refused.
 
 ### Security
 
 - ExifTool older than 13.68 is no longer used. Versions 13.20 to 13.67 can run code hidden in a photo's tags while copying them (CVE-2026-151084). With an older ExifTool, metadata is copied without it and each file says that 13.68 or newer is needed.
 - An imported preset can no longer save itself outside the preset folder or turn on in-place mode. Its name is cut down to safe characters, and a preset made for in-place mode is imported with it off and a note saying so.
+- An oversized JPEG XL or WebP file is refused from the size in its header, before any memory is spent on it. Both decoders used to allocate the whole picture first, so a 121-megapixel JPEG XL took about 728 MB before the limit turned it away.
 - Camera RAW and JPEG XL files are decoded in a separate helper process with a memory limit and a three-minute time limit. A damaged file that crashes or hangs the decoder now fails on its own with a clear message, and the rest of the batch carries on. RAW support needs rawpy 0.28.0 or newer.
 
 ## [v3.9.3] — 2026-08-12

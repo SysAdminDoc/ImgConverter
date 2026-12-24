@@ -124,6 +124,33 @@ def test_a_decoder_that_crashes_or_hangs_fails_only_that_file(rgb_image, tmp_wor
         assert output.size == rgb_image.size
 
 
+@pytest.mark.parametrize("ext, size, how", [
+    (".webp", (37, 29), {"lossless": True}), (".webp", (640, 480), {"quality": 80}),
+    (".webp", (300, 200), {"exif": b"Exif\0\0MM\0*\0\0\0\x08\0\0"}),
+    (".jxl", (37, 29), {}), (".jxl", (640, 480), {}), (".jxl", (1600, 900), {}),
+    (".jxl", (2400, 16), {}), (".jxl", (64, 48), {}), (".jxl", (300, 200), {"use_container": True}),
+])
+def test_oversized_jxl_and_webp_are_refused_from_their_header(tmp_workdir, monkeypatch, ext, size, how):
+    import imgconverter
+    from PIL import Image
+
+    if ext == ".jxl" and not HAS_JXL:
+        pytest.skip("pillow-jxl-plugin missing")
+    source = tmp_workdir / f"big{ext}"
+    Image.new("RGB", size, (90, 120, 150)).save(source, **how)
+    assert imgconverter._declared_size(source) == size
+
+    def never(*args, **kwargs):
+        raise AssertionError("the decoder ran")
+
+    monkeypatch.setattr(imgconverter, "_open_picture", never)
+    monkeypatch.setattr(imgconverter, "_decode_isolated", never)
+    policy = imgconverter.DecodeResourcePolicy(max_pixels=size[0] * size[1] - 1)
+    with pytest.raises(imgconverter.DecodeResourceLimitError, match="max-pixels exceeded"):
+        imgconverter._open_image(source, policy)
+    assert imgconverter.count_frames(source) == 1
+
+
 def test_auto_rgb_selects_jpeg(rgb_image, tmp_workdir):
     """auto-mode RGB input (no alpha) should pick JPEG, not PNG."""
     src = tmp_workdir / "solid.bmp"

@@ -4451,6 +4451,108 @@ def _enforce_decode_resource_policy(
         )
 
 
+def _jxl_codestream_size(data: bytes) -> tuple[int, int] | None:
+    """Width and height from the SizeHeader that follows a codestream's FF 0A."""
+    if len(data) < 11 or data[:2] != b"\xff\x0a":
+        return None
+    bits, at = int.from_bytes(data[2:11], "little"), 0
+
+    def take(count: int) -> int:
+        nonlocal at
+        value = (bits >> at) & ((1 << count) - 1)
+        at += count
+        return value
+
+    def u32() -> int:
+        return take((9, 13, 18, 30)[take(2)]) + 1
+
+    small = take(1)
+    height = (take(5) + 1) * 8 if small else u32()
+    ratio = take(3)
+    if ratio == 0:
+        width = (take(5) + 1) * 8 if small else u32()
+    else:
+        num, den = ((1, 1), (12, 10), (4, 3), (3, 2), (16, 9), (5, 4), (2, 1))[ratio - 1]
+        width = height * num // den
+    return width, height
+
+
+def _declared_size(src) -> tuple[int, int] | None:
+    """The size a JPEG XL or WebP file says it has, read without decoding it.
+
+    Both decoders allocate the whole picture as they open it, so this is the
+    only point where an oversized file can be refused cheaply.
+    """
+    try:
+        with open(src, "rb") as fp:
+            head = fp.read(32)
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
+                kind = head[12:16]
+                if kind == b"VP8X":
+                    return (1 + int.from_bytes(head[24:27], "little"),
+                            1 + int.from_bytes(head[27:30], "little"))
+                if kind == b"VP8L" and head[20] == 0x2F:
+                    packed = int.from_bytes(head[21:25], "little")
+                    return 1 + (packed & 0x3FFF), 1 + ((packed >> 14) & 0x3FFF)
+                if kind == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
+                    return (int.from_bytes(head[26:28], "little") & 0x3FFF,
+                            int.from_bytes(head[28:30], "little") & 0x3FFF)
+                return None
+            if head[:2] == b"\xff\x0a":
+                return _jxl_codestream_size(head)
+            if head[:12] != b"\0\0\0\x0cJXL \r\n\x87\n":
+                return None
+            at = 12
+            for _ in range(64):
+                fp.seek(at)
+                box = fp.read(16)
+                if len(box) < 8:
+                    return None
+                size, kind, header = int.from_bytes(box[:4], "big"), box[4:8], 8
+                if size == 1:
+                    size, header = int.from_bytes(box[8:16], "big"), 16
+                if kind in (b"jxlc", b"jxlp"):
+                    # A jxlp box starts with its 4-byte sequence number.
+                    fp.seek(at + header + (4 if kind == b"jxlp" else 0))
+                    return _jxl_codestream_size(fp.read(16))
+                if size < header:
+                    return None
+                at += size
+    except OSError:
+        return None
+    return None
+
+
+def _check_declared_size(src: Path, policy: DecodeResourcePolicy, started_at: float | None = None) -> None:
+    """Refuse a JPEG XL or WebP file that's too big before anything decodes it."""
+    if Path(src).suffix.lower() in JXL_EXTS | WEBP_EXTS and (size := _declared_size(src)):
+        _check_decode_resource_budget(size, "RGB", 1, policy, started_at)
+
+
+def _webp_frame_count(src: Path) -> int | None:
+    """Count an animated WebP's frames from its chunk list, or None if it isn't WebP."""
+    try:
+        with open(src, "rb") as fp:
+            head = fp.read(21)
+            if head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+                return None
+            if head[12:16] != b"VP8X" or not head[20] & 0x02:
+                return 1
+            end = 8 + int.from_bytes(head[4:8], "little")
+            at, frames = 12, 0
+            while at + 8 <= end:
+                fp.seek(at)
+                chunk = fp.read(8)
+                if len(chunk) < 8:
+                    break
+                frames += chunk[:4] == b"ANMF"
+                size = int.from_bytes(chunk[4:8], "little")
+                at += 8 + size + (size & 1)
+            return max(1, frames)
+    except OSError:
+        return None
+
+
 def _probe_input_resource_policy(src: Path, policy: DecodeResourcePolicy) -> None:
     """Probe dimensions/frames for a backend that does not use Pillow pixels."""
     started_at = time.perf_counter()
@@ -4478,6 +4580,7 @@ def _probe_input_resource_policy(src: Path, policy: DecodeResourcePolicy) -> Non
                 raw.close()
         return
 
+    _check_declared_size(src, policy, started_at)
     with _open_picture(src) as img:
         _enforce_decode_resource_policy(
             img, policy, started_at=started_at, include_all_frames=True,
@@ -5938,8 +6041,12 @@ def count_frames(src: Path) -> int:
     PNG return 1.
     """
     suffix = src.suffix.lower()
-    if suffix in RAW_EXTS or suffix in QOI_EXTS:
+    # pillow-jxl reads JPEG XL animations as one frame, and decodes the whole
+    # file to say so.
+    if suffix in RAW_EXTS or suffix in QOI_EXTS or suffix in JXL_EXTS:
         return 1
+    if suffix in WEBP_EXTS and (frames := _webp_frame_count(src)):
+        return frames
     try:
         with _open_picture(src) as img:
             return _picture_count(img)
@@ -6276,6 +6383,7 @@ def _open_image(
             raise
         return img, meta
 
+    _check_declared_size(src, policy, started_at)
     if suffix in RAW_EXTS and HAS_RAWPY:
         header, data = _decode_isolated(_decode_raw_pixels, str(src), policy)
         img = Image.frombytes(header[0], header[1], data)
@@ -6612,6 +6720,7 @@ def _convert_animated_or_sequence(
         result.format = fmt_pil.lower()
         ext = ext_map.get(fmt, ".jpg")
 
+        _check_declared_size(src, policy, t0)
         with _open_picture(src) as img:
             # Animated output keeps every frame in memory, so its header
             # estimate includes the complete frame set. Extraction writes one
