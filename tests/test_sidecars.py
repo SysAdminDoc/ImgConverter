@@ -268,14 +268,17 @@ def test_adjacent_google_photos_json_ingested(rgb_image, tmp_workdir):
     ("a(2).jpg", "a.jpg.supplemental-metadata(2).json"),
     ("a.jpg", "a.jpg.json"),
     ("a.jpg", "a.json"),
-    ("b.jpg", "b.jpg.supplemental-metadata.json"),
+    ("b.jpg", "b.json"),
+    ("c.jpg", "c.jpg.supplemental-metadata.json"),
 ])
 def test_takeout_sidecars_are_found_under_current_names(tmp_workdir, photo, sidecar):
     from imgconverter import ConvertResult
 
     src = tmp_workdir / photo
     src.write_bytes(b"")
-    title = "a.jpg" if photo != "b.jpg" else "someone-else.jpg"
+    # b.json describes b.png, so it isn't b.jpg's. c's sidecar carries the name the
+    # photo had before Takeout shortened it, and is still c's.
+    title = {"b.jpg": "b.png", "c.jpg": "c with its long original name.jpg"}.get(photo, "a.jpg")
     (tmp_workdir / sidecar).write_text(json.dumps({
         "title": title, "photoTakenTime": {"timestamp": "1718712000"},
     }), encoding="utf-8")
@@ -283,6 +286,6 @@ def test_takeout_sidecars_are_found_under_current_names(tmp_workdir, photo, side
     meta = imgconverter._ingest_adjacent_sidecars(src, {}, result)
     if photo == "b.jpg":
         assert "_gp_timestamp" not in meta
-        assert any("describes someone-else.jpg" in w for w in result.warnings)
+        assert any("describes b.png" in w for w in result.warnings)
     else:
         assert meta["_gp_timestamp"] == 1718712000, result.warnings

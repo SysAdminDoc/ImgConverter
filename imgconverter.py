@@ -7276,7 +7276,11 @@ def _ingest_adjacent_sidecars(
             try:
                 gp_data = json.loads(gp_path.read_text(encoding="utf-8"))
                 title = gp_data.get("title") if isinstance(gp_data, dict) else None
-                if isinstance(title, str) and Path(title).suffix and title.lower() not in {
+                # Only a.json can belong to a.png as well as a.jpg. A sidecar named
+                # after the whole file is that file's, and its title often differs:
+                # Takeout shortens long names and replaces characters on disk.
+                loose = gp_path.name.lower() == f"{src.stem}.json".lower()
+                if loose and isinstance(title, str) and Path(title).suffix and title.lower() not in {
                     src.name.lower(), _takeout_base_name(src)[0].lower(),
                 }:
                     result.warnings.append(
