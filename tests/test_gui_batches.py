@@ -659,3 +659,16 @@ def test_every_control_has_a_name_and_high_contrast_uses_system_colors(window, m
     assert app.palette().color(app.palette().ColorRole.Window).name() == imgconverter.CAT["base"]
     assert app.styleSheet()
     app.setStyleSheet("")
+
+
+def test_the_convert_page_fits_at_the_default_and_minimum_sizes(window, qtbot):
+    from PyQt6.QtWidgets import QApplication
+
+    window.show()
+    for size in ((1240, 820), (760, 560), (1600, 900)):
+        window.resize(*size)
+        for _ in range(4):
+            QApplication.processEvents()
+        bar = window._convert_viewport.parent().horizontalScrollBar()
+        assert bar.maximum() == 0, size
+    assert window.recipe_splitter.orientation() == Qt.Orientation.Horizontal

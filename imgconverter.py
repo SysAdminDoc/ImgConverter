@@ -14100,6 +14100,11 @@ class MainWindow(QMainWindow):
         scroll_layout.setContentsMargins(0, 0, 8, 0)
         scroll_layout.setSpacing(10)
         scroll.setWidget(scroll_widget)
+        self._convert_viewport = scroll.viewport()
+        self._convert_viewport.installEventFilter(self)
+        # Size hints settle when the style is applied and when text changes.
+        self._convert_body = scroll_widget
+        scroll_widget.installEventFilter(self)
 
         # ── Header ──
         header = QFrame()
@@ -14302,7 +14307,7 @@ class MainWindow(QMainWindow):
         self.fmt_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._fmt_values = ["auto", "jpeg", "png", "webp", "avif", "tiff", "jxl"]
         fmt_labels = [
-            self.tr("Auto (JPEG for photos, PNG for transparency)"),
+            self.tr("Auto (JPEG or PNG)"),
             "JPEG", "PNG", "WebP", "AVIF", "TIFF", "JPEG XL"
         ]
         for plugin_fmt in sorted(PLUGIN_ENCODERS):
@@ -14316,7 +14321,7 @@ class MainWindow(QMainWindow):
         self.fmt_combo.setItemData(4, self.tr("Next-gen AV1 codec, best compression ratio"), Qt.ItemDataRole.ToolTipRole)
         self.fmt_combo.setItemData(5, self.tr("Lossless, professional workflows"), Qt.ItemDataRole.ToolTipRole)
         if HAS_JXL:
-            self.fmt_combo.setItemData(6, self.tr("Next-gen JPEG replacement — Safari 17+, Chrome 145+ (flag), Firefox 152+ (Labs)"), Qt.ItemDataRole.ToolTipRole)
+            self.fmt_combo.setItemData(6, self.tr("Next-gen JPEG replacement. Safari 17+, Chrome 155+ and Firefox 158+ show it"), Qt.ItemDataRole.ToolTipRole)
         else:
             model = self.fmt_combo.model()
             model.item(6).setEnabled(False)
@@ -15390,9 +15395,7 @@ class MainWindow(QMainWindow):
         self.workspace_splitter.setOrientation(
             Qt.Orientation.Vertical if compact else Qt.Orientation.Horizontal
         )
-        self.recipe_splitter.setOrientation(
-            Qt.Orientation.Vertical if compact else Qt.Orientation.Horizontal
-        )
+        self._sync_recipe_orientation()
         for object_name in ("historyPageSplitter", "watchPageSplitter", "pluginsPageSplitter", "toolsPageSplitter"):
             page_splitter = self.findChild(QSplitter, object_name)
             if page_splitter is not None:
@@ -15420,6 +15423,33 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._sync_responsive_layout()
+
+    def eventFilter(self, watched, event):
+        if (event.type() == event.Type.Resize and watched is getattr(self, "_convert_viewport", None)) or (
+            event.type() == event.Type.LayoutRequest and watched is getattr(self, "_convert_body", None)
+        ):
+            self._sync_recipe_orientation()
+        return super().eventFilter(watched, event)
+
+    def _sync_recipe_orientation(self):
+        """Source and Output recipe side by side when both fit, else stacked.
+
+        Decided from their real minimum widths, so a longer translation or a
+        bigger font never pushes part of the recipe off to the right.
+        """
+        splitter = getattr(self, "recipe_splitter", None)
+        viewport = getattr(self, "_convert_viewport", None)
+        if splitter is None or viewport is None:
+            return
+        parts = [splitter.widget(index) for index in range(splitter.count())]
+        needed = sum(part.minimumSizeHint().width() for part in parts)
+        needed += splitter.handleWidth() * (len(parts) - 1) + 8  # the page's right margin
+        side_by_side = splitter.orientation() == Qt.Orientation.Horizontal
+        # Stacking changes the scroll bars, so the way back needs some room to spare.
+        room = viewport.width() - (0 if side_by_side else 24)
+        wanted = Qt.Orientation.Horizontal if needed <= room else Qt.Orientation.Vertical
+        if splitter.orientation() != wanted:
+            splitter.setOrientation(wanted)
 
     def _make_stat(self, value: str, label: str) -> QWidget:
         w = QFrame()
