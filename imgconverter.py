@@ -4673,18 +4673,13 @@ def _declared_size(src) -> tuple[int, int] | None:
     return None
 
 
-def _jxl_xmp(src) -> tuple[bytes | None, bool]:
-    """The XMP packet in a JPEG XL file's container, which pillow-jxl-plugin doesn't hand over.
-
-    Returns (packet, False) for a plain ``xml `` box. A Brotli-compressed one
-    (a ``brob`` box) can't be unpacked without another library, so that gives
-    (None, True) and the caller says the packet wasn't copied.
-    """
-    packed = False
+def _jxl_boxes(src) -> list[tuple[bytes, int, int]]:
+    """(kind, body offset, body length) for each top-level box of a JPEG XL container."""
+    boxes = []
     try:
         with open(src, "rb") as fp:
             if fp.read(12) != b"\0\0\0\x0cJXL \r\n\x87\n":
-                return None, False  # a bare codestream has no boxes
+                return boxes  # a bare codestream has no boxes
             end = fp.seek(0, os.SEEK_END)
             at = 12
             for _ in range(256):
@@ -4699,16 +4694,38 @@ def _jxl_xmp(src) -> tuple[bytes | None, bool]:
                     size = end - at
                 if size < header:
                     break
-                if kind == b"xml " and size - header <= 16 * 1024 * 1024:
-                    fp.seek(at + header)
-                    return fp.read(size - header) or None, False
-                if kind == b"brob":
-                    fp.seek(at + header)
-                    packed = packed or fp.read(4) == b"xml "
+                boxes.append((kind, at + header, size - header))
                 at += size
     except OSError:
         pass
+    return boxes
+
+
+def _jxl_xmp(src) -> tuple[bytes | None, bool]:
+    """The XMP packet in a JPEG XL file's container, which pillow-jxl-plugin doesn't hand over.
+
+    Returns (packet, False) for a plain ``xml `` box. A Brotli-compressed one
+    (a ``brob`` box) can't be unpacked without another library, so that gives
+    (None, True) and the caller says the packet wasn't copied.
+    """
+    packed = False
+    try:
+        with open(src, "rb") as fp:
+            for kind, start, length in _jxl_boxes(src):
+                if kind == b"xml " and length <= 16 * 1024 * 1024:
+                    fp.seek(start)
+                    return fp.read(length) or None, False
+                if kind == b"brob":
+                    fp.seek(start)
+                    packed = packed or fp.read(4) == b"xml "
+    except OSError:
+        pass
     return None, packed
+
+
+def _jxl_holds_jpeg(src) -> bool:
+    """Whether a JPEG XL file carries what it takes to rebuild the JPEG it was made from."""
+    return any(kind == b"jbrd" for kind, _start, _length in _jxl_boxes(src))
 
 
 def _check_declared_size(src: Path, policy: DecodeResourcePolicy, started_at: float | None = None) -> None:
@@ -8012,6 +8029,34 @@ def _jpeg_to_jxl(
         _discard_temp_output(jpeg_path)
 
 
+def _jxl_to_jpeg(
+    src: Path, dst: Path, meta: dict, strip_fields: frozenset[str], result: ConvertResult,
+) -> bool:
+    """Give back the JPEG that a repacked JPEG XL file was made from, without decoding it.
+
+    pillow-jxl-plugin rebuilds those bytes when it opens the file, then decodes
+    them, so converting back to JPEG would otherwise encode the picture again.
+    """
+    try:
+        from pillow_jxl import Decoder
+
+        rebuilt, _info, data, _icc, _boxes = Decoder(num_threads=-1)(src.read_bytes())
+        if not rebuilt:
+            return False
+        original = bytes(data)
+        dst.write_bytes(_jpeg_for_repacking(original, meta, strip_fields))
+        if HAS_EXIFTOOL and "all" not in strip_fields:
+            _add_tags(src, dst, meta, result, strip_fields, copy=False)
+        if dst.read_bytes() == original:
+            _warn(result, "jpeg: the original JPEG came back bit for bit from the JPEG XL file")
+        else:
+            _warn(result, "jpeg: the original JPEG's pixels came back from the JPEG XL file; only its metadata changed")
+        return True
+    except Exception as e:
+        _warn(result, f"jpeg: the original JPEG couldn't be rebuilt ({e}), so it was re-encoded")
+        return False
+
+
 def convert_file(
     src: Path,
     output_dir: Path,
@@ -8275,6 +8320,14 @@ def convert_file(
             encoded = repacked = _jpeg_to_jxl(src, temp_path, meta, strip_fields, result)
             if repacked:
                 expected_size = result.dimensions_in
+        if out_fmt == "JPEG" and src_ext in JXL_EXTS and _jxl_holds_jpeg(src):
+            if pixels_changed or dpi or icc_override or quality_mode:
+                _warn(result, "jpeg: re-encoded, because other settings change the image; "
+                              "without them the original JPEG would come back bit for bit")
+            else:
+                encoded = _jxl_to_jpeg(src, temp_path, meta, strip_fields, result)
+                if encoded:
+                    expected_size = result.dimensions_in
         if recompress_lossless and out_fmt == "JPEG" and src_ext in JPEG_EXTS:
             if pixels_changed or dpi or icc_override or quality_mode:
                 result.warnings.append(

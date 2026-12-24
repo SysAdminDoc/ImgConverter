@@ -639,6 +639,54 @@ def test_a_jpeg_that_cannot_be_repacked_is_encoded(tmp_path):
 
 
 @needs_jxl
+def test_a_repacked_jpeg_comes_back_bit_for_bit(photo, tmp_path):
+    packed = convert(photo, tmp_path / "jxl", "jxl").dst
+    result = convert(packed, tmp_path / "back", "jpeg", jpeg_quality=50)
+    assert result.dst.read_bytes() == photo.read_bytes()
+    assert any("came back bit for bit" in warning for warning in result.warnings)
+
+
+@needs_jxl
+def test_a_restored_jpeg_loses_only_the_metadata_asked_for(photo, tmp_path):
+    exif = Image.Exif()
+    exif[0x0112], exif[0x010F] = 6, "SecretMake"
+    exif.get_ifd(0x8825)[1] = "N"
+    exif.get_ifd(0x8825)[2] = (48.0, 51.0, 29.0)
+    with Image.open(photo) as image:
+        image.save(photo, quality="keep", exif=exif)
+    packed = convert(photo, tmp_path / "jxl", "jxl").dst
+    result = convert(packed, tmp_path / "back", "jpeg", strip_fields=frozenset({"gps"}))
+    assert same_pixels(result.dst, photo)
+    with Image.open(result.dst) as image:
+        stored = image.getexif()
+        assert not dict(stored.get_ifd(0x8825))
+        assert stored.get(0x010F) == "SecretMake" and stored[0x0112] == 6
+    assert any("pixels came back" in warning for warning in result.warnings)
+
+
+@needs_jxl
+@pytest.mark.parametrize("change", [
+    {"resize_mode": "scale", "resize_value": 50}, {"brightness": 5}, {"quality_mode": ("target-kb", 2)},
+    {"watermark": "x"},
+], ids=lambda change: next(iter(change)))
+def test_a_changed_jxl_is_encoded_and_says_why(photo, tmp_path, change):
+    packed = convert(photo, tmp_path / "jxl", "jxl").dst
+    result = convert(packed, tmp_path / "back", "jpeg", **change)
+    assert result.dst.read_bytes() != photo.read_bytes()
+    assert any("other settings change the image" in warning for warning in result.warnings)
+
+
+@needs_jxl
+def test_a_jxl_without_a_jpeg_inside_is_encoded(tmp_path):
+    src = tmp_path / "plain.jxl"
+    patches().save(src)
+    result = convert(src, tmp_path, "jpeg")
+    with Image.open(result.dst) as image:
+        assert image.format == "JPEG"
+    assert not any("came back" in warning or "other settings" in warning for warning in result.warnings)
+
+
+@needs_jxl
 def test_jxl_quality_100(tmp_path):
     src = tmp_path / "photo.png"
     patches().save(src)
