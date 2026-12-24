@@ -17,3 +17,4 @@ PyQt6>=6.10
 # resvg-py>=0.6.0            # SVG input
 # pypdfium2>=5.16.0          # PDF input, one picture per page
 # OpenImageIO>=3.2.3         # OpenEXR and DPX/Cineon input
+# gimpformats>=2025          # GIMP XCF input

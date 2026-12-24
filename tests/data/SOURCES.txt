@@ -6,3 +6,8 @@ iphone13pro-hdr.heic
   dedicated it to the public domain:
   https://github.com/imazen/imazen-26 (1000-lilith-photos-general/MANIFEST.tsv)
   Original name: 1069_general_illuminated-castle-night_cinderella-castle-orange_ip13pro_iso500-f1p5_img-7653_2870x3827.heic
+
+gimp-64x64.xcf
+  A one-layer 64 by 64 GIMP file (XCF version 11) from the GimpFormats test
+  files by FHPythonUtils, LGPL-3.0:
+  https://github.com/FHPythonUtils/GimpFormats (test_files/64x64.xcf)

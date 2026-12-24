@@ -6,6 +6,7 @@ All notable changes to ImgConverter will be documented in this file.
 
 ### Added
 
+- **GIMP files convert too.** An XCF comes out as its flattened image, layers blended the way GIMP shows them. It needs `gimpformats`, which the packaged app includes.
 - **OpenEXR and DPX/Cineon files convert too.** EXR renders and log-encoded film scans hold light brighter than white, so they're tone-mapped to normal 8-bit sRGB with highlights rolled off instead of clipped. Log DPX and Cineon files are turned back into linear light first, and other DPX files keep their values. They need `OpenImageIO`, which the packaged app includes.
 - **Photoshop and FITS files convert too.** A PSD comes out as the flattened image Photoshop saved with it (layers aren't exported one by one). FITS images from telescopes and astronomy cameras keep their real 16-bit values, which Pillow alone reads wrong when the file stores them the usual unsigned way, and deeper data is stretched from the darkest to the brightest value.
 - **SVG and PDF files convert too.** An SVG comes out at its own size with its transparency kept, and every page of a PDF becomes its own picture named `<name>-p1`, `<name>-p2` and so on (150 DPI unless you say otherwise). `--render-dpi` draws both at any resolution up to 2400. They need `resvg-py` and `pypdfium2`, which the packaged app includes. Without them a scan now says how many files it left out and what to install, and it does the same for Camera RAW and JPEG XL.

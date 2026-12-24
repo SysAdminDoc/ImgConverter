@@ -20,7 +20,7 @@ OUTPUT = ROOT / "THIRD_PARTY_NOTICES.txt"
 BUNDLED = (
     "PyQt6", "pillow", "pillow-heif", "pillow-jxl-plugin", "rawpy", "watchdog",
     "ImageHash", "ssimulacra2", "c2pa-python", "imagecodecs", "resvg-py", "pypdfium2",
-    "OpenImageIO",
+    "OpenImageIO", "gimpformats",
 )
 # Native libraries inside those wheels. Their license texts come with the
 # wheel's own license files below.

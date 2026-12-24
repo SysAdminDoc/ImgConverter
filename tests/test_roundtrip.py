@@ -421,3 +421,19 @@ def test_exr_and_dpx_come_out_as_8_bit_srgb(tmp_workdir):
             assert row == [round(255 * value) for value in np.linspace(0, 1, 6)]
         else:
             assert row[-1] == 255 and 100 < row[2] < 130  # 18% gray stays mid-gray
+
+
+def test_a_gimp_file_converts_as_its_flattened_image(tmp_workdir):
+    import shutil
+    import imgconverter
+    from pathlib import Path
+    from PIL import Image
+    if not imgconverter.HAS_GIMPFORMATS:
+        pytest.skip("gimpformats isn't installed")
+    xcf = tmp_workdir / "drawing.xcf"
+    shutil.copy(Path(__file__).parent / "data" / "gimp-64x64.xcf", xcf)
+    result = convert_file(xcf, tmp_workdir / "out", opts=imgconverter_options(fmt="png"))
+    assert result.success, result.error
+    with Image.open(result.dst) as image:
+        assert image.size == (64, 64)
+        assert image.convert("RGB").getpixel((32, 32)) == (73, 77, 79)  # the file's tiles are one run of this color

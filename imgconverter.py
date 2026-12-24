@@ -96,10 +96,11 @@ DEP_FLOORS = {
     "resvg_py":     ("resvg-py",           "0.6.0"),      # optional
     "pypdfium2":    ("pypdfium2",          "5.16.0"),     # optional
     "OpenImageIO":  ("OpenImageIO",        "3.2.3"),      # optional
+    "gimpformats":  ("gimpformats",        "2025"),       # optional
 }
 REQUIRED_DEPS = ("PIL", "pillow_heif", "PyQt6")
 OPTIONAL_DEPS = ("rawpy", "pillow_jxl", "c2pa", "watchdog", "imagecodecs", "resvg_py", "pypdfium2",
-                 "OpenImageIO")
+                 "OpenImageIO", "gimpformats")
 
 _CLI_ONLY_EXACT_FLAGS = frozenset({
     "--input", "-i", "--files", "--support-bundle",
@@ -369,6 +370,8 @@ HAS_RESVG = importlib.util.find_spec("resvg_py") is not None
 HAS_PDFIUM = importlib.util.find_spec("pypdfium2") is not None
 # Optional: OpenEXR and DPX/Cineon film scans through OpenImageIO.
 HAS_OIIO = importlib.util.find_spec("OpenImageIO") is not None
+# Optional: GIMP's own XCF files, flattened by gimpformats.
+HAS_GIMPFORMATS = importlib.util.find_spec("gimpformats") is not None
 
 
 # Optional: ExifTool for full metadata transport (MakerNotes, GPS sub-IFDs, IPTC,
@@ -4334,6 +4337,7 @@ PSD_EXTS = {".psd"}
 FITS_EXTS = {".fits", ".fit", ".fts"}
 EXR_EXTS = {".exr"}
 DPX_EXTS = {".dpx", ".cin"}
+XCF_EXTS = {".xcf"}
 QOI_EXTS = {".qoi"}
 
 # Family name -> (extension set, availability flag)
@@ -4357,6 +4361,7 @@ FORMAT_FAMILIES = {
     "FITS":        (FITS_EXTS, True),
     "OpenEXR":     (EXR_EXTS, HAS_OIIO),
     "DPX/Cineon":  (DPX_EXTS, HAS_OIIO),
+    "GIMP XCF":    (XCF_EXTS, HAS_GIMPFORMATS),
 }
 # What to install for a family whose package is missing.
 MISSING_DECODER_HINTS = {
@@ -4366,6 +4371,7 @@ MISSING_DECODER_HINTS = {
     "PDF": "pip install pypdfium2",
     "OpenEXR": "pip install OpenImageIO",
     "DPX/Cineon": "pip install OpenImageIO",
+    "GIMP XCF": "pip install gimpformats",
 }
 
 
@@ -4497,6 +4503,8 @@ def get_supported_extensions() -> set[str]:
         exts |= PDF_EXTS
     if HAS_OIIO:
         exts |= EXR_EXTS | DPX_EXTS
+    if HAS_GIMPFORMATS:
+        exts |= XCF_EXTS
     exts |= set(PLUGIN_DECODERS)
     return exts
 
@@ -4515,6 +4523,8 @@ def get_format_support_summary() -> str:
         families.append("PDF")
     if HAS_OIIO:
         families += ["OpenEXR", "DPX/Cineon"]
+    if HAS_GIMPFORMATS:
+        families.append("GIMP XCF")
     if plugin_summary := get_plugin_capability_summary():
         families.append(plugin_summary)
     return ", ".join(families)
@@ -6845,7 +6855,7 @@ def count_frames(src: Path) -> int:
     suffix = src.suffix.lower()
     # pillow-jxl reads JPEG XL animations as one frame, and decodes the whole
     # file to say so.
-    if suffix in RAW_EXTS | QOI_EXTS | JXL_EXTS | PSD_EXTS | SVG_EXTS | EXR_EXTS | DPX_EXTS:
+    if suffix in RAW_EXTS | QOI_EXTS | JXL_EXTS | PSD_EXTS | SVG_EXTS | EXR_EXTS | DPX_EXTS | XCF_EXTS:
         return 1
     if suffix in WEBP_EXTS and (frames := _webp_frame_count(src)):
         return frames
@@ -7273,6 +7283,17 @@ def _decode_oiio_pixels(src: str, policy: "DecodeResourcePolicy"):
     return (mode, (int(spec.width), int(spec.height)), {}, {}, kind), np.ascontiguousarray(out).tobytes()
 
 
+def _decode_xcf_pixels(src: str, policy: "DecodeResourcePolicy"):
+    """A GIMP XCF file as its flattened image, layers blended the way GIMP shows them."""
+    from gimpformats.gimpXcfDocument import GimpDocument
+
+    started_at = time.perf_counter()
+    document = GimpDocument(src)
+    _check_decode_resource_budget((int(document.width), int(document.height)), "RGBA", 1, policy, started_at)
+    img = document.image.convert("RGBA")
+    return ("RGBA", img.size, {}, {}, "XCF"), img.tobytes()
+
+
 def _fits_card(src: Path, key: bytes) -> float | None:
     """A number from a FITS file's primary header, or None."""
     with open(src, "rb") as fp:
@@ -7358,8 +7379,9 @@ def _open_image(
         return img, meta
     if suffix in PDF_EXTS and HAS_PDFIUM:
         return _PdfPages(src, policy), meta
-    if suffix in EXR_EXTS | DPX_EXTS and HAS_OIIO:
-        header, data = _decode_isolated(_decode_oiio_pixels, str(src), policy)
+    if (suffix in EXR_EXTS | DPX_EXTS and HAS_OIIO) or (suffix in XCF_EXTS and HAS_GIMPFORMATS):
+        decoder = _decode_xcf_pixels if suffix in XCF_EXTS else _decode_oiio_pixels
+        header, data = _decode_isolated(decoder, str(src), policy)
         img = Image.frombytes(header[0], header[1], data)
         img.format = header[4]
         _enforce_decode_resource_policy(img, policy, started_at=started_at, load=True)
@@ -9111,7 +9133,7 @@ class _ThumbnailLoader(QThread):
         sz = self._size
         while (path := self._next_file()) is not None:
             try:
-                drawn = path.suffix.lower() in SVG_EXTS | PDF_EXTS | EXR_EXTS | DPX_EXTS  # not for Pillow
+                drawn = path.suffix.lower() in SVG_EXTS | PDF_EXTS | EXR_EXTS | DPX_EXTS | XCF_EXTS  # not Pillow's
                 with (_open_image(path)[0] if drawn else _open_picture(path)) as img:
                     _enforce_decode_resource_policy(
                         img, DecodeResourcePolicy(), load=True,
@@ -11271,7 +11293,7 @@ def build_format_capability_matrix() -> list[dict[str, object]]:
             entry["metadata"] = "limited (comment and XMP only)"
         elif name == "PSD":
             entry["metadata"] = "limited (the flattened image and its ICC profile; layers are left out)"
-        elif name in ("FITS", "SVG", "PDF", "OpenEXR", "DPX/Cineon"):
+        elif name in ("FITS", "SVG", "PDF", "OpenEXR", "DPX/Cineon", "GIMP XCF"):
             entry["metadata"] = "none (nothing in these maps to EXIF or XMP)"
             if name in MISSING_DECODER_HINTS and not available:
                 entry["support"] = "unavailable"
@@ -13631,6 +13653,8 @@ class MainWindow(QMainWindow):
             missing.append("PDF (pip install pypdfium2)")
         if not HAS_OIIO:
             missing.append("OpenEXR and DPX (pip install OpenImageIO)")
+        if not HAS_GIMPFORMATS:
+            missing.append("GIMP XCF (pip install gimpformats)")
         if missing:
             self._log(f"Optional add-ons unavailable: {', '.join(missing)}")
         if HAS_EXIFTOOL:
