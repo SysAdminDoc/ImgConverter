@@ -6010,7 +6010,9 @@ def _open_image(
                 _check_decode_resource_budget(
                     (int(width), int(height)), "RGB", 1, policy, started_at,
                 )
-            rgb = raw.postprocess(use_camera_wb=True, output_bps=8)
+            # rawpy's default curve is BT.709's. Everything after this treats
+            # the pixels as sRGB, so they need its curve.
+            rgb = raw.postprocess(use_camera_wb=True, output_bps=8, gamma=(2.4, 12.92))
         finally:
             if raw is not None:
                 raw.close()

@@ -94,7 +94,7 @@ def test_raw_input_roundtrips_through_the_rawpy_decoder(tmp_workdir, monkeypatch
     assert result.success, result.error
     assert result.dst is not None
     assert calls["path"] == str(source)
-    assert calls["postprocess"] == {"use_camera_wb": True, "output_bps": 8}
+    assert calls["postprocess"] == {"use_camera_wb": True, "output_bps": 8, "gamma": (2.4, 12.92)}
     assert calls["closed"] is True
     with Image.open(result.dst) as output:
         assert output.size == (8, 6)

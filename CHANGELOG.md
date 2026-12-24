@@ -98,6 +98,7 @@ All notable changes to ImgConverter will be documented in this file.
 - Crash logs leave out folder names with apostrophes in them, and harmless Windows errors no longer create a crash log.
 - Batches of thousands of files no longer slow down as they go. Progress is added to the end of a file per batch instead of rewriting one big file for every step, and a second batch no longer replaces the record of the first, so `--resume` can still pick up an older one.
 - Two crashes at the same moment no longer overwrite each other's crash log.
+- Camera RAW files come out brighter, with the right mid-tones. They were developed with the video (BT.709) curve and then treated as sRGB, which made every RAW conversion darker than it should be.
 
 ### Security
 
