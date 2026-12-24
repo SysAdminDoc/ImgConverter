@@ -162,6 +162,20 @@ def test_a_repeated_error_is_logged_once_and_old_logs_go(crash_logs, capsys):
     assert len(kept) == imgconverter.CRASH_LOGS_KEPT and kept[-1] == newest
 
 
+def test_crashes_at_the_same_moment_keep_their_own_logs(crash_logs, monkeypatch):
+    import datetime
+
+    class StoppedClock(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 24, 1, 50, 0, 123456)
+
+    monkeypatch.setattr(datetime, "datetime", StoppedClock)
+    written = [imgconverter._save_crash_log(f"error {number}") for number in range(10)]
+    assert len(set(written)) == len(crash_logs()) == 10
+    assert crash_logs()[-1] == written[-1]
+
+
 def test_an_error_in_a_thread_is_logged_too(crash_logs, capsys):
     shown = []
     imgconverter._install_crash_handler(lambda error, path: shown.append(error))

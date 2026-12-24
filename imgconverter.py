@@ -8557,15 +8557,25 @@ def _save_crash_log(details: str) -> Path | None:
     """Write a crash log for a bug report. It stays on this computer."""
     from datetime import datetime
     now = datetime.now()
-    path = _crash_dir() / f"crash-{now:%Y%m%d-%H%M%S-%f}.txt"
     head = (
         f"ImgConverter {APP_VERSION}{' (packaged)' if _is_frozen() else ''}\n"
         f"Python {platform.python_version()}, {platform.platform()}\n"
         f"{now.isoformat(timespec='seconds')}\n\n"
     )
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(head + _redact_traceback(details), encoding="utf-8", errors="replace")
+        _crash_dir().mkdir(parents=True, exist_ok=True)
+        # Before Python 3.13 the Windows clock moves about every 0.5 ms, so two
+        # crashes can get the same time. The number after it keeps both.
+        for number in range(100):
+            path = _crash_dir() / f"crash-{now:%Y%m%d-%H%M%S-%f}-{number:02d}.txt"
+            try:
+                with open(path, "x", encoding="utf-8", errors="replace") as file:
+                    file.write(head + _redact_traceback(details))
+                break
+            except FileExistsError:
+                continue
+        else:
+            return None
         for old in sorted(path.parent.glob("crash-*.txt"))[:-CRASH_LOGS_KEPT]:
             old.unlink(missing_ok=True)
     except OSError:
