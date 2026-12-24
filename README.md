@@ -45,14 +45,14 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | WebP | `.webp` | Pillow | Required |
 | TIFF | `.tif` `.tiff` | Pillow | Required |
 | BMP | `.bmp` | Pillow | Required |
-| JPEG 2000 | `.jp2` `.j2k` `.jpx` | Pillow | Required |
+| JPEG 2000 | `.jp2` `.j2k` `.jpx` `.j2c` `.jpc` (HTJ2K too) | Pillow | Required |
 | ICO/CUR | `.ico` `.cur` | Pillow | Required |
 | GIF | `.gif` | Pillow | Required |
 | JPEG XL | `.jxl` | pillow-jxl-plugin | Optional |
 | Camera RAW | `.cr2` `.cr3` `.nef` `.arw` `.dng` `.orf` `.rw2` `.raf` | rawpy/libraw | Optional |
 | QOI | `.qoi` | Pillow | Required |
 
-**Output formats:** JPEG, PNG, WebP, AVIF, TIFF, JPEG XL
+**Output formats:** JPEG, PNG, WebP, AVIF, TIFF, JPEG XL, and HTJ2K (High-Throughput JPEG 2000) when `imagecodecs` is installed. HTJ2K comes out as a bare `.j2c` codestream, the form DICOM and cinema pipelines take. Quality 100 makes it lossless. It has nowhere to keep EXIF, XMP or a color profile, so colors are converted to sRGB and the rest is left out.
 
 **Optional tools:**
 
@@ -65,7 +65,7 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | `c2pa-python` | Native C2PA manifest verification before falling back to `c2patool` | `pip install c2pa-python` |
 | `ssimulacra2` | SSIMULACRA2 perceptual quality metric for `--target-ssimulacra2` | `pip install ssimulacra2` |
 | `ImageHash` | Find similar images, `--dedup-warn` and `--dedup-skip` | `pip install ImageHash` |
-| `imagecodecs` | Jpegli JPEG encoder for `--jpegli` | `pip install imagecodecs` |
+| `imagecodecs` | Jpegli JPEG encoder for `--jpegli`, and HTJ2K output | `pip install imagecodecs` |
 
 Run `imgconverter --install-deps` to install all required + optional Python packages, or `pip install -r requirements.txt`. If a format-specific decoder is missing, that family is skipped gracefully and the app logs which are unavailable. `exiftool` is detected automatically when present on `PATH`; pass `--no-exiftool` to disable the tag-copy pass. It needs version 13.68 or newer. With an older one, metadata is copied without it and each file says why.
 
@@ -244,8 +244,8 @@ python imgconverter.py --history
 | `-i`, `--input` | Source file or directory (enables CLI mode) |
 | `--files PATH...` | One or more selected files/directories, used by shell integration |
 | `-o`, `--output` | Output directory (default: `<input>/converted`) |
-| `-f`, `--format` | Output format: `auto`, `jpeg`, `png`, `webp`, `avif`, `tiff`, `jxl`, or a trusted plugin encoder format |
-| `-q`, `--quality` | JPEG/WebP quality 50–100 (default: 92) |
+| `-f`, `--format` | Output format: `auto`, `jpeg`, `png`, `webp`, `avif`, `tiff`, `jxl`, `htj2k`, or a trusted plugin encoder format |
+| `-q`, `--quality` | JPEG/WebP quality 50 to 100 (default: 92). For HTJ2K, 100 is lossless |
 | `-w`, `--workers` | Parallel worker count (default: min(cpu_count, 8)) |
 | `--in-place` | Convert next to originals and move each original to the Recycle Bin. Can't be combined with `--output` or `--proof` |
 | `--recursive` | Scan subdirectories (default) |

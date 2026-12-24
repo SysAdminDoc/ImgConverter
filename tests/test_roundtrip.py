@@ -256,3 +256,42 @@ def test_converted_files_keep_the_original_dates(tmp_workdir, in_place, fake_tra
     again = imgconverter.convert_file(
         result.dst, tmp_workdir / "today", opts=imgconverter.ConvertOptions(fmt="png", keep_dates=False))
     assert again.dst.stat().st_mtime_ns > taken
+
+
+def test_htj2k_is_lossless_at_quality_100_and_smaller_below(tmp_workdir, monkeypatch, capsys):
+    import imgconverter
+    if imgconverter._htj2k_codec() is None:
+        pytest.skip("imagecodecs isn't installed")
+    import imagecodecs
+    import numpy as np
+    from PIL import Image
+
+    source = tmp_workdir / "photo.png"
+    picture = Image.merge("RGB", (
+        Image.linear_gradient("L").resize((96, 64)),
+        Image.radial_gradient("L").resize((96, 64)),
+        Image.linear_gradient("L").rotate(90).resize((96, 64)),
+    ))
+    picture.save(source)
+    pixels = np.asarray(picture)
+
+    lossless = convert_file(source, tmp_workdir / "lossless",
+                            opts=imgconverter.ConvertOptions(fmt="htj2k", jpeg_quality=100))
+    lossy = convert_file(source, tmp_workdir / "lossy",
+                         opts=imgconverter.ConvertOptions(fmt="htj2k", jpeg_quality=60))
+    assert lossless.success and lossy.success, (lossless.error, lossy.error)
+    assert lossless.dst.suffix == ".j2c"
+    data = lossless.dst.read_bytes()
+    assert data[:4] == b"\xff\x4f\xff\x51"
+    assert (imagecodecs.htj2k_decode(data) == pixels).all()
+    assert lossy.dst.stat().st_size < lossless.dst.stat().st_size
+    decoded = imagecodecs.htj2k_decode(lossy.dst.read_bytes())
+    assert 0 < np.abs(decoded.astype(int) - pixels).mean() < 4
+
+    monkeypatch.setattr(imgconverter, "_htj2k_codec", lambda: None)
+    args = imgconverter._build_parser().parse_args(
+        ["--input", str(source), "--format", "htj2k", "--output", str(tmp_workdir / "none")])
+    with pytest.raises(SystemExit) as exc:
+        imgconverter._run_cli(args)
+    assert exc.value.code == imgconverter.EXIT_DEP_MISSING
+    assert "pip install imagecodecs" in capsys.readouterr().err

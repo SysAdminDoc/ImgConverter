@@ -876,6 +876,7 @@ def build_backend_info(benchmark_path: Path | None = None) -> dict[str, object]:
                 "avif": HAS_AVIF,
                 "tiff": True,
                 "jxl": HAS_JXL,
+                "htj2k": _htj2k_codec() is not None,
             },
         },
         "vips": {
@@ -2488,8 +2489,40 @@ def _jpegli_bytes(img: Image.Image, arguments: dict) -> bytes:
     return data[:2] + extra + data[2:]
 
 
+def _htj2k_codec():
+    """imagecodecs' HTJ2K module (OpenJPH) when it is installed and working, else None."""
+    try:
+        from imagecodecs import _htj2k
+    except ImportError:
+        return None
+    return _htj2k if getattr(_htj2k.HTJ2K, "available", False) else None
+
+
+HTJ2K_MISSING = "HTJ2K output requires imagecodecs (pip install imagecodecs)"
+
+
+def _htj2k_bytes(img: Image.Image, arguments: dict) -> bytes:
+    """A bare HTJ2K codestream. Quality 100 is lossless; below that it works like JPEG quality."""
+    import numpy as np
+
+    codec = _htj2k_codec()
+    if codec is None:
+        raise RuntimeError(HTJ2K_MISSING)
+    quality = int(arguments.get("quality", 92))
+    # imagecodecs reads a level of 1 or less as a quantization step, not a quality.
+    level = 0 if quality >= 100 else max(quality, 2)
+    return bytes(codec.htj2k_encode(np.asarray(img), level=level))
+
+
 def _write_image(img: Image.Image, target, fmt_pil: str, arguments: dict) -> None:
-    """``img.save``, except that a JPEG asked to use Jpegli is written by imagecodecs."""
+    """``img.save``, except that a JPEG asked to use Jpegli is written by imagecodecs, and so is HTJ2K."""
+    if fmt_pil == "HTJ2K":
+        data = _htj2k_bytes(img, arguments)
+        if hasattr(target, "write"):
+            target.write(data)
+        else:
+            Path(target).write_bytes(data)
+        return
     if "jpegli" in arguments:
         arguments = dict(arguments)
         if arguments.pop("jpegli") and fmt_pil == "JPEG" and img.mode in ("L", "RGB") and _jpegli_encoder():
@@ -2553,6 +2586,7 @@ FORMAT_MODES = {
     "AVIF": ("L", "RGB", "RGBA"),
     "TIFF": ("1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I", "F", "CMYK", "LAB"),
     "JXL": ("L", "LA", "RGB", "RGBA", "I;16"),
+    "HTJ2K": ("L", "RGB", "RGBA", "I;16"),
 }
 # Things about the pixels that Pillow doesn't pass on. See _pixel_facts.
 PIXEL_FACTS = ("bit_depth", "color_code", "white_is_zero")
@@ -2964,10 +2998,12 @@ def _fit_for_format(
     profile = meta.get("icc_profile")
     if not gray and img.mode not in modes and img.mode not in ("P", "PA", "RGBA"):
         img = _to_srgb(img, meta, result)
-    elif profile and out_fmt == "JXL":
+    elif profile and out_fmt in ("JXL", "HTJ2K"):
         if not _profile_is_srgb(profile) and _profile_space(profile) != "GRAY":
             _warn(result, "jxl: colors were converted to sRGB, "
-                          "because the JPEG XL writer can't store a color profile")
+                          "because the JPEG XL writer can't store a color profile" if out_fmt == "JXL" else
+                          "htj2k: colors were converted to sRGB, "
+                          "because an HTJ2K codestream can't store a color profile")
         img = _to_srgb(img, meta, result)
         meta.pop("icc_profile", None)
     elif profile and gray and (
@@ -4274,7 +4310,7 @@ PNG_EXTS   = {".png"}
 WEBP_EXTS  = {".webp"}
 TIFF_EXTS  = {".tif", ".tiff"}
 BMP_EXTS   = {".bmp"}
-JP2_EXTS   = {".jp2", ".j2k", ".jpx"}
+JP2_EXTS   = {".jp2", ".j2k", ".jpx", ".j2c", ".jpc"}
 ICO_EXTS   = {".ico", ".cur"}
 GIF_EXTS   = {".gif"}
 
@@ -7281,6 +7317,8 @@ def _multiframe_save_kwargs(
         else:
             save_kwargs["quality"] = opts.jpeg_quality
         save_kwargs["method"] = 4
+    elif fmt_pil == "HTJ2K":
+        save_kwargs = {"quality": opts.jpeg_quality}
     elif fmt_pil == "TIFF":
         if opts.tiff_compression == "lzw":
             save_kwargs["compression"] = "tiff_lzw"
@@ -7416,9 +7454,11 @@ def _convert_animated_or_sequence(
 
         from PIL import ImageSequence
         ext_map = {"jpeg": ".jpg", "png": ".png", "webp": ".webp",
-                   "avif": ".avif", "tiff": ".tiff", "jxl": ".jxl"}
+                   "avif": ".avif", "tiff": ".tiff", "jxl": ".jxl", "htj2k": ".j2c"}
         fmt_pil = {"jpeg": "JPEG", "png": "PNG", "webp": "WEBP",
-                   "avif": "AVIF", "tiff": "TIFF", "jxl": "JXL"}.get(fmt, "JPEG")
+                   "avif": "AVIF", "tiff": "TIFF", "jxl": "JXL", "htj2k": "HTJ2K"}.get(fmt, "JPEG")
+        if fmt_pil == "HTJ2K" and _htj2k_codec() is None:
+            raise RuntimeError(HTJ2K_MISSING)
         result.format = fmt_pil.lower()
         ext = ext_map.get(fmt, ".jpg")
 
@@ -8326,6 +8366,10 @@ def convert_file(
             if not HAS_JXL:
                 raise RuntimeError("JPEG XL output requires pillow-jxl-plugin (pip install pillow-jxl-plugin)")
             out_fmt = "JXL"
+        elif fmt == "htj2k":
+            if _htj2k_codec() is None:
+                raise RuntimeError(HTJ2K_MISSING)
+            out_fmt = "HTJ2K"
         else:
             raise RuntimeError(f"Unsupported output format: {fmt}")
         result.format = str(out_fmt).lower()
@@ -8364,7 +8408,8 @@ def convert_file(
             _journal_transition(opts, src, "skipped", result=result)
             return result
 
-        ext_map = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "AVIF": ".avif", "TIFF": ".tiff", "JXL": ".jxl"}
+        ext_map = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "AVIF": ".avif", "TIFF": ".tiff", "JXL": ".jxl",
+                   "HTJ2K": ".j2c"}
         ext = getattr(plugin_encoder, "extension", None) if plugin_encoder is not None else ext_map.get(out_fmt, ".jpg")
 
         # Build output path — in-place writes next to the source file
@@ -8492,6 +8537,10 @@ def convert_file(
             elif out_fmt == "PNG":
                 save_kwargs["optimize"] = True
                 save_kwargs["compress_level"] = png_compress_level
+            elif out_fmt == "HTJ2K":
+                save_kwargs = {"quality": jpeg_quality}
+                if preserve_metadata and (meta.get("exif") or meta.get("xmp")):
+                    _warn(result, "htj2k: an HTJ2K codestream has no room for EXIF or XMP, so they were left out")
             elif out_fmt == "WEBP":
                 if lossless_webp:
                     save_kwargs["lossless"] = True
@@ -8603,7 +8652,7 @@ def convert_file(
         # ExifTool pass: maker notes, IPTC and whatever else Pillow can't carry,
         # plus values from a Google Photos sidecar. One run for all of it.
         tagged = False
-        if HAS_EXIFTOOL and preserve_metadata and not repacked:
+        if HAS_EXIFTOOL and preserve_metadata and not repacked and out_fmt != "HTJ2K":
             tagged = _add_tags(
                 src, temp_path, meta, result, strip_fields,
                 copy=copy_tags and not encoded, dpi=dpi)
@@ -9660,7 +9709,7 @@ QUEUE_SCHEMA = 1
 HASH_CACHE_SCHEMA = 2
 WATCH_STATE_SCHEMA = 1
 
-FORMAT_CHOICES = ("auto", "jpeg", "png", "webp", "avif", "tiff", "jxl")
+FORMAT_CHOICES = ("auto", "jpeg", "png", "webp", "avif", "tiff", "jxl", "htj2k")
 TIFF_COMPRESSION_CHOICES = ("none", "lzw", "deflate")
 RESIZE_MODE_CHOICES = ("max_dim", "scale")
 AVIF_CODEC_CHOICES = ("auto", "aom", "rav1e", "svt")
@@ -10951,7 +11000,11 @@ def build_format_capability_matrix() -> list[dict[str, object]]:
         elif name == "GIF":
             entry["metadata"] = "limited (comment and XMP only)"
         elif name == "JPEG 2000":
-            entry["metadata"] = "limited (ICC only, no EXIF via Pillow)"
+            entry["output"] = _htj2k_codec() is not None
+            entry["metadata"] = ("limited (ICC only, no EXIF via Pillow); "
+                                 "HTJ2K output (.j2c) is a bare codestream and keeps none")
+            if not entry["output"]:
+                entry["install_hint"] = "pip install imagecodecs (for HTJ2K output)"
         elif name == "AVIF":
             entry["output"] = HAS_AVIF
             if not HAS_AVIF:
@@ -11447,7 +11500,8 @@ def _apply_preset_to_gui_controls(window, preset: dict):
 
 # ── Disk Space Estimation ─────────────────────────────────────────────────────
 
-SIZE_ESTIMATE_FACTORS = {"jpeg": 0.8, "auto": 0.8, "png": 1.2, "webp": 0.7, "avif": 0.5, "tiff": 1.5, "jxl": 0.45}
+SIZE_ESTIMATE_FACTORS = {"jpeg": 0.8, "auto": 0.8, "png": 1.2, "webp": 0.7, "avif": 0.5, "tiff": 1.5, "jxl": 0.45,
+                         "htj2k": 0.8}
 
 
 def _estimate_output_size(total_input_bytes: int, fmt: str) -> int:
@@ -15180,6 +15234,10 @@ class MainWindow(QMainWindow):
             self.tr("Auto (JPEG or PNG)"),
             "JPEG", "PNG", "WebP", "AVIF", "TIFF", "JPEG XL"
         ]
+        if _htj2k_codec() is not None:
+            self._fmt_values.append("htj2k")
+            fmt_labels.append("HTJ2K")
+        first_plugin = len(self._fmt_values)
         for plugin_fmt in sorted(PLUGIN_ENCODERS):
             self._fmt_values.append(plugin_fmt)
             fmt_labels.append(self.tr("Plugin: {}").format(plugin_fmt))
@@ -15196,7 +15254,13 @@ class MainWindow(QMainWindow):
             model = self.fmt_combo.model()
             model.item(6).setEnabled(False)
             self.fmt_combo.setItemData(6, self.tr("Requires pillow-jxl-plugin (pip install pillow-jxl-plugin)"), Qt.ItemDataRole.ToolTipRole)
-        for idx, plugin_fmt in enumerate(self._fmt_values[7:], start=7):
+        if "htj2k" in self._fmt_values:
+            self.fmt_combo.setItemData(
+                self._fmt_values.index("htj2k"),
+                self.tr("High-Throughput JPEG 2000 for DICOM and cinema work. Quality 100 is lossless. "
+                        "Keeps no metadata"),
+                Qt.ItemDataRole.ToolTipRole)
+        for idx, plugin_fmt in enumerate(self._fmt_values[first_plugin:], start=first_plugin):
             encoder = PLUGIN_ENCODERS[plugin_fmt]
             self.fmt_combo.setItemData(
                 idx,
@@ -16487,7 +16551,7 @@ class MainWindow(QMainWindow):
     def _review_output_label(self) -> tuple[str, str]:
         fmt = self._fmt_values[self.fmt_combo.currentIndex()] if hasattr(self, "_fmt_values") else "auto"
         ext_map = {"jpeg": "JPEG", "png": "PNG", "webp": "WebP",
-                   "avif": "AVIF", "tiff": "TIFF", "jxl": "JXL", "auto": "Auto"}
+                   "avif": "AVIF", "tiff": "TIFF", "jxl": "JXL", "htj2k": "HTJ2K", "auto": "Auto"}
         return fmt, ext_map.get(fmt, fmt.upper())
 
     def _fill_review_rows(self, generation: int, start: int):
@@ -17230,9 +17294,11 @@ class MainWindow(QMainWindow):
         is_avif = idx == 4
         is_tiff = idx == 5
         is_jxl = idx == 6
+        values = getattr(self, "_fmt_values", ())
+        is_htj2k = 0 <= idx < len(values) and values[idx] == "htj2k"
 
-        # Quality slider: JPEG, WebP, AVIF, JXL, Auto
-        show_quality = is_auto or is_jpeg or is_webp or is_avif or is_jxl
+        # Quality slider: JPEG, WebP, AVIF, JXL, HTJ2K, Auto
+        show_quality = is_auto or is_jpeg or is_webp or is_avif or is_jxl or is_htj2k
         self.quality_desc_label.setVisible(show_quality)
         self.quality_slider.setVisible(show_quality)
         self.quality_label.setVisible(show_quality)
@@ -17246,6 +17312,8 @@ class MainWindow(QMainWindow):
             self.quality_desc_label.setText(self.tr("AVIF quality"))
         elif is_jxl:
             self.quality_desc_label.setText(self.tr("JXL quality"))
+        elif is_htj2k:
+            self.quality_desc_label.setText(self.tr("HTJ2K quality"))
         else:
             self.quality_desc_label.setText(self.tr("Quality"))
 
@@ -18823,7 +18891,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", type=str, help="Output directory (default: <input>/converted)")
     p.add_argument("-f", "--format", type=str, default="auto",
                    help="Output format (default: auto)")
-    p.add_argument("-q", "--quality", type=int, default=92, help="JPEG/WebP quality 50-100 (default: 92)")
+    p.add_argument("-q", "--quality", type=int, default=92, help="JPEG/WebP quality 50-100 (default: 92); for HTJ2K, 100 is lossless")
     p.add_argument("-w", "--workers", type=int, default=min(os.cpu_count() or 4, 8),
                    help="Parallel worker count (default: min(cpu_count, 8))")
     p.add_argument("--in-place", action="store_true", help=f"Convert next to originals and move each original to the {TRASH_NAME}")
@@ -21730,7 +21798,11 @@ def _run_cli(args):
               "Run: imgconverter --install-deps", file=sys.stderr)
         sys.exit(EXIT_DEP_MISSING)
 
-    built_in_formats = {"auto", "jpeg", "png", "webp", "avif", "tiff", "jxl"}
+    if args.format == "htj2k" and _htj2k_codec() is None:
+        print(f"[ERROR] {HTJ2K_MISSING}", file=sys.stderr)
+        sys.exit(EXIT_DEP_MISSING)
+
+    built_in_formats = set(FORMAT_CHOICES)
     if args.format not in built_in_formats and args.format not in PLUGIN_ENCODERS:
         print(f"[ERROR] Unsupported output format: {args.format}", file=sys.stderr)
         sys.exit(EXIT_INPUT_ERROR)

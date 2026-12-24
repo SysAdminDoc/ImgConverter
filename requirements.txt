@@ -13,4 +13,4 @@ PyQt6>=6.10
 # rawpy>=0.28.0              # Camera RAW (CR2/CR3/NEF/ARW/DNG/...)
 # watchdog>=6.0              # Lower-latency watch mode events
 # c2pa-python>=0.35          # Native C2PA manifest verification
-# imagecodecs>=2026.11.11    # Jpegli JPEG encoder (--jpegli)
+# imagecodecs>=2026.11.11    # Jpegli JPEG encoder (--jpegli) and HTJ2K output

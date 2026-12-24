@@ -791,3 +791,18 @@ def test_the_convert_page_fits_at_the_default_and_minimum_sizes(window, qtbot):
         bar = window._convert_viewport.parent().horizontalScrollBar()
         assert bar.maximum() == 0, size
     assert window.recipe_splitter.orientation() == Qt.Orientation.Horizontal
+
+
+def test_htj2k_is_offered_only_when_imagecodecs_can_write_it(window, monkeypatch):
+    if imgconverter._htj2k_codec() is None:
+        pytest.skip("imagecodecs isn't installed")
+    window.fmt_combo.setCurrentIndex(window._fmt_values.index("htj2k"))
+    assert window.quality_slider.isVisibleTo(window)
+    assert window._review_output_label() == ("htj2k", "HTJ2K")
+
+    monkeypatch.setattr(imgconverter, "_htj2k_codec", lambda: None)
+    plain = imgconverter.MainWindow()
+    try:
+        assert "htj2k" not in plain._fmt_values
+    finally:
+        plain.close()

@@ -59,7 +59,9 @@ def collect_module(module_name):
 for bundled_module in BUNDLED:
     hiddenimports.append(bundled_module)
     collect_module(bundled_module)
-hiddenimports.append('imagecodecs._jpegli')
+# PyInstaller can't see the Cython modules these import, so name them all.
+hiddenimports += ['imagecodecs._jpegli', 'imagecodecs._htj2k',
+                  'imagecodecs._shared', 'imagecodecs._shared_cython']
 
 
 a = Analysis(
