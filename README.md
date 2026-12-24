@@ -450,4 +450,6 @@ Source Directory          ImgConverter                 Output
 
 ## License
 
-MIT
+ImgConverter's own code is MIT licensed (see [LICENSE](LICENSE)).
+
+The Windows exe also contains PyQt6, pillow-jxl-plugin and the x265 encoder, which are under the GNU GPL. That makes the exe as a whole GPL v3 software. [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) lists every bundled component with its license and where to get its source. It ships beside the exe in each release, and the Tools page opens it from "Third-party licenses".

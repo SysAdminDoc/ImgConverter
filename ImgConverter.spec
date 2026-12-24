@@ -10,7 +10,12 @@ missing = [name for name in BUNDLED if importlib.util.find_spec(name) is None]
 if missing:
     raise SystemExit(f"Can't build without {', '.join(missing)}. Run: pip install .[all,dev]")
 
-datas = [('icon.png', '.'), ('icon.ico', '.')]
+# Every bundled component with its license and source, rebuilt from the
+# packages that go into this build.
+import runpy
+runpy.run_path(str(Path(SPECPATH) / 'tools' / 'third_party_notices.py'), run_name='__main__')
+
+datas = [('icon.png', '.'), ('icon.ico', '.'), ('THIRD_PARTY_NOTICES.txt', '.')]
 datas.append(('translations/imgconverter_es.qm', 'translations'))
 binaries = []
 hiddenimports = []
@@ -78,3 +83,7 @@ exe = EXE(
     entitlements_file=None,
     icon=['icon.ico'],
 )
+
+# The release carries the notices beside the exe as well as inside it.
+import shutil
+shutil.copy2(Path(SPECPATH) / 'THIRD_PARTY_NOTICES.txt', Path(DISTPATH) / 'THIRD_PARTY_NOTICES.txt')

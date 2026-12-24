@@ -3104,6 +3104,16 @@ def _resolve_gui_locale(explicit: str | None = None) -> str:
     return preference if preference != "system" else _system_gui_locale()
 
 
+def _third_party_notices_path() -> Path | None:
+    """THIRD_PARTY_NOTICES.txt inside the packaged app, beside it, or in a checkout."""
+    roots = [Path(meipass)] if (meipass := getattr(sys, "_MEIPASS", None)) else []
+    if getattr(sys, "frozen", False):
+        roots.append(Path(sys.executable).resolve().parent)
+    roots.append(Path(__file__).resolve().parent)
+    return next((root / "THIRD_PARTY_NOTICES.txt" for root in roots
+                 if (root / "THIRD_PARTY_NOTICES.txt").is_file()), None)
+
+
 def _translation_catalog_path(locale: str) -> Path | None:
     """Locate a compiled catalog in source, wheel, or PyInstaller layouts."""
     if locale == "en":
@@ -13749,6 +13759,13 @@ class MainWindow(QMainWindow):
         update_note.setObjectName("dialogHint")
         update_note.setWordWrap(True)
         update_layout.addWidget(update_note)
+        if notices := _third_party_notices_path():
+            notices_btn = QPushButton(self.tr("Third-party licenses"))
+            notices_btn.setObjectName("secondaryBtn")
+            notices_btn.setAccessibleName(self.tr("Third-party licenses"))
+            notices_btn.setToolTip(self.tr("The software ImgConverter includes, with each license and its source"))
+            notices_btn.clicked.connect(lambda _checked=False, path=str(notices): _open_path(path))
+            update_layout.addWidget(notices_btn, 0, Qt.AlignmentFlag.AlignLeft)
         body.addWidget(update_card)
 
         detail_split = QSplitter(Qt.Orientation.Horizontal)

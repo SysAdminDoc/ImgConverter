@@ -836,6 +836,26 @@ class TestPyInstallerGuards:
         spec = (root / "ImgConverter.spec").read_text(encoding="utf-8")
         assert "runtime_hooks=['packaging/runtime_hook_mp.py']" in spec
 
+    def test_third_party_notices_list_every_bundled_component(self, tmp_path):
+        import runpy
+        from importlib import metadata
+        import imgconverter
+
+        root = Path(__file__).resolve().parents[1]
+        tool = runpy.run_path(str(root / "tools" / "third_party_notices.py"))
+        text = tool["main"](tmp_path / "NOTICES.txt").read_text(encoding="utf-8")
+        for name in tool["BUNDLED"]:
+            try:
+                dist = metadata.distribution(name)
+            except metadata.PackageNotFoundError:
+                continue
+            _, found, rest = text.partition(f"\n{dist.metadata['Name']} {dist.version}\n")
+            assert found, name
+            license_line, source_line = rest.split("\n")[:2]
+            assert license_line.startswith("License: ") and source_line.startswith("Source: http"), name
+        assert "GNU GENERAL PUBLIC LICENSE" in text
+        assert imgconverter._third_party_notices_path() == root / "THIRD_PARTY_NOTICES.txt"
+
     def test_install_deps_refuses_frozen_executable(self, monkeypatch, capsys):
         import imgconverter
 
