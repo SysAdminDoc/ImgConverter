@@ -1,0 +1,8 @@
+Test images and where they come from
+
+iphone13pro-hdr.heic
+  An iPhone 13 Pro HDR photo with Apple's HDR gain map and maker note tags 33
+  and 48. It is image 1069 of the imazen-26 corpus by Lilith River, who
+  dedicated it to the public domain:
+  https://github.com/imazen/imazen-26 (1000-lilith-photos-general/MANIFEST.tsv)
+  Original name: 1069_general_illuminated-castle-night_cinderella-castle-orange_ip13pro_iso500-f1p5_img-7653_2870x3827.heic

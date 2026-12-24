@@ -1,4 +1,5 @@
 """An in-place run must never lose a picture, whatever goes wrong around it."""
+import io
 import json
 import math
 import multiprocessing
@@ -1009,6 +1010,41 @@ def test_an_ultra_hdr_jpeg_keeps_its_gain_map_when_resized(tmp_path, monkeypatch
     result = convert_file(src, tmp_path / "plain", opts=ConvertOptions(
         fmt="jpeg", resize_mode="scale", resize_value=50))
     assert any("HDR layer was left out" in w and "pyvips" in w for w in result.warnings), result.warnings
+
+
+@pytest.mark.skipif(not imgconverter.UHDR_READY, reason="needs libvips 8.18 with Ultra HDR")
+def test_an_iphone_hdr_photo_becomes_an_ultra_hdr_jpeg(tmp_path):
+    pyvips = imgconverter.pyvips
+    src = Path(__file__).parent / "data" / "iphone13pro-hdr.heic"
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(
+        fmt="jpeg", resize_mode="max_dim", resize_value=1024))
+    assert result.success, result.error
+    assert not any("HDR layer" in w for w in result.warnings), result.warnings
+    assert not list((tmp_path / "out").glob("*.gainmap.heic"))
+    out = pyvips.Image.new_from_file(str(result.dst))
+    assert (out.width, out.height) == (767, 1024)
+    assert out.get_typeof("icc-profile-data")  # still Display P3, so SDR colors match
+
+    # Apple's documented headroom for this photo's maker note (tag 33 = 48400/65123 < 1,
+    # tag 48 = 3344/542911 <= 0.01) is 2 ** (1.8 - 20 * tag48).
+    headroom = 2 ** (1.8 - 20 * 3344 / 542911)
+    assert out.get("gainmap-max-content-boost")[0] == pytest.approx(headroom, rel=0.001)
+    # Each stored value g brightens by 1 + (headroom - 1) * srgb_to_linear(g) on an iPhone.
+    # The Ultra HDR map must ask for the same boost: headroom ** (value / 255).
+    heif = pillow_heif.open_heif(str(src))
+    apple = heif.get_aux_image(heif.info["aux"]["urn:com:apple:photo:2020:aux:hdrgainmap"][0]).to_pillow()
+    with Image.open(io.BytesIO(out.get("gainmap-data"))) as stored:
+        ours = stored.convert("L")
+    apple = apple.convert("L").resize(ours.size, Image.Resampling.BOX)
+    checked = 0
+    for x, y in ((ours.width * i // 9, ours.height * j // 9) for i in range(1, 9) for j in range(1, 9)):
+        g = apple.getpixel((x, y)) / 255
+        linear = g / 12.92 if g <= 0.04045 else ((g + 0.055) / 1.055) ** 2.4
+        expected = 1 + (headroom - 1) * linear
+        assert headroom ** (ours.getpixel((x, y)) / 255) == pytest.approx(expected, rel=0.08, abs=0.05)
+        checked += expected > 1.2
+    assert checked >= 3  # some sampled points really are brightened
+    assert 1.5 < out.uhdr2scRGB().max() <= headroom * 1.1
 
 
 def test_an_iphone_hdr_layer_is_found(tmp_path):

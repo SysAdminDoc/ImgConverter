@@ -6375,11 +6375,17 @@ def _save_jpeg_with_gain_map(
     it evenly. Returns "" when it worked, otherwise why it didn't.
     """
     try:
-        source = pyvips.Image.new_from_file(str(src))
-        if not source.get_typeof("gainmap-data"):
-            return "libvips found no gain map in the original"
-        with Image.open(io.BytesIO(source.get("gainmap-data"))) as stored:
-            gain = stored.convert("L" if stored.mode in ("1", "L") else "RGB")
+        if src.suffix.lower() in HEIC_EXTS:
+            gain, fields = _apple_gain_map(src)
+        else:
+            source = pyvips.Image.new_from_file(str(src))
+            if not source.get_typeof("gainmap-data"):
+                return "libvips found no gain map in the original"
+            with Image.open(io.BytesIO(source.get("gainmap-data"))) as stored:
+                gain = stored.convert("L" if stored.mode in ("1", "L") else "RGB")
+            fields = {field: (source.get_typeof(field), source.get(field))
+                      for field in source.get_fields()
+                      if field.startswith("gainmap-") and field != "gainmap-data"}
         if orientation in _ORIENTATION_TURNS:
             gain = gain.transpose(_ORIENTATION_TURNS[orientation])
         base = img if img.mode == "RGB" else img.convert("RGB")
@@ -6392,11 +6398,10 @@ def _save_jpeg_with_gain_map(
         image = pyvips.Image.new_from_memory(
             base.tobytes(), base.width, base.height, 3, "uchar",
         ).copy(interpretation="srgb")
-        for field in source.get_fields():
-            if field.startswith("gainmap-") and field != "gainmap-data":
-                image.set_type(source.get_typeof(field), field, source.get(field))
+        for field, (kind, value) in fields.items():
+            image.set_type(kind, field, value)
         image.set_type(pyvips.GValue.blob_type, "gainmap-data", encoded.getvalue())
-        image.set_type(source.get_typeof("gainmap-scale-factor") or pyvips.GValue.gint_type,
+        image.set_type(fields.get("gainmap-scale-factor", (pyvips.GValue.gint_type,))[0],
                        "gainmap-scale-factor", scale)
         for key, field in (("exif", "exif-data"), ("icc_profile", "icc-profile-data"), ("xmp", "xmp-data")):
             if value := arguments.get(key):
@@ -6408,11 +6413,78 @@ def _save_jpeg_with_gain_map(
             interlace=bool(arguments.get("progressive")),
             subsample_mode="off" if arguments.get("subsampling") == 0 else "on",
         )
-        _add_gain_map_xmp(path, {field: source.get(field) for field in source.get_fields()
-                                 if field.startswith("gainmap-") and field != "gainmap-data"})
+        _add_gain_map_xmp(path, {field: value for field, (_kind, value) in fields.items()})
         return ""
-    except (pyvips.Error, OSError, ValueError) as exc:
+    except (pyvips.Error, OSError, ValueError, NotImplementedError) as exc:
         return str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+
+
+_APPLE_GAIN_MAP = "urn:com:apple:photo:2020:aux:hdrgainmap"
+
+
+def _apple_maker_values(note: bytes, tags) -> dict:
+    """Rational values of the given tags in an Apple iOS maker note."""
+    if not note or not bytes(note).startswith(b"Apple iOS\0"):
+        return {}
+    note = bytes(note)
+    order = ">" if note[12:14] == b"MM" else "<"
+    found = {}
+    for i in range(struct.unpack(order + "H", note[14:16])[0]):
+        at = 16 + 12 * i
+        if at + 12 > len(note):
+            break
+        tag, kind, _count, offset = struct.unpack(order + "HHII", note[at:at + 12])
+        if tag in tags and kind in (5, 10) and offset + 8 <= len(note):
+            num, den = struct.unpack(order + ("ii" if kind == 10 else "II"), note[offset:offset + 8])
+            if den:
+                found[tag] = num / den
+    return found
+
+
+def _apple_gain_map(src: Path):
+    """An iPhone HDR photo's gain map, re-encoded the Ultra HDR way, and its libvips fields.
+
+    Apple brightens a linear pixel by 1 + (headroom - 1) * g, with g the stored
+    value through the sRGB curve and the headroom worked out from maker note
+    tags 33 and 48 (Apple's "Applying Apple HDR effect to your photos"; checked
+    against johncf/apple-hdr-heic, MIT). Ultra HDR stores log2(boost) /
+    log2(headroom) for a gain from 1 up to the headroom.
+    """
+    heif = pillow_heif.open_heif(str(src))
+    ids = (heif.info.get("aux") or {}).get(_APPLE_GAIN_MAP)
+    if not ids:
+        raise ValueError("the photo has no Apple gain map")
+    stored = heif.get_aux_image(ids[0]).to_pillow().convert("L")
+    with Image.open(src) as picture:
+        note = picture.getexif().get_ifd(0x8769).get(0x927C)
+    values = _apple_maker_values(note, (33, 48))
+    if len(values) < 2:
+        raise ValueError("the maker note has no HDR headroom")
+    maker33, maker48 = values[33], values[48]
+    if maker33 < 1.0:
+        stops = -20.0 * maker48 + 1.8 if maker48 <= 0.01 else -0.101 * maker48 + 1.601
+    else:
+        stops = -70.0 * maker48 + 3.0 if maker48 <= 0.01 else -0.303 * maker48 + 2.303
+    headroom = 2.0 ** stops
+    if headroom < 1.01:
+        raise ValueError("the photo has no HDR headroom")
+    table = []
+    for level in range(256):
+        c = level / 255
+        linear = c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+        table.append(round(255 * math.log2(1 + (headroom - 1) * linear) / math.log2(headroom)))
+    per_channel = pyvips.GValue.array_double_type
+    fields = {
+        "gainmap-max-content-boost": (per_channel, [headroom] * 3),
+        "gainmap-min-content-boost": (per_channel, [1.0] * 3),
+        "gainmap-gamma": (per_channel, [1.0] * 3),
+        "gainmap-offset-sdr": (per_channel, [0.0] * 3),
+        "gainmap-offset-hdr": (per_channel, [0.0] * 3),
+        "gainmap-hdr-capacity-min": (pyvips.GValue.gdouble_type, 1.0),
+        "gainmap-hdr-capacity-max": (pyvips.GValue.gdouble_type, headroom),
+        "gainmap-use-base-cg": (pyvips.GValue.gint_type, 1),
+    }
+    return stored.point(table), fields
 
 
 _XMP_APP1_HEADER = b"http://ns.adobe.com/xap/1.0/\0"
