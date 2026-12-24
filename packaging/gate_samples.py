@@ -12,6 +12,15 @@ from pathlib import Path
 SIZE = (256, 192)
 COLOR = (52, 98, 148)
 ENCODED = ("bmp", "heic", "avif", "jxl", "webp")
+# Formats drawn or decoded by an add-on the exe has to carry, keyed by the
+# output's name: (size, middle color), None where tone mapping moves the color.
+ADD_ONS = {
+    "drawing": (SIZE, COLOR),            # SVG through resvg
+    "scan": (SIZE, COLOR),               # PDF through PDFium, page 1 at 150 DPI
+    "render": (SIZE, None),              # OpenEXR through OpenImageIO
+    "gimp": ((64, 64), (73, 77, 79)),    # GIMP XCF through gimpformats
+}
+WRITTEN = 7  # jpeg, webp, avif, jxl, tiff, htj2k and jpeg through Jpegli
 
 
 def _dng(path: Path) -> None:
@@ -53,6 +62,10 @@ def _dng(path: Path) -> None:
 
 
 def make(folder: Path) -> None:
+    import shutil
+
+    import numpy
+    import OpenImageIO
     import pillow_heif
     import pillow_jxl  # noqa: F401  adds JPEG XL to Pillow
     from PIL import Image
@@ -61,6 +74,16 @@ def make(folder: Path) -> None:
     for extension in ENCODED:
         Image.new("RGB", SIZE, COLOR).save(folder / f"sample.{extension}", quality=95)
     _dng(folder / "sample.dng")
+    (folder / "drawing.svg").write_text(
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{SIZE[0]}" height="{SIZE[1]}">'
+        f'<rect width="{SIZE[0]}" height="{SIZE[1]}" fill="rgb{COLOR}"/></svg>', encoding="utf-8")
+    Image.new("RGB", SIZE, COLOR).save(folder / "scan.pdf", resolution=150)
+    linear = [(channel / 255) ** 2.2 for channel in COLOR]
+    exr = OpenImageIO.ImageOutput.create(str(folder / "render.exr"))
+    exr.open(str(folder / "render.exr"), OpenImageIO.ImageSpec(SIZE[0], SIZE[1], 3, "half"))
+    exr.write_image(numpy.full((SIZE[1], SIZE[0], 3), linear, dtype=numpy.float32))
+    exr.close()
+    shutil.copy(Path(__file__).resolve().parents[1] / "tests" / "data" / "gimp-64x64.xcf", folder / "gimp.xcf")
 
 
 def check(source: Path, output: Path) -> None:
@@ -72,15 +95,16 @@ def check(source: Path, output: Path) -> None:
     if len(read) != len(inputs):
         raise SystemExit(f"{len(inputs)} samples {inputs}, but {len(read)} outputs {[p.name for p in read]}")
     written = [path for folder in sorted(output.glob("write-*")) for path in folder.iterdir()]
-    if len(written) != 5:
-        raise SystemExit(f"expected 5 written formats, found {[path.name for path in written]}")
+    if len(written) != WRITTEN:
+        raise SystemExit(f"expected {WRITTEN} written formats, found {[path.name for path in written]}")
     gray = 0
     for path in read + written:
+        size, color = next((ADD_ONS[stem] for stem in ADD_ONS if path.name.startswith(stem)), (SIZE, COLOR))
         with Image.open(path) as image:
-            if image.size != SIZE:
+            if image.size != size:
                 raise SystemExit(f"{path.name} is {image.size}")
-            middle = image.convert("RGB").getpixel((SIZE[0] // 2, SIZE[1] // 2))
-        if all(abs(got - want) <= 6 for got, want in zip(middle, COLOR)):
+            middle = image.convert("RGB").getpixel((size[0] // 2, size[1] // 2))
+        if color is None or all(abs(got - want) <= 6 for got, want in zip(middle, color)):
             continue
         if path in read and max(middle) - min(middle) <= 40 and min(middle) > 20:
             gray += 1  # the RAW file

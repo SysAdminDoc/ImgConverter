@@ -453,12 +453,17 @@ def _run_gate(args: argparse.Namespace) -> Path:
                 "--format", "png", "--no-recursive", "--workers", "1",
             ],
         }
-        for output_format in ("jpeg", "webp", "avif", "jxl", "tiff"):
+        for output_format in ("jpeg", "webp", "avif", "jxl", "tiff", "htj2k"):
             smoke_commands[f"write_{output_format}"] = [
                 "--files", str(fixture_input / "sample.bmp"),
                 "--output", str(fixture_output / f"write-{output_format}"),
                 "--format", output_format, "--workers", "1",
             ]
+        smoke_commands["write_jpegli"] = [
+            "--files", str(fixture_input / "sample.bmp"),
+            "--output", str(fixture_output / "write-jpegli"),
+            "--format", "jpeg", "--jpegli", "--workers", "1",
+        ]
         for name, command_args in smoke_commands.items():
             completed = _run(
                 [str(artifact), *command_args],
@@ -474,6 +479,10 @@ def _run_gate(args: argparse.Namespace) -> Path:
                 "stderr": _redact_temporary(completed.stderr, temporary_root),
             }
 
+        # The exe quietly falls back to Pillow when a Jpegli module wasn't bundled.
+        jpegli = smoke_results["write_jpegli"]
+        if "jpegli:" in f"{jpegli['stdout']}{jpegli['stderr']}":
+            raise GateError("the exe wrote the --jpegli JPEG with Pillow, so Jpegli is missing from the bundle")
         _run(
             [str(python), samples, "check", str(fixture_input), str(fixture_output)],
             cwd=repo_root,
