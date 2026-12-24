@@ -57,6 +57,7 @@ imgconverter = "imgconverter:main"
 
 [tool.setuptools]
 py-modules = ["imgconverter"]
+packages = ["imgconverter_lib"]
 include-package-data = true
 
 [tool.setuptools.package-data]

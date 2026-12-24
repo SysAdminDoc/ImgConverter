@@ -234,6 +234,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait as wait_fo
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 
+# Parts that work without Qt or this module. The names below stay as they were.
+from imgconverter_lib import dedup as _dedup, state as _state, update as _update
+
 from PIL import (
     Image, ImageChops, ImageCms, ImageOps, PngImagePlugin, TiffImagePlugin, UnidentifiedImageError,
 )
@@ -461,27 +464,7 @@ def _vips_convert(
         return False, str(e)
 
 
-def _write_text_atomic(path: Path, text: str, encoding: str = "utf-8") -> None:
-    """Write text via same-directory temp + replace so state files are never torn."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
-    try:
-        with os.fdopen(fd, "w", encoding=encoding) as fp:
-            fp.write(text)
-            fp.flush()
-            os.fsync(fp.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+_write_text_atomic = _state.write_text_atomic
 
 
 # Optional ffmpeg-quality-metrics / butteraugli for objective quality check.
@@ -10173,115 +10156,12 @@ def _redact_history_path(value: str | Path | None) -> str | None:
         return _redact_text(str(value))
 
 
-def _next_state_quarantine_path(path: Path) -> Path:
-    """Return a collision-safe recovery name beside an app-owned state file."""
-    path = Path(path)
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
-    candidate = path.with_name(f"{path.name}.corrupt-{stamp}")
-    suffix = 1
-    while candidate.exists():
-        candidate = path.with_name(f"{path.name}.corrupt-{stamp}-{suffix}")
-        suffix += 1
-    return candidate
-
-
-def _quarantine_persisted_state(path: Path, kind: str) -> Path | None:
-    """Move corrupt app-owned state aside without putting its path in logs."""
-    path = Path(path)
-    if not path.is_file():
-        return None
-    candidate = _next_state_quarantine_path(path)
-    try:
-        os.replace(path, candidate)
-    except OSError:
-        _diag_log(f"{kind} state quarantine failed", level="WARNING")
-        return None
-    _diag_log(f"{kind} state quarantined", level="WARNING")
-    return candidate
-
-
-def _read_persisted_json(
-    path: Path,
-    kind: str,
-    current_schema: int,
-    *,
-    schema_keys: tuple[str, ...] = ("schema_version",),
-    allow_legacy_list: bool = False,
-) -> tuple[object | None, str, int | None]:
-    """Read a versioned JSON state document with safe upgrade outcomes.
-
-    The status is one of ``missing``, ``legacy``, ``current``, ``unsupported``,
-    ``unreadable`` or ``corrupt``.  Unsupported and unreadable documents remain
-    at their original path; only a document that doesn't parse is moved to a
-    timestamped quarantine file.
-    """
-    path = Path(path)
-    if not path.is_file():
-        return None, "missing", None
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        # Often a virus scanner or a sync tool holding the file for a moment.
-        _diag_log(f"{kind} couldn't be read ({exc.strerror or exc}); left as it is", level="WARNING")
-        return None, "unreadable", None
-    try:
-        data = json.loads(text)
-    except ValueError:
-        _quarantine_persisted_state(path, kind)
-        return None, "corrupt", None
-
-    schema_key = None
-    if isinstance(data, dict):
-        present = [key for key in schema_keys if key in data]
-        if len(present) > 1 and any(data[key] != data[present[0]] for key in present[1:]):
-            _quarantine_persisted_state(path, kind)
-            return None, "corrupt", None
-        schema_key = present[0] if present else None
-        raw_schema = data[schema_key] if schema_key else 0
-    elif isinstance(data, list) and allow_legacy_list:
-        raw_schema = 0
-    else:
-        _quarantine_persisted_state(path, kind)
-        return None, "corrupt", None
-
-    if isinstance(raw_schema, bool):
-        _quarantine_persisted_state(path, kind)
-        return None, "corrupt", None
-    try:
-        schema = int(raw_schema)
-    except (TypeError, ValueError, OverflowError):
-        _quarantine_persisted_state(path, kind)
-        return None, "corrupt", None
-    if schema < 0:
-        _quarantine_persisted_state(path, kind)
-        return None, "corrupt", None
-    if schema > current_schema:
-        _diag_log(
-            f"{kind} schema v{schema} is newer than supported v{current_schema}; preserved",
-            level="WARNING",
-        )
-        return None, "unsupported", schema
-
-    canonical_key = schema_keys[0] if schema_keys else None
-    status = "current" if schema == current_schema and schema_key == canonical_key else "legacy"
-    return data, status, schema
-
-
-def _newer_state_on_disk(
-    path: Path, current_schema: int, schema_keys: tuple[str, ...] = ("schema_version",),
-) -> int | None:
-    """The schema of a state file a newer version wrote, which this one must not overwrite."""
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    for key in schema_keys:
-        value = data.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > current_schema:
-            return value
-    return None
+_next_state_quarantine_path = _state.quarantine_path
+_quarantine_persisted_state = _state.quarantine
+_read_persisted_json = _state.read_versioned_json
+_newer_state_on_disk = _state.newer_schema_on_disk
+# Looked up when it logs, so a replaced _diag_log gets the lines too.
+_state.set_logger(lambda message, level="INFO": _diag_log(message, level=level))
 
 
 def _empty_memory_sample() -> dict[str, object]:
@@ -11056,40 +10936,7 @@ def export_support_bundle(
     return bundle_path
 
 
-def _check_for_update(current_version: str, timeout: float = 3.0) -> str | None:
-    """Return the latest GitHub release tag if newer than ``current_version``, else None.
-
-    Best-effort: any network/parse error returns None silently. Throttled
-    by the caller via the .last_update_check QSettings key.
-    """
-    try:
-        import urllib.request
-        import urllib.error
-        req = urllib.request.Request(
-            "https://api.github.com/repos/SysAdminDoc/ImgConverter/releases/latest",
-            headers={"Accept": "application/vnd.github+json",
-                     "User-Agent": f"ImgConverter/{current_version}"},
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        tag = (data.get("tag_name") or "").lstrip("v")
-        if not tag:
-            return None
-        try:
-            from packaging.version import Version
-            if Version(tag) > Version(current_version):
-                return tag
-        except Exception:
-            try:
-                tag_parts = tuple(int(x) for x in tag.split("."))
-                cur_parts = tuple(int(x) for x in current_version.split("."))
-                if tag_parts > cur_parts:
-                    return tag
-            except (ValueError, TypeError):
-                pass
-        return None
-    except Exception:
-        return None
+_check_for_update = _update.newer_release
 
 
 class _UpdateCheckWorker(QThread):
@@ -21308,8 +21155,13 @@ def _execute_when_done(action: str):
             _run_tool(["systemctl", "poweroff"])
 
 
-class DedupUnavailableError(ImportError):
-    """Raised when the optional perceptual-hash dependency is unavailable."""
+DedupUnavailableError = _dedup.DedupUnavailableError
+_dedup_groups = _dedup.group_duplicates
+
+
+def _picture_for_hashing(path: Path) -> Image.Image:
+    with _open_picture(path) as img:
+        return _reduce_depth(img).convert("RGB")
 
 
 def _dedup_scan(
@@ -21318,52 +21170,10 @@ def _dedup_scan(
     cancel_check=None,
     progress=None,
 ) -> list[tuple[Path, Path, int]]:
-    """Find near-duplicate image pairs using perceptual hashing.
-
-    Returns list of (file_a, file_b, hamming_distance) for pairs below threshold.
-    Requires the optional imagehash library; raises when it is unavailable.
-    """
-    try:
-        import imagehash
-    except ImportError as exc:
-        raise DedupUnavailableError(
-            "imagehash is not installed; pip install imagehash to enable dedup"
-        ) from exc
-
-    total_work = max(1, len(files) + len(files) * max(0, len(files) - 1) // 2)
-    work_done = 0
-
-    def report(force: bool = False):
-        if progress is not None and (force or work_done == 1 or work_done % 16 == 0):
-            progress(work_done, total_work)
-
-    hashes: list[tuple[Path, object]] = []
-    for f in files:
-        if cancel_check is not None and cancel_check():
-            return []
-        try:
-            with _open_picture(f) as img:
-                h = imagehash.average_hash(_reduce_depth(img).convert("RGB"))
-                hashes.append((f, h))
-        except Exception:
-            continue
-        work_done += 1
-        report()
-
-    dupes: list[tuple[Path, Path, int]] = []
-    for i, (fa, ha) in enumerate(hashes):
-        for fb, hb in hashes[i + 1:]:
-            if cancel_check is not None and cancel_check():
-                return []
-            dist = ha - hb
-            if dist <= threshold:
-                dupes.append((fa, fb, dist))
-            work_done += 1
-            report()
-    if progress is not None:
-        work_done = total_work
-        report(force=True)
-    return dupes
+    """Find near-duplicate image pairs. Raises DedupUnavailableError without imagehash."""
+    return _dedup.find_duplicates(
+        files, _picture_for_hashing, threshold=threshold,
+        cancel_check=cancel_check, progress=progress)
 
 
 class _DedupWorker(QThread):
@@ -21391,33 +21201,6 @@ class _DedupWorker(QThread):
             self.finished_scan.emit(dupes, "", self._stop_event.is_set())
         except Exception as exc:
             self.finished_scan.emit([], str(exc), self._stop_event.is_set())
-
-
-def _dedup_groups(dupes: list[tuple[Path, Path, int]]) -> list[list[Path]]:
-    """Build connected-component groups from pairwise duplicates."""
-    parent: dict[Path, Path] = {}
-
-    def find(x: Path) -> Path:
-        while parent.get(x, x) != x:
-            parent[x] = parent.get(parent[x], parent[x])
-            x = parent[x]
-        return x
-
-    def union(a: Path, b: Path):
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[ra] = rb
-
-    for fa, fb, _ in dupes:
-        parent.setdefault(fa, fa)
-        parent.setdefault(fb, fb)
-        union(fa, fb)
-
-    groups: dict[Path, list[Path]] = {}
-    for p in parent:
-        root = find(p)
-        groups.setdefault(root, []).append(p)
-    return [g for g in groups.values() if len(g) > 1]
 
 
 def _get_free_memory_pct() -> float | None:

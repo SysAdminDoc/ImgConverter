@@ -309,3 +309,51 @@ def test_settings_legacy_migrates_and_newer_settings_use_defaults():
     assert newer._maybe_migrate_settings() is False
     assert newer._settings_schema_supported is False
     assert newer.settings.values == {"settings_version": 999, "fmt": 3}
+
+
+def test_the_helper_modules_work_without_qt_or_the_app(tmp_path):
+    """State files, the update check and duplicate detection import on their own."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = r"""
+import builtins, json, sys
+from pathlib import Path
+real_import = builtins.__import__
+def guarded(name, *args, **kwargs):
+    if name.split(".")[0] in ("PyQt6", "imgconverter"):
+        raise ImportError("not allowed: " + name)
+    return real_import(name, *args, **kwargs)
+builtins.__import__ = guarded
+from imgconverter_lib import dedup, state, update
+lines = []
+state.set_logger(lambda message, level="INFO": lines.append(level))
+folder = Path(sys.argv[1])
+state.write_text_atomic(folder / "a.json", json.dumps({"schema_version": 1}))
+assert state.read_versioned_json(folder / "a.json", "test", 1)[1] == "current"
+(folder / "b.json").write_text("{", encoding="utf-8")
+assert state.read_versioned_json(folder / "b.json", "test", 1)[1] == "corrupt"
+assert lines == ["WARNING"] and list(folder.glob("b.json.corrupt-*"))
+assert update.is_newer("v4.0.0", "3.9.3") and not update.is_newer("3.9.3", "3.9.3")
+assert dedup.group_duplicates([(Path("a"), Path("b"), 0)]) == [[Path("a"), Path("b")]]
+print("ok")
+"""
+    root = Path(__file__).resolve().parents[1]
+    done = subprocess.run([sys.executable, "-c", script, str(tmp_path)], cwd=root,
+                          capture_output=True, text=True, timeout=60)
+    assert done.stdout.strip() == "ok", done.stderr
+
+
+def test_state_paths_are_looked_up_when_called(tmp_path, monkeypatch):
+    """A test that points the app at another file is obeyed by the moved code too."""
+    import imgconverter
+
+    lines = []
+    monkeypatch.setattr(imgconverter, "_diag_log", lambda message, level="INFO": lines.append(message))
+    broken = tmp_path / "queue.json"
+    broken.write_text("{", encoding="utf-8")
+    monkeypatch.setattr(imgconverter, "QUEUE_STATE_PATH", broken)
+    assert imgconverter._load_queue_state() is None
+    assert list(tmp_path.glob("queue.json.corrupt-*"))
+    assert any("quarantined" in line for line in lines)
