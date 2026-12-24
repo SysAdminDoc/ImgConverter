@@ -229,7 +229,7 @@ import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait as wait_for_futures
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields as dataclass_fields, replace
 
 from PIL import (
     Image, ImageChops, ImageCms, ImageOps, PngImagePlugin, TiffImagePlugin, UnidentifiedImageError,
@@ -4223,7 +4223,6 @@ class ConvertOptions:
     max_decoded_bytes: int = DEFAULT_MAX_DECODED_BYTES
     max_frames: int = DEFAULT_MAX_FRAMES
     max_decode_seconds: float = DEFAULT_MAX_DECODE_SECONDS
-    journal_path: Path | None = field(default=None, repr=False, compare=False)
     journal_batch_id: str | None = field(default=None, repr=False, compare=False)
     journal_output_root: Path | None = field(default=None, repr=False, compare=False)
     # Called with the finished temp file right before it gets its real name.
@@ -7651,9 +7650,10 @@ class ConvertWorker(QThread):
 
     def __init__(self, files: list[Path], output_dir: Path,
                  opts: ConvertOptions, workers: int = 4,
-                 frames: str = "first"):
+                 frames: str = "first", resume_from: Path | None = None):
         super().__init__()
         self.files = list(files)
+        self.resume_from = resume_from  # the journal of a batch that stopped halfway
         self.output_dir = Path(output_dir)
         self.opts = opts
         self.workers = workers
@@ -7677,9 +7677,55 @@ class ConvertWorker(QThread):
         return not self._pause_event.is_set()
 
     def run(self):
+        results: list[ConvertResult] = []
+        try:
+            if self._open_journal():
+                self._convert_all(results)
+        finally:
+            self._close_journal()
+        self.finished_all.emit(results)
+
+    def _open_journal(self) -> bool:
+        """Note how far each file gets, so a crash or Stop leaves something to resume."""
+        if self.resume_from:
+            journal = _open_batch_journal(self.resume_from)
+            if journal is None:
+                self.log.emit("[ERROR] That batch can't be resumed. Another window may be converting it.")
+                return False
+            # A file can be finished without a note of it, right before a crash.
+            self.files, _unsure = _journal_resume_filter(journal, self.files, self.output_dir)
+        else:
+            try:
+                journal = _start_batch_journal(
+                    self.opts.base_dir or self.output_dir, self.output_dir, self.opts, "", self.files,
+                    job={
+                        "source": str(self.opts.base_dir or self.output_dir),
+                        "output": str(self.output_dir),
+                        "options": _options_to_job(self.opts),
+                        "workers": self.workers,
+                        "frames": self.frames,
+                    },
+                )
+            except OSError as exc:
+                self.log.emit(f"[WARN] This batch can't be resumed after a crash: {exc}")
+                return True
+        self.opts = replace(
+            self.opts, journal_batch_id=journal["batch_id"], journal_output_root=self.output_dir,
+        )
+        return True
+
+    def _close_journal(self):
+        opened = _OPEN_JOURNALS.get(self.opts.journal_batch_id)
+        if opened is None:
+            return
+        left = _journal_files_left(opened.journal)
+        _set_batch_journal_status(self.opts, "interrupted" if left else "completed")
+        if not left:
+            _delete_batch_journal(opened.path)
+
+    def _convert_all(self, results: list[ConvertResult]):
         if self.opts.cpu_priority == "low":
             _set_process_priority_low()
-        results = []
         total = len(self.files)
         done = 0
         queued = 0
@@ -7724,7 +7770,9 @@ class ConvertWorker(QThread):
                 total = len(self.files) + done
 
         max_inflight = self.workers * 2
-        file_iter = iter(enumerate(self.files, start=1))
+        file_iter = iter(_number_files(
+            self.opts.journal_batch_id if self.resume_from else None, self.files,
+        ))
 
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             futures: dict = {}
@@ -7779,6 +7827,7 @@ class ConvertWorker(QThread):
                         result = ConvertResult(src=f, size_before=0)
                         result.error = str(exc)
                     del futures[fut]
+                    _journal_record_result(self.opts, result)
                     results.append(result)
                     done += 1
                     self.progress.emit(done, total)
@@ -7801,8 +7850,6 @@ class ConvertWorker(QThread):
                         self.log.emit(f"[WARN] {result.src.name}: {warn}")
 
                 _submit_batch()
-
-        self.finished_all.emit(results)
 
 
 class _UndoWorker(QThread):
@@ -11334,6 +11381,8 @@ class MainWindow(QMainWindow):
         self._old_loaders: list[_ThumbnailLoader] = []
         self._suggested_output = ""
         self._used_up_scan = None  # the list an in-place batch made out of date
+        self._resumable: tuple[Path, list[Path]] | None = None  # a journal and its files left
+        self._run_output: Path | None = None  # where the last batch saved to
         self._undoing = []
         self._results: list[ConvertResult] = []
         self._result_dst_by_src: dict[str, Path] = {}  # keyed by str(src_path)
@@ -11363,6 +11412,7 @@ class MainWindow(QMainWindow):
         self._restore_state()
         self._apply_accessibility_labels()
         self._log_startup()
+        self._offer_resume()
         _diag_log(f"ImgConverter v{APP_VERSION} started (GUI mode)")
         # Optional update check — defer so we don't block startup paint.
         QTimer.singleShot(2000, self._maybe_check_for_update)
@@ -15732,11 +15782,6 @@ class MainWindow(QMainWindow):
                 self._log(f"[ERROR] {exc}")
                 self._set_line_error(box, self.tr("Use a color name like white, or #RRGGBB."))
                 return
-        try:
-            _configure_heif_security_limit(self.max_pixels_spin.value())
-        except Exception as exc:
-            self._log(f"[WARN] Could not configure HEIF pixel limit: {exc}")
-
         # Disk space pre-check
         try:
             estimated = _estimate_output_size(self._scan_result.total_size, fmt)
@@ -15762,50 +15807,8 @@ class MainWindow(QMainWindow):
         if self.resize_chk.isChecked():
             resize_mode = "max_dim" if self.resize_combo.currentIndex() == 0 else "scale"
 
-        self._results = []
-        self._result_dst_by_src = {}
-        self._last_ok_dst = None
-        self._last_history_id = None
-        self._ok_count = 0
-        self._skip_count = 0
-        self._fail_count = 0
-        self._saved_bytes = 0
-        self._convert_start_time = time.perf_counter()
-        self._paused_total = 0.0
-        self._pause_start = 0.0
-        self.progress_bar.setValue(0)
-        self.progress_bar.setMaximum(len(self._scan_result.files))
-        self.progress_bar.setVisible(True)
-        self._set_stat_value(self.stat_done, "0")
-        self._set_stat_value(self.stat_skipped, "0")
-        self._set_stat_value(self.stat_failed, "0")
-        self._set_stat_value(self.stat_saved, "0 B")
-        # Reset stat colors to default green for new batch
-        self.stat_done._val.setStyleSheet(STAT_VALUE_STYLE)
-        self.stat_skipped._val.setStyleSheet(STAT_VALUE_STYLE)
-        self.stat_failed._val.setStyleSheet(STAT_VALUE_STYLE)
-        self.stat_saved._val.setStyleSheet(STAT_VALUE_STYLE)
-
-        self.scan_btn.setEnabled(False)
-        self.convert_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self.stop_btn.setToolTip(self.tr("Stop after current in-flight work finishes"))
-        self.pause_btn.setEnabled(True)
-        self.pause_btn.setToolTip(self.tr("Pause after current in-flight work finishes"))
-        self.run_controls_container.setVisible(True)
-        self.pause_btn.setText(self.tr("Pause"))
-        self.open_output_btn.setEnabled(False)
-        self._set_conversion_busy(True)
-        self._set_workflow_state(self.tr("Converting"), self.tr("Converting batch..."))
-
-        if in_place:
-            self._log(
-                "In-place mode: converted files are saved next to the originals, and the "
-                f"originals move to the {TRASH_NAME}"
-            )
-
         edit_values = self._gui_edit_values()
-        gui_opts = ConvertOptions(
+        opts = ConvertOptions(
             fmt=fmt,
             jpeg_quality=self.quality_slider.value(),
             preserve_metadata=self.meta_combo.currentIndex() != 3,
@@ -15858,13 +15861,124 @@ class MainWindow(QMainWindow):
             border_width=edit_values["border_width"],
             border_color=edit_values["border_color"],
         )
+        # The settings on screen go with the batch, so they're back after a crash.
+        self._save_state()
+        files = self._scan_result.files
+        if self._resumable and set(self._resumable[1]) <= set(files):
+            _delete_batch_journal(self._resumable[0])
+        self._start_batch(
+            files, Path(dst), opts, self.workers_spin.value(),
+            ["first", "all", "animate"][self.frames_combo.currentIndex()],
+        )
+
+    def _offer_resume(self):
+        """Offer the newest batch that stopped before it was done."""
+        self._hide_notice("resume")
+        self._resumable = _unfinished_window_batch()
+        if self._resumable is None:
+            return
+        path, files = self._resumable
+        self._show_notice(
+            "resume",
+            self.tr(
+                "{} image from an earlier batch wasn't converted." if len(files) == 1
+                else "{} images from an earlier batch weren't converted."
+            ).format(len(files)),
+            self.tr("Resume {} file" if len(files) == 1 else "Resume {} files").format(len(files)),
+            lambda: self._resume_batch(path),
+        )
+        self._notices["resume"].close_btn.clicked.connect(lambda _checked=False: self._forget_batch(path))
+
+    def _forget_batch(self, path: Path):
+        _delete_batch_journal(path)
+        self._offer_resume()
+
+    def _resume_batch(self, path: Path):
+        """Convert what a stopped batch left, with the settings it was started with."""
+        if self._work_running():
+            return
+        journal = _load_batch_journal(path) or {}
+        try:
+            job = journal["job"]
+            opts = _options_from_job(job["options"])
+            source, output = Path(job["source"]), Path(job["output"])
+            workers, frames = int(job["workers"]), str(job["frames"])
+            if not opts.in_place:
+                output.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._log(f"[ERROR] Could not create output folder: {exc}")
+            self._set_workflow_state(
+                self.tr("Blocked"), self.tr("Could not create output folder: {}.").format(exc),
+            )
+            return
+        except (KeyError, TypeError, ValueError) as exc:
+            self._log(f"[ERROR] The stopped batch can't be read: {exc}")
+            self._forget_batch(path)
+            return
+        files = _journal_files_left(journal)
+        self._use_files(files, source)
+        if not opts.in_place:
+            self.dst_edit.setText(str(output))
+        self._start_batch(files, output, opts, workers, frames, resume_from=path)
+
+    def _start_batch(self, files: list[Path], output: Path, opts: ConvertOptions,
+                     workers: int, frames: str, resume_from: Path | None = None):
+        try:
+            _configure_heif_security_limit(opts.max_pixels)
+        except Exception as exc:
+            self._log(f"[WARN] Could not configure HEIF pixel limit: {exc}")
+        self._run_output = output
+        self._results = []
+        self._result_dst_by_src = {}
+        self._last_ok_dst = None
+        self._last_history_id = None
+        self._ok_count = 0
+        self._skip_count = 0
+        self._fail_count = 0
+        self._saved_bytes = 0
+        self._convert_start_time = time.perf_counter()
+        self._paused_total = 0.0
+        self._pause_start = 0.0
+        self.progress_bar.setValue(0)
+        self.progress_bar.setMaximum(len(files))
+        self.progress_bar.setVisible(True)
+        self._set_stat_value(self.stat_done, "0")
+        self._set_stat_value(self.stat_skipped, "0")
+        self._set_stat_value(self.stat_failed, "0")
+        self._set_stat_value(self.stat_saved, "0 B")
+        # Reset stat colors to default green for new batch
+        self.stat_done._val.setStyleSheet(STAT_VALUE_STYLE)
+        self.stat_skipped._val.setStyleSheet(STAT_VALUE_STYLE)
+        self.stat_failed._val.setStyleSheet(STAT_VALUE_STYLE)
+        self.stat_saved._val.setStyleSheet(STAT_VALUE_STYLE)
+
+        self.scan_btn.setEnabled(False)
+        self.convert_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.stop_btn.setToolTip(self.tr("Stop after current in-flight work finishes"))
+        self.pause_btn.setEnabled(True)
+        self.pause_btn.setToolTip(self.tr("Pause after current in-flight work finishes"))
+        self.run_controls_container.setVisible(True)
+        self.pause_btn.setText(self.tr("Pause"))
+        self.open_output_btn.setEnabled(False)
+        self._set_conversion_busy(True)
+        self._set_workflow_state(self.tr("Converting"), self.tr("Converting batch..."))
+
+        if opts.in_place:
+            self._log(
+                "In-place mode: converted files are saved next to the originals, and the "
+                f"originals move to the {TRASH_NAME}"
+            )
+
         self._hide_notice("undo")
+        self._hide_notice("resume")
         self._worker = ConvertWorker(
-            files=self._scan_result.files,
-            output_dir=Path(dst),
-            opts=gui_opts,
-            workers=self.workers_spin.value(),
-            frames=["first", "all", "animate"][self.frames_combo.currentIndex()],
+            files=files,
+            output_dir=output,
+            opts=opts,
+            workers=workers,
+            frames=frames,
+            resume_from=resume_from,
         )
         self._worker.log.connect(self._log)
         self._worker.progress.connect(self._on_progress)
@@ -16049,6 +16163,7 @@ class MainWindow(QMainWindow):
                 self.tr("Undo"),
                 lambda: self._undo_batch(in_place),
             )
+        self._offer_resume()
 
         history_record = _build_batch_history_record(
             surface="gui",
@@ -16253,7 +16368,9 @@ class MainWindow(QMainWindow):
             self._pause_start = 0.0
 
     def _open_output(self):
-        if self.inplace_chk.isChecked():
+        if self._run_output:
+            path = str(self._run_output)
+        elif self.inplace_chk.isChecked():
             path = self.src_edit.text().strip()
         else:
             path = self.dst_edit.text().strip()
@@ -17268,9 +17385,13 @@ def _preset_hash(*parts) -> str:
 
 
 QUEUE_STATE_PATH = USER_CACHE_DIR / "queue.json"
-BATCH_JOURNAL_SCHEMA = 1
+BATCH_JOURNAL_SCHEMA = 2
+# ImgConverter 3.9 and older kept one journal here. Newer ones have a file per
+# batch in the "journals" folder beside it.
 BATCH_JOURNAL_PATH = USER_CACHE_DIR / "batch-journal.json"
-_BATCH_JOURNAL_TERMINAL_STATES = frozenset({"committed", "source_deleted", "skipped"})
+_BATCH_JOURNALS_KEPT = 20
+_BATCH_JOURNAL_TERMINAL_STATES = frozenset({"committed", "source_deleted", "skipped", "deferred"})
+_BATCH_JOURNAL_UNFINISHED_STATES = frozenset({"queued", "converting", "prepared", "validated"})
 _BATCH_JOURNAL_LOCK = threading.RLock()
 
 
@@ -17336,9 +17457,9 @@ PERSISTED_STATE_SCHEMAS = {
     },
     "batch_journal": {
         "schema_version": BATCH_JOURNAL_SCHEMA,
-        "storage": "JSON",
-        "legacy_versions": [0],
-        "migration": "stamp a structurally valid legacy journal",
+        "storage": "JSON Lines, one file per batch",
+        "legacy_versions": [0, 1],
+        "migration": "read an older journal as it is and continue it in a new file",
         "newer": "do not resume it and preserve the newer journal",
         "corrupt": "quarantine and require a fresh batch",
     },
@@ -17361,13 +17482,14 @@ PERSISTED_STATE_SCHEMAS = {
 }
 
 
+@functools.lru_cache(maxsize=1 << 17)
 def _journal_path_key(path: Path) -> str:
     """Hash a path for local journal correlation without storing the path."""
     normalized = str(Path(path).resolve(strict=False)).casefold()
     return _preset_hash(normalized)
 
 
-def _journal_source_identity(src: Path, *, include_hash: bool = False) -> dict:
+def _journal_source_identity(src: Path) -> dict:
     """Return a privacy-preserving source identity for the local journal."""
     identity = {"key": _journal_path_key(src)}
     try:
@@ -17375,11 +17497,6 @@ def _journal_source_identity(src: Path, *, include_hash: bool = False) -> dict:
         identity.update({"size": int(stat.st_size), "mtime_ns": int(stat.st_mtime_ns)})
     except OSError:
         identity.update({"size": None, "mtime_ns": None})
-    if include_hash:
-        try:
-            identity["sha256"] = _file_sha256(src)
-        except OSError:
-            identity["sha256"] = None
     return identity
 
 
@@ -17390,6 +17507,12 @@ def _journal_output_ref(opts: ConvertOptions, path: Path | None) -> str | None:
     root = opts.journal_output_root
     if root is None:
         return None
+    try:
+        relative = Path(path).relative_to(root)
+        if ".." not in relative.parts:
+            return relative.as_posix()
+    except ValueError:
+        pass
     try:
         relative = Path(path).resolve(strict=False).relative_to(
             Path(root).resolve(strict=False)
@@ -17416,36 +17539,164 @@ def _journal_ref_path(root: Path | None, reference: str | None) -> Path | None:
         return None
 
 
-def _load_batch_journal(path: Path | None = None) -> dict | None:
-    """Load and minimally validate the durable per-file batch journal."""
-    journal_path = Path(path or BATCH_JOURNAL_PATH)
-    data, status, _schema = _read_persisted_json(
-        journal_path,
-        "batch journal",
-        BATCH_JOURNAL_SCHEMA,
-    )
-    if status in {"missing", "unsupported", "corrupt"}:
-        return None
-    if not isinstance(data, dict) or not isinstance(data.get("files", {}), dict):
-        _quarantine_persisted_state(journal_path, "batch journal")
-        _diag_log("batch journal load failed: invalid files shape", level="WARNING")
-        return None
-    journal = dict(data)
-    if status == "legacy":
-        journal["schema_version"] = BATCH_JOURNAL_SCHEMA
+def _batch_journal_path(batch_id: str) -> Path:
+    return BATCH_JOURNAL_PATH.with_name("journals") / f"{batch_id}.jsonl"
+
+
+def _new_batch_id() -> str:
+    return f"{int(time.time())}-{secrets.token_hex(6)}"
+
+
+def _lock_journal_file(file) -> None:
+    """Mark a journal as in use until its file is closed. Raises OSError if it already is."""
+    if os.name == "nt":
+        import msvcrt
+        # Far past the end, because a locked byte can't be read by anyone else.
+        os.lseek(file.fileno(), 1 << 30, os.SEEK_SET)
+        msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+class _OpenJournal:
+    """The journal of a batch that is running in this process."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.journal: dict = {}
+        self.file = open(path, "a+b", buffering=0)
         try:
-            _write_batch_journal(journal, journal_path)
+            _lock_journal_file(self.file)
+            if self.file.seek(0, os.SEEK_END):
+                self.file.seek(-1, os.SEEK_END)
+                if self.file.read(1) != b"\n":
+                    self.file.write(b"\n")  # a crash cut the last line off
         except OSError:
-            _diag_log("batch journal migration write failed", level="WARNING")
+            self.file.close()
+            raise
+
+    def write(self, change: dict) -> None:
+        self.file.write(json.dumps(change, separators=(",", ":"), default=str).encode("utf-8") + b"\n")
+
+    def close(self) -> None:
+        self.file.close()
+
+
+_OPEN_JOURNALS: dict[str | None, _OpenJournal] = {}
+
+
+def _journal_in_use(path: Path) -> bool:
+    """True while a batch is still writing this journal, in this process or another."""
+    if path == BATCH_JOURNAL_PATH:
+        return False
+    try:
+        _OpenJournal(path).close()
+        return False
+    except OSError:
+        return True
+
+
+def _batch_journals() -> list[Path]:
+    """Every batch journal on this PC, newest first."""
+    dated = []
+    for path in [*BATCH_JOURNAL_PATH.with_name("journals").glob("*.jsonl"), BATCH_JOURNAL_PATH]:
+        try:
+            dated.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    return [path for _mtime, path in sorted(dated, reverse=True)]
+
+
+def _load_batch_journal(path: Path, *, start_only: bool = False) -> dict | None:
+    """Read a batch journal, with every change noted since the batch started.
+
+    ``start_only`` leaves the files out, which is enough to tell whose it is.
+    """
+    path = Path(path)
+    if path.suffix != ".jsonl":
+        data, status, _schema = _read_persisted_json(path, "batch journal", 1)
+        if status in {"missing", "unsupported", "corrupt"}:
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("files", {}), dict):
+            _quarantine_persisted_state(path, "batch journal")
+            _diag_log("batch journal load failed: invalid files shape", level="WARNING")
+            return None
+        return {"files": {}, **data, "schema_version": BATCH_JOURNAL_SCHEMA}
+
+    try:
+        with open(path, "rb") as file:
+            lines = [file.readline()] if start_only else file.read().split(b"\n")
+    except OSError:
+        return None
+    changes = []
+    for line in lines:
+        try:
+            changes.append(json.loads(line))
+        except ValueError:
+            changes.append(None)  # cut off by a crash, or the end of the file
+    journal = changes[0]
+    if not isinstance(journal, dict) or not isinstance(journal.get("schema_version"), int):
+        _quarantine_persisted_state(path, "batch journal")
+        return None
+    if journal["schema_version"] > BATCH_JOURNAL_SCHEMA:
+        return None
+    records: dict[str, dict] = {}
+    for change in changes[1:]:
+        if not isinstance(change, dict):
+            continue
+        key = change.pop("key", None)
+        if key is not None:
+            records.setdefault(key, {}).update(change)
+        elif isinstance(change.get("files"), dict):
+            records.update(change["files"])
+        else:
+            journal.update(change)
+    journal["files"] = records
     return journal
 
 
-def _write_batch_journal(journal: dict, path: Path | None = None) -> None:
-    journal_path = Path(path or BATCH_JOURNAL_PATH)
-    journal_path.parent.mkdir(parents=True, exist_ok=True)
-    _write_text_atomic(
-        journal_path, json.dumps(journal, indent=2, sort_keys=True, default=str) + "\n",
-    )
+def _write_batch_journal(journal: dict) -> Path:
+    """Write a new journal file: what the batch is, its job, and its files."""
+    path = _batch_journal_path(journal["batch_id"])
+    start = {key: value for key, value in journal.items() if key not in {"files", "job"}}
+    lines = [start, {"files": journal["files"]}]
+    if journal.get("job"):
+        lines.append({"job": journal["job"]})
+    _write_text_atomic(path, "".join(
+        json.dumps(line, separators=(",", ":"), default=str) + "\n" for line in lines
+    ))
+    return path
+
+
+def _open_batch_journal(path: Path) -> dict | None:
+    """Continue a journal. None when it can't be read or another batch is writing it."""
+    path = Path(path)
+    if path.suffix != ".jsonl":
+        journal = _load_batch_journal(path)
+        if journal is None:
+            return None
+        older, path = path, _write_batch_journal({**journal, "batch_id": _new_batch_id()})
+        older.unlink(missing_ok=True)
+    try:
+        opened = _OpenJournal(path)
+    except OSError:
+        return None
+    journal = _load_batch_journal(path)
+    if journal is None:
+        opened.close()
+        return None
+    opened.journal = journal
+    _OPEN_JOURNALS[journal["batch_id"]] = opened
+    opened.write({"status": "running"})
+    return journal
+
+
+def _delete_batch_journal(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        _diag_log(f"batch journal could not be deleted: {exc}", level="WARNING")
 
 
 def _start_batch_journal(
@@ -17454,42 +17705,42 @@ def _start_batch_journal(
     args,
     preset_hash: str,
     files: list[Path],
+    job: dict | None = None,
 ) -> dict:
-    """Create a new privacy-preserving journal before any worker starts."""
-    import uuid
-    batch_id = f"{int(time.time())}-{uuid.uuid4().hex[:12]}"
-    journal = {
+    """Create a new journal before any worker starts.
+
+    It holds hashes instead of paths, except for a batch from the window: that
+    one is offered again after a crash, so its ``job`` and files are stored.
+    """
+    in_place = bool(getattr(args, "in_place", False))
+    records = {}
+    for path in files:
+        record = {"source": _journal_source_identity(path), "state": "queued"}
+        if in_place:
+            record["source_delete"] = "pending"
+        if job:
+            record["path"] = str(path)
+        records[_journal_path_key(path)] = record
+    path = _write_batch_journal({
         "schema_version": BATCH_JOURNAL_SCHEMA,
-        "batch_id": batch_id,
+        "batch_id": _new_batch_id(),
         "app_version": APP_VERSION,
         "created": int(time.time()),
-        "updated": int(time.time()),
         "status": "running",
         "input_key": _journal_path_key(input_dir),
         "output_key": _journal_path_key(output_dir),
         "preset_hash": preset_hash,
-        "in_place": bool(getattr(args, "in_place", False)),
-        "files": {
-            _journal_path_key(path): {
-                "source": _journal_source_identity(path),
-                "state": "queued",
-                "output_ref": None,
-                "temp_ref": None,
-                "validated_ref": None,
-                "validated_sha256": None,
-                "validated_size": None,
-                "output_sha256": None,
-                "output_size": None,
-                "source_delete": "pending" if getattr(args, "in_place", False) else "not_requested",
-                "error": None,
-                "error_code": None,
-                "updated": int(time.time()),
-            }
-            for path in files
-        },
-    }
-    with _BATCH_JOURNAL_LOCK:
-        _write_batch_journal(journal)
+        "in_place": in_place,
+        "window": bool(job),
+        "files": records,
+        "job": job,
+    })
+    journal = _open_batch_journal(path)
+    if journal is None:
+        raise OSError(errno.EIO, "the batch journal can't be opened", str(path))
+    for old in _batch_journals()[_BATCH_JOURNALS_KEPT:]:
+        if not _journal_in_use(old):
+            _delete_batch_journal(old)
     return journal
 
 
@@ -17507,95 +17758,89 @@ def _journal_transition(
     source_delete: str | None = None,
     clear_temp: bool = False,
 ) -> None:
-    """Atomically persist one conversion transaction state."""
-    if not opts or not opts.journal_path or not opts.journal_batch_id:
+    """Note one step of a conversion in the journal of its batch."""
+    opened = _OPEN_JOURNALS.get(opts.journal_batch_id) if opts and opts.journal_batch_id else None
+    if opened is None:
         return
-    journal_path = Path(opts.journal_path)
     try:
-        with _BATCH_JOURNAL_LOCK:
-            journal = _load_batch_journal(journal_path)
-            if not journal or journal.get("batch_id") != opts.journal_batch_id:
-                return
-            key = _journal_path_key(src)
-            record = journal.setdefault("files", {}).setdefault(
-                key,
-                {
-                    "source": _journal_source_identity(src, include_hash=True),
-                    "state": "queued",
-                },
-            )
-            source = record.setdefault("source", _journal_source_identity(src))
-            if state not in {"queued", "converting"} and "sha256" not in source:
-                source.update(_journal_source_identity(src, include_hash=True))
-            if output is not None:
-                record["output_ref"] = _journal_output_ref(opts, output)
-            if outputs is not None:
-                record["output_refs"] = [
-                    reference for path in outputs
-                    if (reference := _journal_output_ref(opts, path)) is not None
+        key = _journal_path_key(src)
+        record = opened.journal["files"].get(key)
+        change: dict = {"state": state}
+        if record is None:
+            record = {}
+            change["source"] = _journal_source_identity(src)
+        if state == "converting":
+            # Nothing an earlier try wrote down counts for this one.
+            change.update(dict.fromkeys((
+                "output_ref", "output_refs", "artifacts", "validated_ref", "validated_sha256",
+                "validated_size", "output_sha256", "output_size", "error", "error_code",
+            )))
+        if output is not None:
+            change["output_ref"] = _journal_output_ref(opts, output)
+        if outputs is not None:
+            change["output_refs"] = [
+                reference for path in outputs
+                if (reference := _journal_output_ref(opts, path)) is not None
+            ]
+        if temp is not None:
+            change["temp_ref"] = _journal_output_ref(opts, temp)
+        elif clear_temp:
+            change["temp_ref"] = None
+        if source_delete is not None:
+            change["source_delete"] = source_delete
+        if error is not None:
+            change["error"] = str(error)[:1000]
+        if error_code is not None:
+            change["error_code"] = int(error_code)
+        if result is not None:
+            change["error"] = str(result.error)[:1000] if result.error else None
+            change["error_code"] = result.error_code
+            if result.dst:
+                change["output_ref"] = _journal_output_ref(opts, result.dst)
+            if result.src_deleted:
+                change["source_delete"] = "deleted"
+            elif source_delete is None and record.get("source_delete") == "pending":
+                change["source_delete"] = "retained"
+        if state in {"validated", "committed", "source_deleted", "skipped"}:
+            known = record.get("artifacts") or [
+                {"size": record.get("validated_size"), "sha256": record.get("validated_sha256")}
+            ]
+            made = outputs
+            if made is None:
+                made = [
+                    temp if temp is not None and temp.exists() else output
+                    or _journal_ref_path(
+                        opts.journal_output_root, change.get("output_ref") or record.get("output_ref"),
+                    )
                 ]
-            if temp is not None:
-                record["temp_ref"] = _journal_output_ref(opts, temp)
-            elif clear_temp:
-                record["temp_ref"] = None
-            record["state"] = state
-            if source_delete is not None:
-                record["source_delete"] = source_delete
-            if error is not None:
-                record["error"] = str(error)[:1000]
-            if error_code is not None:
-                record["error_code"] = int(error_code)
-            if result is not None:
-                record["error"] = str(result.error)[:1000] if result.error else None
-                record["error_code"] = result.error_code
-                record["elapsed"] = round(float(result.elapsed or 0.0), 3)
-                record["size_in"] = int(result.size_before or 0)
-                record["size_out"] = int(result.size_after or 0)
-                if result.dst:
-                    record["output_ref"] = _journal_output_ref(opts, result.dst)
-                if result.src_deleted:
-                    record["source_delete"] = "deleted"
-                elif source_delete is None and record.get("source_delete") == "pending":
-                    record["source_delete"] = "retained"
-            artifact = temp if temp is not None and temp.exists() else output
-            if artifact is None:
-                artifact = _journal_ref_path(opts.journal_output_root, record.get("output_ref"))
-            if outputs is not None and state in {
-                "validated", "committed", "source_deleted", "skipped",
-            }:
-                artifacts = []
-                for output_path in outputs:
-                    if not output_path.is_file():
-                        continue
-                    try:
-                        artifacts.append({
-                            "ref": _journal_output_ref(opts, output_path),
-                            "sha256": _file_sha256(output_path),
-                            "size": int(output_path.stat().st_size),
-                        })
-                    except OSError:
-                        continue
-                record["artifacts"] = artifacts
-                if artifacts:
-                    record["validated_ref"] = artifacts[0]["ref"]
-                    record["validated_sha256"] = artifacts[0]["sha256"]
-                    record["validated_size"] = artifacts[0]["size"]
-                    record["output_sha256"] = artifacts[0]["sha256"]
-                    record["output_size"] = artifacts[0]["size"]
-            elif artifact is not None and artifact.is_file() and state in {
-                "validated", "committed", "source_deleted", "skipped",
-            }:
-                try:
-                    record["validated_ref"] = _journal_output_ref(opts, artifact)
-                    record["validated_sha256"] = _file_sha256(artifact)
-                    record["validated_size"] = int(artifact.stat().st_size)
-                    record["output_sha256"] = record["validated_sha256"]
-                    record["output_size"] = record["validated_size"]
-                except OSError:
-                    pass
-            record["updated"] = int(time.time())
-            journal["updated"] = int(time.time())
-            _write_batch_journal(journal, journal_path)
+            artifacts = []
+            for number, path in enumerate(made):
+                if path is None or not path.is_file():
+                    continue
+                size = int(path.stat().st_size)
+                # The finished file only gets its name after it was checked. Hash it once.
+                before = known[number] if number < len(known) else {}
+                digest = before.get("sha256") if before.get("size") == size else None
+                artifacts.append({
+                    "ref": _journal_output_ref(opts, path),
+                    "sha256": digest or _file_sha256(path),
+                    "size": size,
+                })
+            if outputs is not None:
+                change["artifacts"] = artifacts
+            if artifacts:
+                change["validated_ref"] = artifacts[0]["ref"]
+                change["validated_sha256"] = change["output_sha256"] = artifacts[0]["sha256"]
+                change["validated_size"] = change["output_size"] = artifacts[0]["size"]
+        change = {
+            name: value for name, value in change.items()
+            if name not in record and value is not None or name in record and record[name] != value
+        }
+        if not change:
+            return
+        with _BATCH_JOURNAL_LOCK:
+            opened.journal["files"].setdefault(key, record).update(change)
+            opened.write({"key": key, **change})
     except Exception as exc:
         _diag_log(f"batch journal transition failed for {src.name}: {exc}", level="WARNING")
 
@@ -17629,19 +17874,78 @@ def _journal_record_result(opts: ConvertOptions | None, result: ConvertResult) -
 
 
 def _set_batch_journal_status(opts: ConvertOptions | None, status: str) -> None:
-    """Persist the batch lifecycle status without removing its recovery evidence."""
-    if not opts or not opts.journal_path or not opts.journal_batch_id:
+    """Note how the batch ended and let go of its journal, which stays for --resume."""
+    opened = _OPEN_JOURNALS.pop(opts.journal_batch_id, None) if opts and opts.journal_batch_id else None
+    if opened is None:
         return
     try:
         with _BATCH_JOURNAL_LOCK:
-            journal = _load_batch_journal(Path(opts.journal_path))
-            if not journal or journal.get("batch_id") != opts.journal_batch_id:
-                return
-            journal["status"] = str(status)
-            journal["updated"] = int(time.time())
-            _write_batch_journal(journal, Path(opts.journal_path))
-    except Exception as exc:
+            opened.write({"status": str(status)})
+    except OSError as exc:
         _diag_log(f"batch journal status update failed: {exc}", level="WARNING")
+    finally:
+        opened.close()
+
+
+def _journal_files_left(journal: dict) -> list[Path]:
+    """Files of a batch from the window that never got their turn, in their order."""
+    return [
+        Path(record["path"]) for record in journal.get("files", {}).values()
+        if record.get("path") and record.get("state") in _BATCH_JOURNAL_UNFINISHED_STATES
+    ]
+
+
+def _unfinished_window_batch() -> tuple[Path, list[Path]] | None:
+    """The journal and remaining files of the newest batch the window didn't finish."""
+    for path in _batch_journals():
+        if path == BATCH_JOURNAL_PATH or _journal_in_use(path):
+            continue
+        start = _load_batch_journal(path, start_only=True)
+        if not start or not start.get("window"):
+            continue
+        files = _journal_files_left(_load_batch_journal(path) or {})
+        if files:
+            return path, files
+        _delete_batch_journal(path)
+    return None
+
+
+def _number_files(resumed_batch: str | None, files: list[Path]) -> list[tuple[int, Path]]:
+    """Number files for {seq}. In a resumed batch they keep the numbers they had."""
+    opened = _OPEN_JOURNALS.get(resumed_batch) if resumed_batch else None
+    if opened is None:
+        return list(enumerate(files, start=1))
+    places = {key: number for number, key in enumerate(opened.journal["files"], start=1)}
+    return [
+        (places.setdefault(_journal_path_key(path), len(places) + 1), path) for path in files
+    ]
+
+
+def _options_to_job(opts: ConvertOptions) -> dict:
+    """The options of a batch as plain JSON values."""
+    job = {}
+    for item in dataclass_fields(opts):
+        value = getattr(opts, item.name)
+        if item.name == "before_publish" or item.name.startswith("journal_") or value is None:
+            continue
+        if isinstance(value, Path):
+            value = str(value)
+        elif isinstance(value, frozenset):
+            value = sorted(value)
+        job[item.name] = value
+    return job
+
+
+def _options_from_job(job: dict) -> ConvertOptions:
+    known = {item.name for item in dataclass_fields(ConvertOptions)}
+    values = {
+        name: tuple(value) if isinstance(value, list) else value
+        for name, value in job.items() if name in known
+    }
+    if values.get("base_dir"):
+        values["base_dir"] = Path(values["base_dir"])
+    values["strip_fields"] = frozenset(values.get("strip_fields", ()))
+    return ConvertOptions(**values)
 
 
 def _journal_entry_is_terminal_and_valid(
@@ -17673,7 +17977,7 @@ def _journal_entry_is_terminal_and_valid(
     output_refs = entry.get("output_refs")
     if output_refs is not None:
         if not output_refs:
-            return state == "skipped"
+            return state in {"skipped", "deferred"}
         artifacts = entry.get("artifacts") or []
         if len(artifacts) != len(output_refs):
             return False
@@ -17689,7 +17993,7 @@ def _journal_entry_is_terminal_and_valid(
             except (OSError, TypeError, ValueError):
                 return False
         return True
-    if state == "skipped":
+    if state in {"skipped", "deferred"}:
         output_ref = entry.get("output_ref")
         if output_ref is None:
             return True
@@ -19336,11 +19640,17 @@ def _run_cli(args):
                                   "elapsed": round(scan.elapsed, 3)}, enabled=_progress_on)
 
     recipe_hash = _cli_recipe_hash(args, output_dir, resize_mode, resize_value)
-    resume_journal = None
+    resume_path = None
     # --resume: drop files that the previous run already converted.
     if getattr(args, "resume", False):
-        resume_journal = _load_batch_journal()
-        if _journal_resume_matches(resume_journal, input_dir, output_dir, recipe_hash):
+        resume_path = next((
+            path for path in _batch_journals()
+            if _journal_resume_matches(
+                _load_batch_journal(path, start_only=True), input_dir, output_dir, recipe_hash,
+            ) and not _journal_in_use(path)
+        ), None)
+        resume_journal = _load_batch_journal(resume_path) if resume_path else None
+        if resume_journal:
             pre = len(scan.files)
             scan.files, ambiguous = _journal_resume_filter(
                 resume_journal, scan.files, output_dir,
@@ -19487,20 +19797,17 @@ def _run_cli(args):
     cli_opts = _build_convert_options(args, resize_mode=resize_mode,
                                       resize_value=resize_value,
                                       input_dir=input_dir)
-    if resume_journal and _journal_resume_matches(
-        resume_journal, input_dir, output_dir, recipe_hash,
-    ):
-        batch_journal = resume_journal
-    else:
+    batch_journal = _open_batch_journal(resume_path) if resume_path else None
+    if batch_journal is None:
+        resume_path = None
         batch_journal = _start_batch_journal(
             input_dir, output_dir, args, recipe_hash, scan.files,
         )
-    batch_id = batch_journal.get("batch_id")
+    batch_id = batch_journal["batch_id"]
     setattr(args, "_journal_batch_id", batch_id)
     setattr(args, "_journal_preset_hash", recipe_hash)
     cli_opts = replace(
         cli_opts,
-        journal_path=BATCH_JOURNAL_PATH,
         journal_batch_id=batch_id,
         journal_output_root=output_dir,
     )
@@ -19581,7 +19888,6 @@ def _run_cli(args):
         # journal handle out of the pickle avoids competing writers.
         worker_opts = replace(
             cli_opts,
-            journal_path=None,
             journal_batch_id=None,
             journal_output_root=None,
         )
@@ -19624,7 +19930,7 @@ def _run_cli(args):
     if cli_opts.cpu_priority == "low":
         _set_process_priority_low()
     max_inflight = args.workers * 2
-    file_iter = iter(enumerate(scan.files, start=1))
+    file_iter = iter(_number_files(batch_id if resume_path else None, scan.files))
 
     pool = Executor(max_workers=args.workers)
     futures: dict = {}
@@ -19761,13 +20067,6 @@ def _run_cli(args):
                             _remember_conversion(cache_conn, result, cache_preset_key)
                         except Exception as e:
                             _diag_log(f"cache persist failed for {result.src.name}: {e}", level="WARNING")
-
-                if done_count % 5 == 0:
-                    _save_queue_state(input_dir, output_dir, args,
-                                       pending=[fp for fp in scan.files
-                                                if str(fp) not in done_paths
-                                                and str(fp) not in failed_paths],
-                                       done=done_paths, failed=failed_paths)
 
                 for warn in result.warnings:
                     print(f"[WARN] {result.src.name}: {warn}")

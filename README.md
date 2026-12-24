@@ -82,7 +82,7 @@ Run `imgconverter --install-deps` to install all required + optional Python pack
 - **CSV export** — structured conversion report with per-file status, sizes, timing, and warnings
 - **Versioned performance evidence** — JSON reports and support bundles carry a stable evidence schema with format/backend, dimensions, byte counts, elapsed time, warnings, native-codec inventory, and an explicitly optional Python allocation sample
 - **Persistent batch history** — completed GUI and CLI batches append a redacted local summary with counts, byte deltas, options, and report/support-bundle pointers
-- **Crash-recoverable batch journal** — CLI batches atomically persist per-file conversion states and hashed source/output evidence, so `--resume` retries incomplete work and validates committed artifacts without storing absolute source paths
+- **Resume after a crash or Stop.** Every batch notes how far each file got. When the app reopens after a crash, or a batch was stopped, a bar offers to convert the files that are left, with the settings the batch started with. On the command line, `--resume` does the same. Files already done aren't converted twice.
 - **CLI mode** — headless conversion via `--input` flag with full feature parity (all GUI options exposed as flags)
 - **Plugin trust manager** — GUI inventory for trusted, changed, missing, and untrusted file or package entry-point plugins without executing them; v1 API and network/storage declarations are reviewed alongside the hash
 - **In-place conversion**: convert next to the original, then move the original to the Recycle Bin
@@ -321,7 +321,7 @@ python imgconverter.py --history
 | `--show-errors` | Show errors in a message box too. The file manager menu uses it, because nobody sees printed errors there |
 | `--use-cache` | Skip files that were already converted with the same settings, as long as the output still exists with the same size |
 | `--clear-cache` | Delete the conversion hash cache and exit |
-| `--resume` | Resume an interrupted CLI batch from the per-file journal; validates committed output hashes and falls back to the legacy queue when no matching journal exists |
+| `--resume` | Continue the newest stopped batch with the same input, output and settings. Finished files are checked and skipped. Falls back to the older queue file when there's no matching batch |
 | `--watch` | Watch the input directory and convert files as they arrive or change. What was converted is remembered between runs, and an in-place folder never converts its own output again. Uses watchdog events when installed, otherwise polling |
 | `--watch-interval SEC` | Polling/debounce interval for `--watch` mode |
 | `--cpu-priority {normal,low}` | Process priority: `low` keeps the system responsive during large batches |

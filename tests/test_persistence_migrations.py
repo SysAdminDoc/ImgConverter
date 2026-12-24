@@ -113,17 +113,20 @@ def test_legacy_queue_is_stamped_without_changing_resume_fields(isolated_state, 
     assert migrated["pending"] == ["one"]
 
 
-def test_legacy_batch_journal_is_stamped_when_structurally_valid(isolated_state):
+def test_legacy_batch_journal_continues_in_a_new_file(isolated_state):
     import imgconverter
 
     path = isolated_state / "batch-journal.json"
     path.write_text(json.dumps({"batch_id": "old", "files": {}}), encoding="utf-8")
 
     journal = imgconverter._load_batch_journal(path)
-
     assert journal["batch_id"] == "old"
     assert journal["schema_version"] == imgconverter.BATCH_JOURNAL_SCHEMA
-    assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 1
+
+    journal = imgconverter._open_batch_journal(path)
+    assert not path.exists()
+    assert imgconverter._batch_journals() == [imgconverter._batch_journal_path(journal["batch_id"])]
+    imgconverter._OPEN_JOURNALS.pop(journal["batch_id"]).close()
 
 
 @pytest.mark.parametrize(

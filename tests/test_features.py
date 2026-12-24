@@ -3068,16 +3068,15 @@ class TestQueuePersistence:
         source.write_bytes(b"source-payload")
         output_dir.mkdir()
         output = output_dir / "source.png"
-        journal_path = tmp_workdir / "batch-journal.json"
-        monkeypatch.setattr(imgconverter, "BATCH_JOURNAL_PATH", journal_path)
+        monkeypatch.setattr(imgconverter, "BATCH_JOURNAL_PATH", tmp_workdir / "batch-journal.json")
 
         args = types.SimpleNamespace(in_place=False)
         journal = imgconverter._start_batch_journal(
             input_dir, output_dir, args, "recipe-1", [source],
         )
+        journal_path = imgconverter._batch_journal_path(journal["batch_id"])
         opts = ConvertOptions(
             fmt="png",
-            journal_path=journal_path,
             journal_batch_id=journal["batch_id"],
             journal_output_root=output_dir,
         )
@@ -3117,15 +3116,14 @@ class TestQueuePersistence:
         source = input_dir / "source.bin"
         source.write_bytes(b"source-payload")
         output = output_dir / "source.png"
-        journal_path = tmp_workdir / "batch-journal.json"
-        monkeypatch.setattr(imgconverter, "BATCH_JOURNAL_PATH", journal_path)
+        monkeypatch.setattr(imgconverter, "BATCH_JOURNAL_PATH", tmp_workdir / "batch-journal.json")
         args = types.SimpleNamespace(in_place=False)
         journal = imgconverter._start_batch_journal(
             input_dir, output_dir, args, "recipe-1", [source],
         )
+        journal_path = imgconverter._batch_journal_path(journal["batch_id"])
         opts = ConvertOptions(
             fmt="png",
-            journal_path=journal_path,
             journal_batch_id=journal["batch_id"],
             journal_output_root=output_dir,
         )
@@ -3168,7 +3166,7 @@ class TestQueuePersistence:
         source.write_bytes(b"source-payload")
         entry = {
             "state": "skipped",
-            "source": imgconverter._journal_source_identity(source, include_hash=True),
+            "source": imgconverter._journal_source_identity(source),
             "output_ref": "../outside.bin",
         }
         assert not imgconverter._journal_entry_is_terminal_and_valid(
@@ -3184,16 +3182,15 @@ class TestQueuePersistence:
         source.write_bytes(b"source-payload")
         output = tmp_workdir / "source.png"
         output.write_bytes(b"encoded-output")
-        journal_path = tmp_workdir / "batch-journal.json"
-        monkeypatch.setattr(imgconverter, "BATCH_JOURNAL_PATH", journal_path)
+        monkeypatch.setattr(imgconverter, "BATCH_JOURNAL_PATH", tmp_workdir / "batch-journal.json")
         args = types.SimpleNamespace(in_place=True)
         journal = imgconverter._start_batch_journal(
             tmp_workdir, tmp_workdir, args, "recipe-1", [source],
         )
+        journal_path = imgconverter._batch_journal_path(journal["batch_id"])
         opts = ConvertOptions(
             fmt="png",
             in_place=True,
-            journal_path=journal_path,
             journal_batch_id=journal["batch_id"],
             journal_output_root=tmp_workdir,
         )

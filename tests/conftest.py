@@ -16,6 +16,15 @@ def tmp_workdir():
     """Provide an isolated working directory per test."""
     with tempfile.TemporaryDirectory(prefix="imgconverter-test-") as td:
         yield Path(td)
+        _close_open_journals()
+
+
+def _close_open_journals():
+    """A batch closes its journal when it ends. Tests that start one by hand don't."""
+    import imgconverter
+
+    while imgconverter._OPEN_JOURNALS:
+        imgconverter._OPEN_JOURNALS.popitem()[1].close()
 
 
 @pytest.fixture
@@ -65,6 +74,8 @@ def isolated_batch_history(monkeypatch, tmp_path):
         return settings_class("ImgConverter", "ImgConverter")
 
     monkeypatch.setattr(imgconverter, "_app_settings", isolated_settings)
+    yield
+    _close_open_journals()
 
 
 def fake_trash_in(folder: Path):

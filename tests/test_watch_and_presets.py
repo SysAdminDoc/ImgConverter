@@ -520,7 +520,7 @@ def test_resume_with_everything_done_exits_cleanly(tmp_path, capsys):
     photo(tmp_path / "in" / "a.png")
     argv = ("--input", tmp_path / "in", "--output", tmp_path / "out", "--format", "jpeg")
     assert cli(*argv) == EXIT_OK
-    assert json.loads(imgconverter.BATCH_JOURNAL_PATH.read_text(encoding="utf-8"))["files"]
+    assert imgconverter._load_batch_journal(imgconverter._batch_journals()[0])["files"]
     assert cli(*argv, "--resume") == EXIT_OK
     assert "Nothing left to resume" in capsys.readouterr().out
     assert os.listdir(tmp_path / "out") == ["a.jpg"]
@@ -555,6 +555,7 @@ def test_resume_after_a_kill_between_publishing_and_noting_it(tmp_path, monkeypa
         patch.setattr(imgconverter, "_settle_source", killed)
         with pytest.raises(Killed):
             _run_cli(_build_parser().parse_args(["--no-exiftool", *map(str, argv)]))
+    imgconverter._OPEN_JOURNALS.popitem()[1].close()  # the end of the process would do this
     before = sorted((path.name, size_of(path)) for path in folder.iterdir())
     cli(*argv, "--resume")
     assert sorted((path.name, size_of(path)) for path in folder.iterdir()) == before

@@ -423,6 +423,36 @@ def test_cancel_stops_between_files_with_several_frames(qtbot, tmp_path, monkeyp
     assert len(finished.args[0]) == 1
 
 
+def test_a_stopped_batch_is_resumed_in_the_next_session(window, qtbot, tmp_path, monkeypatch):
+    files = photos(tmp_path / "in", *(f"{number}.png" for number in range(6)))
+    converted = []
+    real = imgconverter.convert_file
+
+    def counted(src, *args, **kwargs):
+        converted.append(src.name)
+        if len(converted) == 2:
+            window._worker.stop()
+        return real(src, *args, **kwargs)
+
+    monkeypatch.setattr(imgconverter, "convert_file", counted)
+    drop(window, files)
+    window.workers_spin.setValue(1)
+    convert(window, qtbot)
+    first = len(converted)
+    assert first < 6
+
+    again = imgconverter.MainWindow()
+    qtbot.addWidget(again)
+    notice = again._notices["resume"]
+    assert notice.action_btn.text() == f"Resume {6 - first} files"
+    notice.action_btn.click()
+    finish(again, qtbot)
+
+    assert sorted(converted) == sorted(path.name for path in files)
+    assert len(list((tmp_path / "in" / "converted").glob("*.webp"))) == 6
+    assert "resume" not in again._notices
+
+
 def test_a_pasted_picture_does_not_decide_the_next_session(
         window, qtbot, tmp_path, clipboard, monkeypatch):
     monkeypatch.setattr(imgconverter, "_pictures_dir", lambda: tmp_path / "Pictures")
