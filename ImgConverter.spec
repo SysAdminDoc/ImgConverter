@@ -7,7 +7,7 @@ from pathlib import Path
 # The README lists formats and features that need these. Without one of them the
 # packaged app would silently do less, so the build stops.
 BUNDLED = ('pillow_heif', 'pillow_jxl', 'rawpy', 'watchdog', 'imagehash', 'ssimulacra2', 'c2pa',
-           'resvg_py', 'pypdfium2', 'pypdfium2_raw')
+           'resvg_py', 'pypdfium2', 'pypdfium2_raw', 'OpenImageIO')
 missing = [name for name in BUNDLED if importlib.util.find_spec(name) is None]
 if missing:
     raise SystemExit(f"Can't build without {', '.join(missing)}. Run: pip install .[all,dev]")

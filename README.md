@@ -53,6 +53,8 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | QOI | `.qoi` | Pillow | Required |
 | Photoshop | `.psd` (the flattened image Photoshop saved, without layers) | Pillow | Required |
 | FITS | `.fits` `.fit` `.fts` (stretched from darkest to brightest value) | Pillow | Required |
+| OpenEXR | `.exr` (tone-mapped to 8-bit sRGB) | OpenImageIO | Optional |
+| DPX/Cineon | `.dpx` `.cin` (log scans are turned back to linear light first) | OpenImageIO | Optional |
 | SVG | `.svg` `.svgz` | resvg-py | Optional |
 | PDF | `.pdf` (each page becomes its own picture, `<name>-p<n>`) | pypdfium2 | Optional |
 
@@ -72,6 +74,7 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | `imagecodecs` | Jpegli JPEG encoder for `--jpegli`, and HTJ2K output | `pip install imagecodecs` |
 | `resvg-py` | SVG input, transparency kept | `pip install resvg-py` |
 | `pypdfium2` | PDF input, one picture per page | `pip install pypdfium2` |
+| `OpenImageIO` | OpenEXR and DPX/Cineon input | `pip install OpenImageIO` |
 
 Run `imgconverter --install-deps` to install all required + optional Python packages, or `pip install -r requirements.txt`. If a format-specific decoder is missing, that family is skipped and the app logs which are unavailable. A scan also says how many files it left out and what to install for them. `exiftool` is detected automatically when present on `PATH`; pass `--no-exiftool` to disable the tag-copy pass. It needs version 13.68 or newer. With an older one, metadata is copied without it and each file says why.
 

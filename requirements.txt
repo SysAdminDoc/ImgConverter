@@ -16,3 +16,4 @@ PyQt6>=6.10
 # imagecodecs>=2026.11.11    # Jpegli JPEG encoder (--jpegli) and HTJ2K output
 # resvg-py>=0.6.0            # SVG input
 # pypdfium2>=5.16.0          # PDF input, one picture per page
+# OpenImageIO>=3.2.3         # OpenEXR and DPX/Cineon input

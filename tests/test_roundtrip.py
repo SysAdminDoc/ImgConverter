@@ -385,3 +385,39 @@ def test_unsigned_16_bit_fits_keeps_its_values(tmp_workdir):
     with Image.open(result.dst) as image:
         assert image.mode in ("I;16", "I")
         assert [image.getpixel(xy) for xy in ((0, 1), (1, 1), (0, 0), (1, 0))] == values
+
+
+def test_exr_and_dpx_come_out_as_8_bit_srgb(tmp_workdir):
+    import imgconverter
+    from PIL import Image
+    if not imgconverter.HAS_OIIO:
+        pytest.skip("OpenImageIO isn't installed")
+    import numpy as np
+    import OpenImageIO as oiio
+
+    def write(path, pixels, kind, **attributes):
+        spec = oiio.ImageSpec(pixels.shape[1], pixels.shape[0], pixels.shape[2], kind)
+        for name, value in attributes.items():
+            spec.attribute(name, value)
+        out = oiio.ImageOutput.create(str(path))
+        assert out.open(str(path), spec), oiio.geterror()
+        out.write_image(pixels)
+        out.close()
+
+    light = np.zeros((4, 6, 3), np.float32)
+    light[...] = np.array([0.0, 0.05, 0.18, 1.0, 4.0, 16.0], np.float32)[None, :, None]
+    write(tmp_workdir / "render.exr", light, "half")
+    display = np.zeros((4, 6, 3), np.float32)
+    display[...] = np.linspace(0, 1, 6, dtype=np.float32)[None, :, None]
+    write(tmp_workdir / "scan.dpx", display, "uint16", **{"oiio:BitsPerSample": 10})
+
+    for name in ("render.exr", "scan.dpx"):
+        result = convert_file(tmp_workdir / name, tmp_workdir / "out", opts=imgconverter_options(fmt="png"))
+        assert result.success, (name, result.error)
+        with Image.open(result.dst) as image:
+            row = [image.getpixel((x, 1))[0] for x in range(6)]
+        assert image.mode == "RGB" and row == sorted(row) and row[0] == 0, (name, row)
+        if name == "scan.dpx":
+            assert row == [round(255 * value) for value in np.linspace(0, 1, 6)]
+        else:
+            assert row[-1] == 255 and 100 < row[2] < 130  # 18% gray stays mid-gray

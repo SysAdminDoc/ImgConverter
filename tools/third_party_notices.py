@@ -20,6 +20,7 @@ OUTPUT = ROOT / "THIRD_PARTY_NOTICES.txt"
 BUNDLED = (
     "PyQt6", "pillow", "pillow-heif", "pillow-jxl-plugin", "rawpy", "watchdog",
     "ImageHash", "ssimulacra2", "c2pa-python", "imagecodecs", "resvg-py", "pypdfium2",
+    "OpenImageIO",
 )
 # Native libraries inside those wheels. Their license texts come with the
 # wheel's own license files below.
@@ -30,6 +31,7 @@ INCLUDES = {
     "rawpy": "LibRaw (LGPL-2.1-only or CDDL-1.0)",
     "imagecodecs": "Jpegli from libjxl (BSD-3-Clause) and OpenJPH (BSD-2-Clause); only those modules are bundled",
     "resvg-py": "resvg (Apache-2.0 OR MIT)",
+    "OpenImageIO": "OpenImageIO (Apache-2.0) with OpenEXR, Imath, libtiff, libpng and libjpeg-turbo, each under its own license",
     "pypdfium2": "PDFium (BSD-3-Clause and Apache-2.0, with its own third-party libraries)",
     "PyQt6-Qt6": "Qt 6 libraries (LGPL-3.0-only)",
 }

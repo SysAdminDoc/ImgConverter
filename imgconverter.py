@@ -95,9 +95,11 @@ DEP_FLOORS = {
     "imagecodecs":  ("imagecodecs",        "2026.11.11"), # optional
     "resvg_py":     ("resvg-py",           "0.6.0"),      # optional
     "pypdfium2":    ("pypdfium2",          "5.16.0"),     # optional
+    "OpenImageIO":  ("OpenImageIO",        "3.2.3"),      # optional
 }
 REQUIRED_DEPS = ("PIL", "pillow_heif", "PyQt6")
-OPTIONAL_DEPS = ("rawpy", "pillow_jxl", "c2pa", "watchdog", "imagecodecs", "resvg_py", "pypdfium2")
+OPTIONAL_DEPS = ("rawpy", "pillow_jxl", "c2pa", "watchdog", "imagecodecs", "resvg_py", "pypdfium2",
+                 "OpenImageIO")
 
 _CLI_ONLY_EXACT_FLAGS = frozenset({
     "--input", "-i", "--files", "--support-bundle",
@@ -365,6 +367,8 @@ except ImportError:
 # only by the decoder helper, so a missing or broken one costs nothing here.
 HAS_RESVG = importlib.util.find_spec("resvg_py") is not None
 HAS_PDFIUM = importlib.util.find_spec("pypdfium2") is not None
+# Optional: OpenEXR and DPX/Cineon film scans through OpenImageIO.
+HAS_OIIO = importlib.util.find_spec("OpenImageIO") is not None
 
 
 # Optional: ExifTool for full metadata transport (MakerNotes, GPS sub-IFDs, IPTC,
@@ -4328,6 +4332,8 @@ SVG_EXTS = {".svg", ".svgz"}
 PDF_EXTS = {".pdf"}
 PSD_EXTS = {".psd"}
 FITS_EXTS = {".fits", ".fit", ".fts"}
+EXR_EXTS = {".exr"}
+DPX_EXTS = {".dpx", ".cin"}
 QOI_EXTS = {".qoi"}
 
 # Family name -> (extension set, availability flag)
@@ -4349,6 +4355,8 @@ FORMAT_FAMILIES = {
     "PDF":         (PDF_EXTS, HAS_PDFIUM),
     "PSD":         (PSD_EXTS, True),
     "FITS":        (FITS_EXTS, True),
+    "OpenEXR":     (EXR_EXTS, HAS_OIIO),
+    "DPX/Cineon":  (DPX_EXTS, HAS_OIIO),
 }
 # What to install for a family whose package is missing.
 MISSING_DECODER_HINTS = {
@@ -4356,6 +4364,8 @@ MISSING_DECODER_HINTS = {
     "Camera RAW": "pip install rawpy",
     "SVG": "pip install resvg-py",
     "PDF": "pip install pypdfium2",
+    "OpenEXR": "pip install OpenImageIO",
+    "DPX/Cineon": "pip install OpenImageIO",
 }
 
 
@@ -4485,6 +4495,8 @@ def get_supported_extensions() -> set[str]:
         exts |= SVG_EXTS
     if HAS_PDFIUM:
         exts |= PDF_EXTS
+    if HAS_OIIO:
+        exts |= EXR_EXTS | DPX_EXTS
     exts |= set(PLUGIN_DECODERS)
     return exts
 
@@ -4501,6 +4513,8 @@ def get_format_support_summary() -> str:
         families.append("SVG")
     if HAS_PDFIUM:
         families.append("PDF")
+    if HAS_OIIO:
+        families += ["OpenEXR", "DPX/Cineon"]
     if plugin_summary := get_plugin_capability_summary():
         families.append(plugin_summary)
     return ", ".join(families)
@@ -6831,7 +6845,7 @@ def count_frames(src: Path) -> int:
     suffix = src.suffix.lower()
     # pillow-jxl reads JPEG XL animations as one frame, and decodes the whole
     # file to say so.
-    if suffix in RAW_EXTS or suffix in QOI_EXTS or suffix in JXL_EXTS or suffix in PSD_EXTS:
+    if suffix in RAW_EXTS | QOI_EXTS | JXL_EXTS | PSD_EXTS | SVG_EXTS | EXR_EXTS | DPX_EXTS:
         return 1
     if suffix in WEBP_EXTS and (frames := _webp_frame_count(src)):
         return frames
@@ -7202,6 +7216,63 @@ class _PdfPages(Image.Image):
         return self._page
 
 
+def _cineon_to_linear(code: "np.ndarray") -> "np.ndarray":
+    """Kodak's printing-density curve (black at 95, white at 685 of 1023) to linear light."""
+    import numpy as np
+
+    black = 10 ** ((95 - 685) * 0.002 / 0.6)
+    return (np.power(10, (code * 1023 - 685) * 0.002 / 0.6) - black) / (1 - black)
+
+
+def _decode_oiio_pixels(src: str, policy: "DecodeResourcePolicy"):
+    """OpenEXR or DPX/Cineon through OpenImageIO, brought to 8-bit sRGB.
+
+    EXR and log-encoded film scans hold linear light, often brighter than
+    white, so they get an extended Reinhard curve whose white point is the
+    99.9th percentile; DPX files that aren't log are already display-ready.
+    """
+    import numpy as np
+    import OpenImageIO as oiio
+
+    started_at = time.perf_counter()
+    reader = oiio.ImageInput.open(src)
+    if reader is None:
+        raise OSError(oiio.geterror() or "OpenImageIO couldn't open the file")
+    try:
+        spec = reader.spec()
+        _check_decode_resource_budget(
+            (spec.width, spec.height), "RGBA" if spec.nchannels in (2, 4) else "RGB", 1, policy, started_at)
+        pixels = reader.read_image(format="float")
+        transfer = str(spec.getattribute("dpx:Transfer") or "")
+    finally:
+        reader.close()
+    if pixels is None:
+        raise OSError(oiio.geterror() or "OpenImageIO couldn't read the pixels")
+    pixels = np.nan_to_num(np.asarray(pixels, np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if pixels.ndim == 2:
+        pixels = pixels[..., None]
+    channels = pixels.shape[2]
+    color = pixels[..., :3] if channels >= 3 else np.repeat(pixels[..., :1], 3, axis=2)
+    alpha = pixels[..., 3] if channels >= 4 else pixels[..., 1] if channels == 2 else None
+    suffix = Path(src).suffix.lower()
+    if suffix == ".cin" or transfer in ("Printing density", "Logarithmic"):
+        color = _cineon_to_linear(color)
+    if suffix in EXR_EXTS or suffix == ".cin" or transfer in ("Printing density", "Logarithmic"):
+        color = np.maximum(color, 0)
+        white = max(1.0, float(np.percentile(color, 99.9))) if color.size else 1.0
+        if white > 1:
+            color = color * (1 + color / (white * white)) / (1 + color)
+        color = np.clip(color, 0, 1)
+        color = np.where(color <= 0.0031308, color * 12.92, 1.055 * np.power(color, 1 / 2.4) - 0.055)
+    out = np.round(np.clip(color, 0, 1) * 255).astype(np.uint8)
+    mode = "RGB"
+    if alpha is not None:
+        out = np.dstack([out, np.round(np.clip(alpha, 0, 1) * 255).astype(np.uint8)])
+        mode = "RGBA"
+    kind = "EXR" if suffix in EXR_EXTS else "DPX"
+    return (mode, (int(spec.width), int(spec.height)), {}, {}, kind), np.ascontiguousarray(out).tobytes()
+
+
 def _fits_card(src: Path, key: bytes) -> float | None:
     """A number from a FITS file's primary header, or None."""
     with open(src, "rb") as fp:
@@ -7287,6 +7358,12 @@ def _open_image(
         return img, meta
     if suffix in PDF_EXTS and HAS_PDFIUM:
         return _PdfPages(src, policy), meta
+    if suffix in EXR_EXTS | DPX_EXTS and HAS_OIIO:
+        header, data = _decode_isolated(_decode_oiio_pixels, str(src), policy)
+        img = Image.frombytes(header[0], header[1], data)
+        img.format = header[4]
+        _enforce_decode_resource_policy(img, policy, started_at=started_at, load=True)
+        return img, meta
 
     _check_declared_size(src, policy, started_at)
     if suffix in RAW_EXTS and HAS_RAWPY:
@@ -9034,7 +9111,7 @@ class _ThumbnailLoader(QThread):
         sz = self._size
         while (path := self._next_file()) is not None:
             try:
-                drawn = path.suffix.lower() in SVG_EXTS | PDF_EXTS  # Pillow can't read these
+                drawn = path.suffix.lower() in SVG_EXTS | PDF_EXTS | EXR_EXTS | DPX_EXTS  # not for Pillow
                 with (_open_image(path)[0] if drawn else _open_picture(path)) as img:
                     _enforce_decode_resource_policy(
                         img, DecodeResourcePolicy(), load=True,
@@ -11194,7 +11271,7 @@ def build_format_capability_matrix() -> list[dict[str, object]]:
             entry["metadata"] = "limited (comment and XMP only)"
         elif name == "PSD":
             entry["metadata"] = "limited (the flattened image and its ICC profile; layers are left out)"
-        elif name in ("FITS", "SVG", "PDF"):
+        elif name in ("FITS", "SVG", "PDF", "OpenEXR", "DPX/Cineon"):
             entry["metadata"] = "none (nothing in these maps to EXIF or XMP)"
             if name in MISSING_DECODER_HINTS and not available:
                 entry["support"] = "unavailable"
@@ -13552,6 +13629,8 @@ class MainWindow(QMainWindow):
             missing.append("SVG (pip install resvg-py)")
         if not HAS_PDFIUM:
             missing.append("PDF (pip install pypdfium2)")
+        if not HAS_OIIO:
+            missing.append("OpenEXR and DPX (pip install OpenImageIO)")
         if missing:
             self._log(f"Optional add-ons unavailable: {', '.join(missing)}")
         if HAS_EXIFTOOL:
