@@ -109,23 +109,8 @@ imgconverter -i "$WORK/in" -o "$WORK/from-deb" -f png
 test -s "$WORK/from-deb/red.png"
 echo "converted a test picture with the binary and with the installed .deb"
 
-# screenshot <png> <command...>: start the window under Xvfb and take a picture of it.
-screenshot() {
-    local png=$1; shift
-    Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
-    local xvfb=$!
-    sleep 3
-    DISPLAY=:99 "$@" > "$WORK/window.log" 2>&1 &
-    local app=$!
-    sleep 30
-    if ! kill -0 "$app" 2>/dev/null; then
-        echo "the window closed by itself:"; cat "$WORK/window.log"; kill "$xvfb"; return 1
-    fi
-    "$WORK/venv/bin/python3" -c "import sys; from PIL import ImageGrab; ImageGrab.grab(xdisplay=':99').save(sys.argv[1])" "$png"
-    kill "$app" "$xvfb"
-    wait "$app" "$xvfb" 2>/dev/null || true
-}
-screenshot "$OUT/linux-window.png" imgconverter "$WORK/in/red.jpg"
+export PYTHON=$WORK/venv/bin/python3
+bash packaging/linux/screenshot.sh "$OUT/linux-window.png" imgconverter "$WORK/in/red.jpg"
 apt-get remove -y -q imgconverter
 
 # The Flatpak, around the same binary, on Flathub's freedesktop runtime.
@@ -146,7 +131,7 @@ cp "$WORK/in/red.jpg" "$HOME/flatpak-test/"
 flatpak run "$APP_ID" -i "$HOME/flatpak-test" -o "$HOME/flatpak-test/out" -f avif
 test -s "$HOME/flatpak-test/out/red.avif"
 echo "converted a test picture with the Flatpak"
-screenshot "$OUT/flatpak-window.png" dbus-run-session -- flatpak run "$APP_ID" "$HOME/flatpak-test/red.jpg"
+bash packaging/linux/screenshot.sh "$OUT/flatpak-window.png" dbus-run-session -- flatpak run "$APP_ID" "$HOME/flatpak-test/red.jpg"
 flatpak uninstall -y --noninteractive "$APP_ID"
 
 ls -l "$OUT"

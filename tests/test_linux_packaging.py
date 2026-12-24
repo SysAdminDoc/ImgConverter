@@ -51,15 +51,28 @@ def test_the_guest_runs_the_build_once_and_reports_back():
     assert all(line.startswith("      ") for line in script)
     assert "http://10.0.2.2:4321/source.tar.gz" in config
     assert script[-1].strip() == "poweroff"
-    assert any("/out/status" in line for line in script)
+    assert any("packaging/linux/build.sh http://10.0.2.2:4321 2>&1 | tee" in line for line in script)
+    assert any("/out/build-status" in line for line in script)
 
 
-def test_debians_checksum_list_is_read_by_file_name():
+def test_a_try_on_guest_runs_the_try_script_and_reports_under_its_own_name():
+    config = build_in_vm.user_data(4321, "ubuntu-22.04")
+
+    assert "packaging/linux/try_packages.sh http://10.0.2.2:4321 ubuntu-22.04 2>&1 | tee" in config
+    assert "http://10.0.2.2:4321/out/ubuntu-22.04-status" in config
+    assert config.endswith("  - [bash, /root/run-ubuntu-22.04.sh]\n")
+    assert "build.sh" not in config
+    assert set(build_in_vm.IMAGES) >= {build_in_vm.BUILD_ON, "ubuntu-22.04"}
+
+
+def test_debian_and_ubuntu_checksum_lists_are_read_by_file_name():
     digest = "a" * 128
-    sums = build_in_vm.sha512_sums(f"{digest}  debian-12-genericcloud-amd64.qcow2\n"
-                                   f"{'b' * 128} *debian-12-nocloud-amd64.raw\nnot a checksum line\n")
+    sums = build_in_vm.checksums(f"{digest}  debian-12-genericcloud-amd64.qcow2\n"
+                                 f"{'b' * 128} *debian-12-nocloud-amd64.raw\nnot a checksum line\n"
+                                 f"{'c' * 64} *ubuntu-22.04-server-cloudimg-amd64.img\n{'d' * 40}  short.img\n")
 
-    assert sums == {"debian-12-genericcloud-amd64.qcow2": digest, "debian-12-nocloud-amd64.raw": "b" * 128}
+    assert sums == {"debian-12-genericcloud-amd64.qcow2": digest, "debian-12-nocloud-amd64.raw": "b" * 128,
+                    "ubuntu-22.04-server-cloudimg-amd64.img": "c" * 64}
 
 
 @pytest.mark.parametrize("platform, expected", [("win32", ["whpx", "tcg"]), ("darwin", ["hvf", "tcg"])])
@@ -75,8 +88,10 @@ def test_the_guest_can_only_send_plain_file_names_back(tmp_path):
     archive.write_bytes(b"tarball")
     out = tmp_path / "out"
     out.mkdir()
+    deb = tmp_path / "imgconverter_3.9.3_amd64.deb"
+    deb.write_bytes(b"built deb")
     port_holder = {}
-    job = build_in_vm.Job(port_holder, archive, out)
+    job = build_in_vm.Job(port_holder, {"source.tar.gz": archive, "dist/imgconverter.deb": deb}, out)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), build_in_vm.make_handler(job))
     port_holder["port"] = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -91,6 +106,10 @@ def test_the_guest_can_only_send_plain_file_names_back(tmp_path):
 
     try:
         assert urllib.request.urlopen(base + "/source.tar.gz", timeout=10).read() == b"tarball"
+        assert urllib.request.urlopen(base + "/dist/imgconverter.deb", timeout=10).read() == b"built deb"
+        for unknown in ("/dist/../source.tar.gz", "/imgconverter_3.9.3_amd64.deb", "/out/status"):
+            with pytest.raises(urllib.error.HTTPError, match="404"):
+                urllib.request.urlopen(base + unknown, timeout=10)
         assert urllib.request.urlopen(base + "/user-data", timeout=10).read().decode() == \
             build_in_vm.user_data(port_holder["port"])
         assert put("/out/imgconverter_3.9.3_amd64.deb", b"deb") == 201
@@ -99,7 +118,9 @@ def test_the_guest_can_only_send_plain_file_names_back(tmp_path):
             assert put(bad, b"x") == 400, bad
         assert not (tmp_path / "escape.txt").exists()
         assert not job.finished.is_set()
-        assert put("/out/status", b"0\n") == 201
+        assert put("/out/ubuntu-22.04-status", b"1\n") == 201
+        assert not job.finished.is_set()
+        assert put("/out/build-status", b"0\n") == 201
         assert job.finished.is_set() and job.status == 0
     finally:
         server.shutdown()
@@ -122,3 +143,4 @@ def test_the_bundle_check_reads_ldd_and_objdump():
     assert check_bundle.always_loaded("PyQt6/Qt6/plugins/platforms/libqxcb.so")
     assert not check_bundle.always_loaded("PyQt6/Qt6/plugins/platformthemes/libqgtk3.so")
     assert not check_bundle.always_loaded("PyQt6/Qt6/plugins/platforms/libqwayland-egl.so")
+

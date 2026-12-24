@@ -78,6 +78,12 @@ the `libstdc++` and `libexpat` that come from Debian 12. The guest converts a
 test picture with the binary, the installed .deb and the Flatpak, and opens
 the window of each under Xvfb for the screenshots. Nothing is published.
 
+Add `--try-on ubuntu-22.04` to install the binary and the `.deb` in a fresh
+Ubuntu 22.04 guest afterwards with `try_packages.sh`. apt checks the `.deb`'s
+dependencies against Ubuntu's own packages, and the guest converts a test
+picture with each and saves `ubuntu-22.04-window.png`. `--no-build` tries what
+is already in `dist/linux/` instead of building again.
+
 ## Unsigned release trust artifacts
 
 Every PyInstaller release asset is accompanied by:
