@@ -1,0 +1,290 @@
+"""Build the Linux binary and .deb inside a throwaway Debian 12 guest under QEMU.
+
+    python packaging/linux/build_in_vm.py [--qemu PATH] [--memory MB] [--cpus N] [--keep]
+
+Downloads Debian 12's cloud image once and checks it against Debian's
+SHA512SUMS. Each run boots a copy-on-write disk on top of it and gives
+cloud-init the job through a small HTTP server on 127.0.0.1, which the guest
+reaches as 10.0.2.2. The guest fetches the source (tracked files, with
+uncommitted edits), runs packaging/linux/build.sh and sends the binary, the
+.deb, a screenshot and its log back to dist/linux/. No SSH, containers or WSL.
+
+Needs git and QEMU (qemu-system-x86_64 and qemu-img), and about 6 GB of disk
+for the image cache. Builds take about 15 minutes with a hypervisor (KVM,
+WHPX or HVF) and much longer without one.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.server
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / "dist" / "linux"
+IMAGE_DIR = "https://cloud.debian.org/images/cloud/bookworm/latest/"
+IMAGE_NAME = "debian-12-genericcloud-amd64.qcow2"
+GUEST_HOST = "10.0.2.2"  # QEMU's user network maps this address to the host's 127.0.0.1
+UPLOAD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+UPLOAD_LIMIT = 1 << 30
+
+
+def cache_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(base) / "imgconverter-vm"
+
+
+def accelerators(platform: str = sys.platform) -> list[str]:
+    """Hypervisors to try, in order. TCG (pure emulation) always works, slowly."""
+    if platform == "win32":
+        return ["whpx", "tcg"]
+    if platform == "darwin":
+        return ["hvf", "tcg"]
+    return (["kvm"] if os.access("/dev/kvm", os.R_OK | os.W_OK) else []) + ["tcg"]
+
+
+def meta_data() -> str:
+    return "instance-id: imgconverter-build\nlocal-hostname: imgconverter-build\n"
+
+
+def user_data(port: int) -> str:
+    """cloud-config that runs the build once, sends the log and exit code back, and powers off."""
+    url = f"http://{GUEST_HOST}:{port}"
+    script = f"""\
+set -o pipefail
+# The build's output goes to the serial console, which the host shows, so
+# the login prompt mustn't hang it up halfway.
+systemctl stop serial-getty@ttyS0.service || true
+mkdir -p /root/src
+curl -fsS --retry 5 {url}/source.tar.gz | tar -xz -C /root/src
+bash /root/src/packaging/linux/build.sh {url} 2>&1 | tee --output-error=warn /root/build.log > /dev/ttyS0
+echo "${{PIPESTATUS[0]}}" > /root/status
+curl -fsS --retry 3 -T /root/build.log {url}/out/build.log
+curl -fsS --retry 3 -T /root/status {url}/out/status
+poweroff
+"""
+    body = "".join(f"      {line}\n" for line in script.splitlines())
+    return ("#cloud-config\n"
+            "write_files:\n"
+            "  - path: /root/run-build.sh\n"
+            "    permissions: '0755'\n"
+            "    content: |\n"
+            f"{body}"
+            "runcmd:\n"
+            "  - [bash, /root/run-build.sh]\n")
+
+
+def sha512_sums(text: str) -> dict[str, str]:
+    sums = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{128}", parts[0]):
+            sums[parts[1].lstrip("*")] = parts[0]
+    return sums
+
+
+def fetch(url: str, dest: Path | None = None) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "imgconverter-linux-build"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        if dest is None:
+            return response.read()
+        partial = dest.with_suffix(dest.suffix + ".part")
+        with open(partial, "wb") as fp:
+            shutil.copyfileobj(response, fp, 1 << 20)
+        partial.replace(dest)
+        return b""
+
+
+def file_sha512(path: Path) -> str:
+    digest = hashlib.sha512()
+    with open(path, "rb") as fp:
+        for block in iter(lambda: fp.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def base_image(cache: Path) -> Path:
+    """Debian's cloud image, downloaded again only when Debian publishes a new one."""
+    expected = sha512_sums(fetch(IMAGE_DIR + "SHA512SUMS").decode("ascii", "replace")).get(IMAGE_NAME)
+    if not expected:
+        raise SystemExit(f"{IMAGE_DIR}SHA512SUMS doesn't list {IMAGE_NAME}")
+    image = cache / IMAGE_NAME
+    if image.exists() and file_sha512(image) == expected:
+        return image
+    print(f"downloading {IMAGE_DIR}{IMAGE_NAME}", flush=True)
+    fetch(IMAGE_DIR + IMAGE_NAME, image)
+    if file_sha512(image) != expected:
+        image.unlink()
+        raise SystemExit(f"{IMAGE_NAME} doesn't match Debian's SHA512SUMS, so it was deleted")
+    return image
+
+
+def source_archive(dest: Path) -> None:
+    """The tracked files as they are now, uncommitted edits included, with Unix line endings."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(ROOT), *args], check=True, capture_output=True,
+                              text=True).stdout.strip()
+    ref = git("stash", "create") or "HEAD"
+    git("-c", "core.autocrlf=false", "archive", "--format=tar.gz", "-o", str(dest), ref)
+
+
+class Job:
+    """What the guest is served, and what it has sent back."""
+
+    def __init__(self, port_holder: dict, archive: Path, out: Path):
+        self.port_holder, self.archive, self.out = port_holder, archive, out
+        self.status: int | None = None
+        self.finished = threading.Event()
+
+
+def make_handler(job: Job):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002 - the base class's name
+            pass
+
+        def _reply(self, code: int, body: bytes = b"") -> None:
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802 - http.server's name
+            if self.path == "/meta-data":
+                return self._reply(200, meta_data().encode())
+            if self.path == "/user-data":
+                return self._reply(200, user_data(job.port_holder["port"]).encode())
+            if self.path == "/vendor-data":
+                return self._reply(200)
+            if self.path == "/source.tar.gz":
+                return self._reply(200, job.archive.read_bytes())
+            self._reply(404)
+
+        def do_PUT(self):  # noqa: N802 - http.server's name
+            name = self.path.removeprefix("/out/")
+            length = int(self.headers.get("Content-Length") or -1)
+            if not self.path.startswith("/out/") or not UPLOAD_NAME.fullmatch(name) or not 0 <= length <= UPLOAD_LIMIT:
+                return self._reply(400)
+            data = self.rfile.read(length)
+            (job.out / name).write_bytes(data)
+            print(f"received {name} ({len(data):,} bytes)", flush=True)
+            if name == "status":
+                job.status = int(data.strip() or b"1")
+                job.finished.set()
+            self._reply(201)
+
+    return Handler
+
+
+def qemu_tool(qemu: str | None, name: str) -> str:
+    for candidate in ([str(Path(qemu).with_name(name + Path(qemu).suffix))] if qemu else []) + [name]:
+        if found := shutil.which(candidate):
+            return found
+    folder = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "qemu"
+    if (folder / f"{name}.exe").exists():
+        return str(folder / f"{name}.exe")
+    raise SystemExit(f"{name} not found: install QEMU, or pass --qemu /path/to/qemu-system-x86_64")
+
+
+def boot(qemu: str, accel: str, disk: Path, port: int, memory: int, cpus: int, console: Path, errors: Path):
+    command = [
+        qemu, "-machine", "q35", "-accel", accel, "-cpu", "max", "-m", str(memory), "-smp", str(cpus),
+        "-drive", f"file={disk.as_posix()},if=virtio,format=qcow2",
+        "-nic", "user,model=virtio-net-pci",
+        "-smbios", f"type=1,serial=ds=nocloud-net;s=http://{GUEST_HOST}:{port}/",
+        "-chardev", f"file,id=console,path={console.as_posix()}", "-serial", "chardev:console",
+        "-display", "none", "-no-reboot",
+    ]
+    return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=open(errors, "wb"))
+
+
+def follow(console: Path, offset: int) -> int:
+    """Print what the guest wrote to its console since ``offset``."""
+    if console.exists():
+        with open(console, "rb") as fp:
+            fp.seek(offset)
+            text = fp.read()
+        if text:
+            sys.stdout.write(text.decode("utf-8", "replace").replace("\r", ""))
+            sys.stdout.flush()
+        return offset + len(text)
+    return offset
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--qemu", help="path to qemu-system-x86_64 (default: on PATH)")
+    parser.add_argument("--memory", type=int, default=3072, help="guest memory in MB (default 3072)")
+    parser.add_argument("--cpus", type=int, default=2, help="guest CPUs (default 2)")
+    parser.add_argument("--timeout", type=int, default=180, help="minutes before giving up (default 180)")
+    parser.add_argument("--keep", action="store_true", help="keep the guest's disk afterwards")
+    args = parser.parse_args(argv)
+    # The guest's console is UTF-8; a Windows console or log file may not be.
+    sys.stdout.reconfigure(errors="replace")
+
+    qemu = qemu_tool(args.qemu, "qemu-system-x86_64")
+    qemu_img = qemu_tool(args.qemu, "qemu-img")
+    cache = cache_dir()
+    cache.mkdir(parents=True, exist_ok=True)
+    image = base_image(cache)
+    shutil.rmtree(OUT, ignore_errors=True)
+    OUT.mkdir(parents=True)
+    archive, disk = cache / "source.tar.gz", cache / "build.qcow2"
+    console, errors = cache / "console.log", cache / "qemu-errors.log"
+    source_archive(archive)
+    port_holder: dict = {}
+    job = Job(port_holder, archive, OUT)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(job))
+    port_holder["port"] = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    process = None
+    try:
+        for accel in accelerators():
+            disk.unlink(missing_ok=True)
+            console.unlink(missing_ok=True)
+            subprocess.run([qemu_img, "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", image.as_posix(),
+                            disk.as_posix(), "20G"], check=True)
+            process = boot(qemu, accel, disk, port_holder["port"], args.memory, args.cpus, console, errors)
+            try:
+                process.wait(15)
+            except subprocess.TimeoutExpired:
+                print(f"guest booting with {accel}", flush=True)
+                break
+            print(f"QEMU couldn't start with {accel}: {errors.read_text(errors='replace').strip()}", flush=True)
+        else:
+            return 1
+        deadline, offset = time.monotonic() + args.timeout * 60, 0
+        while not job.finished.is_set() and process.poll() is None and time.monotonic() < deadline:
+            job.finished.wait(5)
+            offset = follow(console, offset)
+        if not job.finished.is_set():
+            why = "timed out" if process.poll() is None else f"QEMU stopped (exit code {process.returncode})"
+            print(f"the build didn't finish: {why}. Console log: {console}", flush=True)
+            return 1
+        try:
+            process.wait(180)
+        except subprocess.TimeoutExpired:
+            pass
+        print(f"guest build exit code {job.status}; results in {OUT}")
+        for path in sorted(OUT.iterdir()):
+            print(f"  {path.name}  {path.stat().st_size:,} bytes")
+        return job.status or 0
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait()
+        server.shutdown()
+        if not args.keep:
+            disk.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

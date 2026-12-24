@@ -1,0 +1,2 @@
+# Shell scripts run on Linux, so they keep Unix line endings in every checkout.
+*.sh text eol=lf

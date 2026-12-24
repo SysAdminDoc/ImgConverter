@@ -41,27 +41,42 @@ self-signed key and deletes the key right after, so the certificate that
 
 ## Linux packages
 
-`packaging/linux/build_linux.sh` runs on Debian or Ubuntu. It builds the
-one-file binary from the same spec and wraps it in
-`imgconverter_<version>_amd64.deb`, which adds a menu entry, an icon and
-"Open with" for the formats the app reads. With `--flatpak` it also makes
-`ImgConverter-<version>.flatpak` on the freedesktop 26.08 runtime. Then
-`smoke_linux.sh` converts a picture with the binary and with the installed
-`.deb`, and with `--flatpak` starts the Flatpak under Xvfb and saves a
-screenshot. Everything lands in `dist/linux`.
-
-From Windows, one command does all of that in a Debian 13 guest:
+`packaging/linux/build_in_vm.py` builds the Linux downloads in a throwaway
+Debian 12 guest under QEMU, so it runs on Windows, macOS or Linux without
+Docker, containers or WSL:
 
 ```bash
-python packaging/linux/vm/linux_vm.py --qemu <path to qemu-system-x86_64.exe>
+python packaging/linux/build_in_vm.py --qemu /path/to/qemu-system-x86_64
 ```
 
-It downloads Debian's cloud image once and checks it against Debian's
-`SHA512SUMS`. Then it boots an overlay disk under WHPX, copies the working
-tree in over ssh, runs both scripts and copies `dist/linux` back. The guest
-lives in `~/VMs/imgconverter-linux` and keeps its packages and venv between
-runs, so `--fresh` is there when you want a clean disk. It takes 1.5 GB of
-memory and 2 CPUs unless you pass `--mem` and `--smp`. On Linux it uses KVM.
+It needs git and QEMU. The first run downloads Debian's cloud image (about
+350 MB, checked against Debian's `SHA512SUMS`) into the user cache folder
+(`%LOCALAPPDATA%\imgconverter-vm` on Windows). The guest gets its job and
+sends the results back through a small web server on 127.0.0.1, which it
+reaches as 10.0.2.2, so it needs no SSH. QEMU uses WHPX, KVM or HVF when it
+can and falls back to slow emulation otherwise. The guest gets 3 GB of memory
+and 2 CPUs unless you pass `--memory` and `--cpus`, and its disk is deleted
+afterwards unless you pass `--keep`. Everything lands in `dist/linux/`:
+
+- `ImgConverter-Linux-x86_64`, the one-file binary. Python 3.12 comes from
+  uv, because Debian 12's own is 3.11 and imagecodecs and NumPy need 3.12.
+- `imgconverter_<version>_amd64.deb`, which installs it as
+  `/usr/bin/imgconverter` with a menu entry, icons and "Open with" for every
+  type the app reads (`desktop_entry.py` writes that list from
+  `FORMAT_FAMILIES`).
+- `ImgConverter-<version>-x86_64.flatpak`, the same binary on the freedesktop
+  26.08 runtime, built from `io.github.SysAdminDoc.ImgConverter.yml`. Flathub
+  wants the Python packages and their C libraries built from source, so this
+  manifest is for local builds only.
+- `bundle-check.txt`, `linux-window.png`, `flatpak-window.png` and `build.log`.
+
+`build.sh` is what runs in the guest. `check_bundle.py` unpacks the binary's
+libraries and runs `ldd` on each with only the .deb's dependencies installed,
+so a missing system library stops the build. It also finds the newest glibc
+any of them needs, which becomes the .deb's `libc6` floor: 2.36 today, set by
+the `libstdc++` and `libexpat` that come from Debian 12. The guest converts a
+test picture with the binary, the installed .deb and the Flatpak, and opens
+the window of each under Xvfb for the screenshots. Nothing is published.
 
 ## Unsigned release trust artifacts
 

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.SysAdminDoc.ImgConverter</id>
+  <name>ImgConverter</name>
+  <summary>Convert batches of images between formats, keeping their metadata</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.sysadmindoc">
+    <name>SysAdminDoc</name>
+  </developer>
+  <description>
+    <p>
+      ImgConverter scans folders and converts JPEG, PNG, HEIC, AVIF, WebP, JPEG XL, camera RAW,
+      TIFF, SVG, PDF and more to JPEG, PNG, WebP, AVIF, TIFF, JPEG XL or HTJ2K.
+    </p>
+    <p>
+      EXIF, XMP, color profiles and HDR gain maps are kept wherever the output format can hold
+      them. It works offline and never uploads anything.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.SysAdminDoc.ImgConverter.desktop</launchable>
+  <url type="homepage">https://github.com/SysAdminDoc/ImgConverter</url>
+  <url type="bugtracker">https://github.com/SysAdminDoc/ImgConverter/issues</url>
+  <categories>
+    <category>Graphics</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+</component>

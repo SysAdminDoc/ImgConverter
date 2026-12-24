@@ -1,5 +1,8 @@
-# Wraps the one-file Linux build in a Flatpak. Run build_linux.sh --flatpak,
-# which builds dist/linux/ImgConverter first and then this manifest.
+# Flatpak around the one-file Linux binary that build.sh makes. For local
+# builds: Flathub wants the Python packages and their C libraries built from
+# source instead.
+#
+#   flatpak-builder --repo=repo --force-clean build packaging/linux/io.github.SysAdminDoc.ImgConverter.yml
 app-id: io.github.SysAdminDoc.ImgConverter
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
@@ -7,25 +10,30 @@ sdk: org.freedesktop.Sdk
 command: imgconverter
 finish-args:
   - --share=ipc
-  - --socket=wayland
-  - --socket=fallback-x11
+  - --socket=x11
   - --device=dri
-  # Pictures come from and go back to folders the user picks, anywhere in home.
+  # Converts pictures where they are and writes next to them.
   - --filesystem=home
+  - --filesystem=/media
+  - --filesystem=/run/media
 modules:
   - name: imgconverter
     buildsystem: simple
     build-commands:
-      - install -Dm755 ImgConverter /app/bin/imgconverter
-      - install -Dm644 io.github.SysAdminDoc.ImgConverter.desktop /app/share/applications/io.github.SysAdminDoc.ImgConverter.desktop
-      - install -Dm644 icon-256.png /app/share/icons/hicolor/256x256/apps/io.github.SysAdminDoc.ImgConverter.png
-      - install -Dm644 THIRD_PARTY_NOTICES.txt /app/share/doc/imgconverter/THIRD_PARTY_NOTICES.txt
+      - install -Dm755 ImgConverter-Linux-x86_64 /app/bin/imgconverter
+      - install -Dm644 imgconverter.desktop /app/share/applications/${FLATPAK_ID}.desktop
+      - desktop-file-edit --set-icon=${FLATPAK_ID} /app/share/applications/${FLATPAK_ID}.desktop
+      - install -Dm644 icon-256.png /app/share/icons/hicolor/256x256/apps/${FLATPAK_ID}.png
+      - install -Dm644 icon-512.png /app/share/icons/hicolor/512x512/apps/${FLATPAK_ID}.png
+      - install -Dm644 ${FLATPAK_ID}.metainfo.xml /app/share/metainfo/${FLATPAK_ID}.metainfo.xml
     sources:
       - type: file
-        path: ../../dist/linux/ImgConverter
+        path: ../../dist/linux/ImgConverter-Linux-x86_64
+      - type: file
+        path: ../../dist/linux/imgconverter.desktop
       - type: file
         path: ../../dist/linux/icon-256.png
       - type: file
-        path: ../../THIRD_PARTY_NOTICES.txt
+        path: ../../dist/linux/icon-512.png
       - type: file
-        path: io.github.SysAdminDoc.ImgConverter.desktop
+        path: io.github.SysAdminDoc.ImgConverter.metainfo.xml
