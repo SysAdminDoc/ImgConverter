@@ -72,7 +72,7 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | `c2pa-python` | Native C2PA manifest verification before falling back to `c2patool` | `pip install c2pa-python` |
 | `ssimulacra2` | SSIMULACRA2 perceptual quality metric for `--target-ssimulacra2` | `pip install ssimulacra2` |
 | `ImageHash` | Find similar images, `--dedup-warn` and `--dedup-skip` | `pip install ImageHash` |
-| `imagecodecs` | Jpegli JPEG encoder for `--jpegli`, and HTJ2K output | `pip install imagecodecs` |
+| `imagecodecs` | Jpegli JPEG encoder for `--jpegli`, and HTJ2K output. Needs Python 3.12 or newer | `pip install imagecodecs` |
 | `resvg-py` | SVG input, transparency kept | `pip install resvg-py` |
 | `pypdfium2` | PDF input, one picture per page | `pip install pypdfium2` |
 | `OpenImageIO` | OpenEXR and DPX/Cineon input | `pip install OpenImageIO` |

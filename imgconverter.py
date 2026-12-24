@@ -99,6 +99,9 @@ DEP_FLOORS = {
     "gimpformats":  ("gimpformats",        "2025"),       # optional
 }
 REQUIRED_DEPS = ("PIL", "pillow_heif", "PyQt6")
+# Optional packages whose current releases need a newer Python than the app
+# does. --install-deps skips them there, and pyproject.toml marks them the same.
+DEP_MIN_PYTHON = {"imagecodecs": (3, 12)}
 OPTIONAL_DEPS = ("rawpy", "pillow_jxl", "c2pa", "watchdog", "imagecodecs", "resvg_py", "pypdfium2",
                  "OpenImageIO", "gimpformats")
 
@@ -135,8 +138,9 @@ def _is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"))
 
 
-def _install_deps(include_optional: bool = False) -> int:
+def _install_deps(include_optional: bool = False, python: tuple[int, int] | None = None) -> int:
     """Install required (and optionally optional) deps via pip. Returns exit code."""
+    python = python or tuple(sys.version_info[:2])
     if _is_frozen():
         print(
             "[install-deps] Refusing to run pip from a packaged executable.\n"
@@ -150,6 +154,11 @@ def _install_deps(include_optional: bool = False) -> int:
     for module in targets:
         pkg, floor = DEP_FLOORS[module]
         spec = f"{pkg}>={floor}"
+        needs = DEP_MIN_PYTHON.get(module)
+        if needs and python < needs:
+            print(f"[install-deps] {spec} skipped: it needs Python {needs[0]}.{needs[1]} or newer, "
+                  f"and this is {python[0]}.{python[1]}", flush=True)
+            continue
         print(f"[install-deps] {spec} …", flush=True)
         ok = False
         for cmd_extra in ([], ["--user"]):

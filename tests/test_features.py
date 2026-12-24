@@ -815,6 +815,19 @@ class TestDependencyFloors:
             assert f"- {package.lower()} >={floor}\n" in conda
         assert conda.count(f"- python {project['requires-python']}\n") == 2
 
+    def test_extras_mark_packages_that_need_a_newer_python(self):
+        import imgconverter
+
+        root = Path(__file__).resolve().parents[1]
+        extras = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+        singles = [requirement for name, listed in extras.items() if name not in ("all", "dev")
+                   for requirement in listed]
+        assert sorted(extras["all"]) == sorted(singles)
+        for module, (major, minor) in imgconverter.DEP_MIN_PYTHON.items():
+            package = imgconverter.DEP_FLOORS[module][0]
+            listed = [requirement for requirement in singles if requirement.startswith(f"{package}>=")]
+            assert listed == [f"{package}>={imgconverter.DEP_FLOORS[module][1]}; python_version >= '{major}.{minor}'"]
+
 
 class TestPyInstallerGuards:
 
@@ -869,6 +882,19 @@ class TestPyInstallerGuards:
 
         assert code == imgconverter.EXIT_INPUT_ERROR
         assert "packaged executable" in capsys.readouterr().err
+
+    def test_install_deps_skips_what_this_python_cant_install(self, monkeypatch, capsys):
+        import imgconverter
+
+        asked = []
+        monkeypatch.setattr(imgconverter.subprocess, "check_call", lambda command, **_kw: asked.append(command[5]))
+
+        assert imgconverter._install_deps(include_optional=True, python=(3, 11)) == 0
+        assert not [spec for spec in asked if spec.startswith("imagecodecs")]
+        assert "imagecodecs>=2026.11.11 skipped: it needs Python 3.12 or newer, and this is 3.11" in capsys.readouterr().out
+        asked.clear()
+        assert imgconverter._install_deps(include_optional=True, python=(3, 12)) == 0
+        assert "imagecodecs>=2026.11.11" in asked
 
 
 class TestBrandingAssets:
