@@ -1165,7 +1165,7 @@ def _load_plugin_trust() -> dict[str, dict]:
         PLUGIN_TRUST_SCHEMA,
         schema_keys=("schema_version", "schema"),
     )
-    if status in {"missing", "unsupported", "corrupt"}:
+    if status in {"missing", "unsupported", "corrupt", "unreadable"}:
         return {}
     if not isinstance(data, dict):
         return {}
@@ -1188,6 +1188,9 @@ def _load_plugin_trust() -> dict[str, dict]:
 
 def _write_plugin_trust(records: dict[str, dict]) -> None:
     path = _plugin_trust_path()
+    newer = _newer_state_on_disk(path, PLUGIN_TRUST_SCHEMA, ("schema_version", "schema"))
+    if newer is not None:
+        raise OSError(f"plugin trust was saved by a newer version (format {newer}); left unchanged")
     payload = {
         "schema_version": PLUGIN_TRUST_SCHEMA,
         "plugins": dict(sorted(records.items())),
@@ -9154,15 +9157,22 @@ def _read_persisted_json(
     """Read a versioned JSON state document with safe upgrade outcomes.
 
     The status is one of ``missing``, ``legacy``, ``current``, ``unsupported``,
-    or ``corrupt``.  Unsupported documents remain at their original path;
-    corrupt documents are moved to a timestamped quarantine file.
+    ``unreadable`` or ``corrupt``.  Unsupported and unreadable documents remain
+    at their original path; only a document that doesn't parse is moved to a
+    timestamped quarantine file.
     """
     path = Path(path)
     if not path.is_file():
         return None, "missing", None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        # Often a virus scanner or a sync tool holding the file for a moment.
+        _diag_log(f"{kind} couldn't be read ({exc.strerror or exc}); left as it is", level="WARNING")
+        return None, "unreadable", None
+    try:
+        data = json.loads(text)
+    except ValueError:
         _quarantine_persisted_state(path, kind)
         return None, "corrupt", None
 
@@ -9201,6 +9211,23 @@ def _read_persisted_json(
     canonical_key = schema_keys[0] if schema_keys else None
     status = "current" if schema == current_schema and schema_key == canonical_key else "legacy"
     return data, status, schema
+
+
+def _newer_state_on_disk(
+    path: Path, current_schema: int, schema_keys: tuple[str, ...] = ("schema_version",),
+) -> int | None:
+    """The schema of a state file a newer version wrote, which this one must not overwrite."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in schema_keys:
+        value = data.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > current_schema:
+            return value
+    return None
 
 
 def _empty_memory_sample() -> dict[str, object]:
@@ -9351,7 +9378,7 @@ def _read_batch_history_unlocked() -> tuple[list[dict], str]:
         BATCH_HISTORY_SCHEMA,
         allow_legacy_list=True,
     )
-    if status in {"missing", "unsupported", "corrupt"}:
+    if status in {"missing", "unsupported", "corrupt", "unreadable"}:
         return [], status
     if isinstance(data, dict):
         records = data.get("records", [])
@@ -9400,6 +9427,8 @@ def _append_batch_history(record: dict) -> tuple[bool, str | None]:
             records, status = _read_batch_history_unlocked()
             if status == "unsupported":
                 return False, "batch history schema is newer than supported"
+            if status == "unreadable":
+                return False, "batch history couldn't be read, so it was left as it is"
             if status == "corrupt" and BATCH_HISTORY_PATH.is_file():
                 backup = _quarantine_persisted_state(BATCH_HISTORY_PATH, "batch history")
                 if BATCH_HISTORY_PATH.exists():
@@ -9420,8 +9449,8 @@ def _update_batch_history_artifact(record_id: str | None, artifact: str, path: s
     try:
         with _batch_history_lock():
             records, status = _read_batch_history_unlocked()
-            if status in {"unsupported", "corrupt"}:
-                _diag_log("batch history artifact update skipped for corrupt history", level="WARNING")
+            if status in {"unsupported", "corrupt", "unreadable"}:
+                _diag_log(f"batch history artifact update skipped: history is {status}", level="WARNING")
                 return False
             for record in reversed(records):
                 if record.get("id") == record_id:
@@ -9992,7 +10021,7 @@ def list_presets() -> dict[str, dict]:
                 "preset",
                 PRESET_SCHEMA_VERSION,
             )
-            if status in {"missing", "unsupported", "corrupt"} or not isinstance(data, dict):
+            if status in {"missing", "unsupported", "corrupt", "unreadable"} or not isinstance(data, dict):
                 continue
             display = data.get("name") or path.stem
             payload = {k: v for k, v in data.items() if k != "name"}
@@ -10815,7 +10844,15 @@ def _load_watch_profiles() -> list[dict]:
         WATCH_PROFILES_SCHEMA,
         allow_legacy_list=True,
     )
-    if status in {"missing", "unsupported", "corrupt"}:
+    if status == "unsupported":
+        # Shown read-only; _save_watch_profiles leaves the file alone.
+        try:
+            data = json.loads(WATCH_PROFILES_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        profiles = data.get("profiles") if isinstance(data, dict) else None
+        return _loadable_watch_profiles(profiles) if isinstance(profiles, list) else []
+    if status in {"missing", "corrupt", "unreadable"}:
         return []
     profiles = data.get("profiles", []) if isinstance(data, dict) else data
     if not isinstance(profiles, list):
@@ -10837,7 +10874,12 @@ def _load_watch_profiles() -> list[dict]:
     return cleaned
 
 
-def _save_watch_profiles(profiles: list[dict]):
+def _save_watch_profiles(profiles: list[dict]) -> bool:
+    newer = _newer_state_on_disk(WATCH_PROFILES_FILE, WATCH_PROFILES_SCHEMA)
+    if newer is not None:
+        _diag_log(f"watch profiles were saved by a newer version (format {newer}); left unchanged",
+                  level="WARNING")
+        return False
     try:
         _write_text_atomic(
             WATCH_PROFILES_FILE,
@@ -10852,6 +10894,8 @@ def _save_watch_profiles(profiles: list[dict]):
         )
     except OSError as e:
         _diag_log(f"watch profile save failed: {e}", level="WARNING")
+        return False
+    return True
 
 
 def _loadable_watch_profiles(profiles: list[dict]) -> list[dict]:
@@ -10887,6 +10931,7 @@ class WatchFolderDialog(QDialog):
         self.setWindowTitle(self.tr("Watch Folder Profiles"))
         _restore_dialog_geometry(self, 860, 460)
         self._profiles: list[dict] = _load_watch_profiles()
+        self._read_only = _newer_state_on_disk(WATCH_PROFILES_FILE, WATCH_PROFILES_SCHEMA) is not None
         self._run_now_worker: _RunNowWorker | None = None
         self._run_active = False
         self._run_now_cancelled = False
@@ -11007,6 +11052,12 @@ class WatchFolderDialog(QDialog):
                 else "{} on-demand profiles; select one and click Run Now."
             ).format(total)
             tone = "success"
+        if self._read_only:
+            text = self.tr(
+                "These profiles were saved by a newer version of ImgConverter. "
+                "They're read-only here, so changes aren't saved."
+            )
+            tone = "warning"
         _set_dialog_status(self.status_label, text, tone)
         self.empty_label.setVisible(total == 0)
         self.table.setVisible(total > 0)
@@ -11021,8 +11072,8 @@ class WatchFolderDialog(QDialog):
     def _update_actions(self):
         _row, profile = self._selected_profile()
         has_selection = profile is not None and not self._run_active
-        self.add_btn.setEnabled(not self._run_active)
-        self.remove_btn.setEnabled(has_selection)
+        self.add_btn.setEnabled(not self._run_active and not self._read_only)
+        self.remove_btn.setEnabled(has_selection and not self._read_only)
         self.run_now_btn.setEnabled(has_selection)
 
     def _add_profile(self):
@@ -18138,7 +18189,7 @@ def _load_batch_journal(path: Path, *, start_only: bool = False) -> dict | None:
     path = Path(path)
     if path.suffix != ".jsonl":
         data, status, _schema = _read_persisted_json(path, "batch journal", 1)
-        if status in {"missing", "unsupported", "corrupt"}:
+        if status in {"missing", "unsupported", "corrupt", "unreadable"}:
             return None
         if not isinstance(data, dict) or not isinstance(data.get("files", {}), dict):
             _quarantine_persisted_state(path, "batch journal")
@@ -18644,6 +18695,10 @@ def _save_queue_state(input_dir: Path, output_dir: Path, args, pending: list[Pat
             "done": sorted(done),
             "failed": sorted(failed),
         }
+        if (newer := _newer_state_on_disk(QUEUE_STATE_PATH, QUEUE_SCHEMA)) is not None:
+            _diag_log(f"queue was saved by a newer version (format {newer}); left unchanged",
+                      level="WARNING")
+            return
         _write_text_atomic(QUEUE_STATE_PATH, json.dumps(state, indent=2) + "\n")
     except Exception as e:
         _diag_log(f"queue save failed: {e}", level="WARNING")
@@ -18655,7 +18710,7 @@ def _load_queue_state() -> dict | None:
         "queue",
         QUEUE_SCHEMA,
     )
-    if status in {"missing", "unsupported", "corrupt"} or not isinstance(data, dict):
+    if status in {"missing", "unsupported", "corrupt", "unreadable"} or not isinstance(data, dict):
         return None
     state = dict(data)
     changed = False

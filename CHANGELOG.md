@@ -102,6 +102,8 @@ All notable changes to ImgConverter will be documented in this file.
 - Two crashes at the same moment no longer overwrite each other's crash log.
 - Camera RAW files come out brighter, with the right mid-tones. They were developed with the video (BT.709) curve and then treated as sRGB, which made every RAW conversion darker than it should be.
 - Checkboxes that are off now have a visible outline. Before, an option that was off looked like plain text, the one that replaces originals included. Checked boxes are filled blue with a check mark, and disabled ones are dimmer but still visible.
+- History, presets, watch profiles and the resume queue are no longer marked as damaged when another program holds the file for a moment. Only a file that really can't be parsed is set aside.
+- An older version no longer overwrites watch profiles, plugin trust or the resume queue saved by a newer one. Watch profiles from a newer version are shown read-only with a note saying so.
 - Starting a batch with JPEG XL files no longer decodes each of them once just to count frames, which made the start slow on big files.
 - A photo saved with the wrong extension converts again, for example a WebP that a browser saved as `.jpg`. It's opened with the decoder for what it really is, and the log says "photo.jpg is a WebP file". Content the app has no decoder for, such as a PDF or a video, is still refused.
 

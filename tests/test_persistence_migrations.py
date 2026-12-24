@@ -165,6 +165,41 @@ def test_newer_json_state_is_preserved_and_not_resumed(
     assert kind in imgconverter.USER_LOG_PATH.read_text(encoding="utf-8").lower()
 
 
+def test_a_read_error_keeps_the_file_and_newer_watch_profiles_stay_read_only(
+    isolated_state, monkeypatch,
+):
+    import pathlib
+    import imgconverter
+
+    history = isolated_state / "batch-history.json"
+    history.write_text(json.dumps({"schema_version": 1, "records": [{"id": "a"}]}), encoding="utf-8")
+    monkeypatch.setattr(imgconverter, "BATCH_HISTORY_PATH", history)
+    before = history.read_bytes()
+    real_read = pathlib.Path.read_text
+
+    def locked(self, *args, **kwargs):
+        if self == history:
+            raise PermissionError(13, "The process cannot access the file")
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", locked)
+    assert imgconverter._read_persisted_json(history, "batch history", 1)[1] == "unreadable"
+    assert imgconverter._append_batch_history({"id": "b"})[0] is False
+    monkeypatch.setattr(pathlib.Path, "read_text", real_read)
+    assert history.read_bytes() == before
+    assert not _is_quarantine(history)
+
+    profiles = isolated_state / "watch-profiles.json"
+    newer = {"schema_version": 99, "profiles": [{"source": "C:/in", "output": "C:/out"}], "extra": 1}
+    profiles.write_text(json.dumps(newer), encoding="utf-8")
+    monkeypatch.setattr(imgconverter, "WATCH_PROFILES_FILE", profiles)
+    before = profiles.read_bytes()
+    loaded = imgconverter._load_watch_profiles()
+    assert [p["source"] for p in loaded] == ["C:/in"]
+    assert imgconverter._save_watch_profiles(loaded) is False
+    assert profiles.read_bytes() == before
+
+
 def test_newer_plugin_trust_and_preset_are_preserved(isolated_state, monkeypatch):
     import imgconverter
 
