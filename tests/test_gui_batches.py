@@ -159,6 +159,36 @@ def test_a_second_drop_keeps_the_first_thumbnail_thread_until_it_ends(
     assert first.wait(5000)
 
 
+def test_a_long_review_list_fills_in_chunks_and_loads_only_visible_thumbnails(
+    window, qtbot, tmp_path, monkeypatch,
+):
+    asked = []
+    monkeypatch.setattr(
+        imgconverter._ThumbnailLoader, "want", lambda self, files: asked.append(list(files)),
+    )
+    source = tmp_path / "in"
+    source.mkdir()
+    files = []
+    for number in range(1000):
+        path = source / f"{number:04d}.png"
+        path.write_bytes(b"x" * ((number * 7919) % 5000))
+        files.append(path)
+    window.show()
+    window._review_toggle.setChecked(True)
+    window._populate_review_table(files)
+    table = window._review_table
+
+    assert table.item(0, 1) is not None
+    assert table.item(999, 1) is None  # the rest waits for the event loop
+    qtbot.waitUntil(lambda: table.isSortingEnabled() and bool(asked), timeout=10000)
+    assert 0 < len(asked[-1]) <= 20
+
+    table.sortItems(3)
+    sizes = [table.item(row, 3).data(Qt.ItemDataRole.UserRole) for row in range(table.rowCount())]
+    assert sizes == sorted(sizes)
+    assert table.item(0, 3).text() == "0.0 B" and table.item(999, 3).text().endswith("KB")
+
+
 def test_finding_similar_images_ends_its_thread_before_deleting_it(
     window, qtbot, tmp_path, monkeypatch,
 ):

@@ -8224,22 +8224,46 @@ def convert_file(
 
 
 class _ThumbnailLoader(QThread):
+    """Make small previews off the GUI thread.
+
+    The window asks only for the rows on screen (``want``), so a long list
+    never decodes thousands of images nobody looks at.
+    """
     thumbnail_ready = pyqtSignal(str, object)  # source path, QImage
 
-    def __init__(self, files: list[Path], size: int = 48):
+    def __init__(self, files=(), size: int = 48, *, wait_for_more: bool = False):
         super().__init__()
         self._files = list(files)
         self._size = size
         self._stop = False
+        self._wait_for_more = wait_for_more
+        self._wake = threading.Condition()
+        self._done: set[str] = set()
 
     def stop(self):
-        self._stop = True
+        with self._wake:
+            self._stop = True
+            self._wake.notify_all()
+
+    def want(self, files):
+        """Load these next; rows asked for earlier and scrolled away are dropped."""
+        with self._wake:
+            self._files = [f for f in files if str(f) not in self._done]
+            self._wake.notify_all()
+
+    def _next_file(self):
+        with self._wake:
+            while not self._files and self._wait_for_more and not self._stop:
+                self._wake.wait()
+            if self._stop or not self._files:
+                return None
+            path = self._files.pop(0)
+            self._done.add(str(path))
+            return path
 
     def run(self):
         sz = self._size
-        for idx, path in enumerate(self._files):
-            if self._stop:
-                return
+        while (path := self._next_file()) is not None:
             try:
                 with _open_picture(path) as img:
                     _enforce_decode_resource_policy(
@@ -8263,6 +8287,20 @@ class _ThumbnailLoader(QThread):
                     self.thumbnail_ready.emit(str(path), qimg)
             except Exception:
                 pass
+
+
+class _SortKeyItem(QTableWidgetItem):
+    """A table cell that sorts by the number it holds, not by its text."""
+
+    def __lt__(self, other):
+        mine = self.data(Qt.ItemDataRole.UserRole)
+        theirs = other.data(Qt.ItemDataRole.UserRole)
+        if isinstance(mine, (int, float)) and isinstance(theirs, (int, float)):
+            return mine < theirs
+        return super().__lt__(other)
+
+
+REVIEW_FILL_CHUNK = 400  # rows added per pass of the event loop
 
 
 class _RunNowWorker(QThread):
@@ -15123,6 +15161,20 @@ class MainWindow(QMainWindow):
             self._review_table.horizontalHeader().setSectionResizeMode(
                 c, QHeaderView.ResizeMode.ResizeToContents)
         self._review_table.setIconSize(QSize(48, 48))
+        self._review_table.verticalHeader().setDefaultSectionSize(52)
+        # Size columns from the rows on screen; measuring 10,000 rows stalls.
+        self._review_table.horizontalHeader().setResizeContentsPrecision(0)
+        self._thumb_items: dict[str, QTableWidgetItem] = {}
+        self._review_fill = None
+        self._review_fill_gen = 0
+        self._thumb_timer = QTimer(self)
+        self._thumb_timer.setSingleShot(True)
+        self._thumb_timer.setInterval(60)
+        self._thumb_timer.timeout.connect(self._request_visible_thumbnails)
+        self._review_table.verticalScrollBar().valueChanged.connect(lambda *_: self._thumb_timer.start())
+        self._review_table.horizontalHeader().sortIndicatorChanged.connect(lambda *_: self._thumb_timer.start())
+        self._review_viewport = self._review_table.viewport()
+        self._review_viewport.installEventFilter(self)
         self._review_table.setDragEnabled(True)
         self._review_table.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self._review_table.startDrag = self._review_table_start_drag
@@ -15464,6 +15516,8 @@ class MainWindow(QMainWindow):
             event.type() == event.Type.LayoutRequest and watched is getattr(self, "_convert_body", None)
         ):
             self._sync_recipe_orientation()
+        elif event.type() in (event.Type.Resize, event.Type.Show) and watched is getattr(self, "_review_viewport", None):
+            self._thumb_timer.start()
         return super().eventFilter(watched, event)
 
     def _sync_recipe_orientation(self):
@@ -15556,15 +15610,36 @@ class MainWindow(QMainWindow):
         )
 
     def _populate_review_table(self, files: list[Path]):
-        self._stop_thumbnails()
+        self._clear_review_table()
+        files = list(files)
+        self._review_table.setRowCount(len(files))
+        self._thumb_loader = _ThumbnailLoader(wait_for_more=True)
+        self._thumb_loader.thumbnail_ready.connect(self._on_thumbnail_ready)
+        self._thumb_loader.start()
+        self._review_fill = files
+        self._fill_review_rows(self._review_fill_gen, 0)
+        self._review_toggle.setVisible(True)
+        self._review_toggle.setText(self.tr(
+            "Hide scan review table ({} files)"
+            if self._review_toggle.isChecked()
+            else "Show scan review table ({} files)"
+        ).format(len(files)))
+
+    def _review_output_label(self) -> tuple[str, str]:
         fmt = self._fmt_values[self.fmt_combo.currentIndex()] if hasattr(self, "_fmt_values") else "auto"
         ext_map = {"jpeg": "JPEG", "png": "PNG", "webp": "WebP",
                    "avif": "AVIF", "tiff": "TIFF", "jxl": "JXL", "auto": "Auto"}
-        out_label = ext_map.get(fmt, fmt.upper())
+        return fmt, ext_map.get(fmt, fmt.upper())
 
-        self._review_table.setSortingEnabled(False)
-        self._review_table.setRowCount(len(files))
-        for i, f in enumerate(files):
+    def _fill_review_rows(self, generation: int, start: int):
+        """Add the next chunk of rows, so a long list never stalls the window."""
+        if generation != self._review_fill_gen or self._review_fill is None:
+            return
+        files = self._review_fill
+        fmt, out_label = self._review_output_label()
+        end = min(start + REVIEW_FILL_CHUNK, len(files))
+        for i in range(start, end):
+            f = files[i]
             warnings = []
             suffix = f.suffix.lower()
             try:
@@ -15591,7 +15666,7 @@ class MainWindow(QMainWindow):
             thumb_item = QTableWidgetItem()
             thumb_item.setData(Qt.ItemDataRole.UserRole, str(f))
             self._review_table.setItem(i, 0, thumb_item)
-            self._review_table.setRowHeight(i, 52)
+            self._thumb_items[str(f)] = thumb_item
 
             name_item = QTableWidgetItem(f.name)
             name_item.setToolTip(str(f))
@@ -15600,7 +15675,7 @@ class MainWindow(QMainWindow):
             fmt_item = QTableWidgetItem(family)
             self._review_table.setItem(i, 2, fmt_item)
 
-            size_item = QTableWidgetItem(_fmt_size(size))
+            size_item = _SortKeyItem(_fmt_size(size))
             size_item.setData(Qt.ItemDataRole.UserRole, size)
             self._review_table.setItem(i, 3, size_item)
 
@@ -15608,7 +15683,7 @@ class MainWindow(QMainWindow):
             self._review_table.setItem(i, 4, out_item)
 
             est_size = _estimate_output_size(size, fmt)
-            est_item = QTableWidgetItem(_fmt_size(est_size))
+            est_item = _SortKeyItem(_fmt_size(est_size))
             est_item.setData(Qt.ItemDataRole.UserRole, est_size)
             self._review_table.setItem(i, 5, est_item)
 
@@ -15618,16 +15693,40 @@ class MainWindow(QMainWindow):
                 warn_item.setForeground(QColor(CAT["yellow"]))
             self._review_table.setItem(i, 6, warn_item)
 
+        if start == 0:
+            self._thumb_timer.start()
+        if end < len(files):
+            QTimer.singleShot(0, functools.partial(self._fill_review_rows, generation, end))
+            return
+        self._review_fill = None
         self._review_table.setSortingEnabled(True)
-        self._thumb_loader = _ThumbnailLoader(files)
-        self._thumb_loader.thumbnail_ready.connect(self._on_thumbnail_ready)
-        self._thumb_loader.start()
-        self._review_toggle.setVisible(True)
-        self._review_toggle.setText(self.tr(
-            "Hide scan review table ({} files)"
-            if self._review_toggle.isChecked()
-            else "Show scan review table ({} files)"
-        ).format(len(files)))
+        self._thumb_timer.start()
+
+    def _clear_review_table(self):
+        self._stop_thumbnails()
+        self._review_fill_gen += 1
+        self._review_fill = None
+        self._thumb_items = {}
+        self._review_table.setSortingEnabled(False)
+        self._review_table.setRowCount(0)
+
+    def _request_visible_thumbnails(self):
+        table = self._review_table
+        loader = self._thumb_loader
+        if loader is None or not table.isVisible() or table.rowCount() == 0:
+            return
+        first = table.rowAt(0)
+        if first < 0:
+            return
+        last = table.rowAt(table.viewport().height() - 1)
+        if last < 0:
+            last = table.rowCount() - 1
+        wanted = []
+        for row in range(first, min(last + 6, table.rowCount())):
+            item = table.item(row, 0)
+            if item is not None and item.icon().isNull():
+                wanted.append(Path(item.data(Qt.ItemDataRole.UserRole)))
+        loader.want(wanted)
 
     def _stop_thumbnails(self):
         """Stop loading thumbnails without waiting for a large image to finish.
@@ -15636,9 +15735,11 @@ class MainWindow(QMainWindow):
         kept until it's done.
         """
         self._old_loaders = [loader for loader in self._old_loaders if loader.isRunning()]
-        if self._thumb_loader is not None and self._thumb_loader.isRunning():
-            self._thumb_loader.stop()
-            self._old_loaders.append(self._thumb_loader)
+        loader, self._thumb_loader = self._thumb_loader, None
+        if loader is not None:
+            loader.stop()
+            if loader.isRunning():
+                self._old_loaders.append(loader)
 
     def _review_table_start_drag(self, supported_actions):
         from PyQt6.QtGui import QDrag
@@ -15662,12 +15763,9 @@ class MainWindow(QMainWindow):
     def _on_thumbnail_ready(self, path_str: str, qimage):
         if not path_str or qimage is None or qimage.isNull():
             return
-        pixmap = QPixmap.fromImage(qimage)
-        for row in range(self._review_table.rowCount()):
-            item = self._review_table.item(row, 0)
-            if item and item.data(Qt.ItemDataRole.UserRole) == path_str:
-                item.setIcon(QIcon(pixmap))
-                break
+        item = self._thumb_items.get(path_str)
+        if item is not None:
+            item.setIcon(QIcon(QPixmap.fromImage(qimage)))
 
     def _set_workflow_state(self, state: str, message: str | None = None, tone: str | None = None):
         next_tone = tone or WORKFLOW_TONE_BY_STATE.get(state.casefold(), "ready")
@@ -15813,7 +15911,7 @@ class MainWindow(QMainWindow):
         self.dedup_btn.setEnabled(False)
         if hasattr(self, "_dedup_action"):
             self._dedup_action.setEnabled(False)
-        self._review_table.setRowCount(0)
+        self._clear_review_table()
         self._review_table.setVisible(False)
         self._review_toggle.setVisible(False)
         self.stats_frame.setVisible(False)
@@ -16322,10 +16420,7 @@ class MainWindow(QMainWindow):
     def _refresh_review_table_format(self):
         if not hasattr(self, "_review_table") or self._review_table.rowCount() == 0:
             return
-        fmt = self._fmt_values[self.fmt_combo.currentIndex()] if hasattr(self, "_fmt_values") else "auto"
-        ext_map = {"jpeg": "JPEG", "png": "PNG", "webp": "WebP",
-                   "avif": "AVIF", "tiff": "TIFF", "jxl": "JXL", "auto": "Auto"}
-        out_label = ext_map.get(fmt, fmt.upper())
+        fmt, out_label = self._review_output_label()
         for row in range(self._review_table.rowCount()):
             out_item = self._review_table.item(row, 4)
             if out_item:
@@ -16523,8 +16618,7 @@ class MainWindow(QMainWindow):
         self._update_title()
         self.scan_btn.setEnabled(False)
         self.convert_btn.setEnabled(False)
-        self._stop_thumbnails()
-        self._review_table.setRowCount(0)
+        self._clear_review_table()
         self._review_toggle.setVisible(False)
         self._set_workflow_state(self.tr("Scanning"), self.tr("Scanning source folder..."))
         self.summary_empty.setVisible(False)
