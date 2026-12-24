@@ -4569,6 +4569,22 @@ class TestPresetImport:
         assert "imported" in msg.lower()
         assert (target_dir / "test-preset.json").exists()
 
+    def test_import_stays_in_the_preset_folder_and_leaves_in_place_off(self, tmp_workdir, monkeypatch):
+        import imgconverter
+        target_dir = tmp_workdir / "a" / "b" / "presets"
+        monkeypatch.setattr(imgconverter, "USER_PRESET_DIR", target_dir)
+        bundle = tmp_workdir / "shared.json"
+        bundle.write_text(json.dumps({
+            "imgconverter_preset_bundle": True,
+            "name": "..\\..\\escaped",
+            "preset": {"format": "webp", "in_place": True},
+        }), encoding="utf-8")
+        ok, msg = import_preset_bundle(bundle)
+        assert ok and "in-place mode" in msg
+        [written] = [path for path in tmp_workdir.rglob("*.json") if path != bundle]
+        assert written.parent == target_dir
+        assert "in_place" not in json.loads(written.read_text(encoding="utf-8"))
+
 
 # ── CLI --proof Mode ────────────────────────────────────────────────────────
 

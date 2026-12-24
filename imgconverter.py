@@ -9650,11 +9650,19 @@ def import_preset_bundle(path: Path) -> tuple[bool, str]:
     preset = normalize_preset(preset)
     preset["name"] = str(name)
     preset["schema_version"] = PRESET_SCHEMA_VERSION
-    slug = name.lower().replace(" ", "-").replace("/", "-")
-    target = USER_PRESET_DIR / f"{slug}.json"
-    USER_PRESET_DIR.mkdir(parents=True, exist_ok=True)
+    # A shared preset doesn't get to replace someone's originals by itself.
+    note = ""
+    if preset.pop("in_place", False):
+        note = ". It was made for in-place mode, which stays off until you turn it on"
+    # Only letters, digits, dots and dashes, so the file can't land anywhere else.
+    slug = re.sub(r"[^a-z0-9._-]+", "-", str(name).lower()).strip("-.") or "preset"
+    folder = USER_PRESET_DIR.resolve()
+    target = folder / f"{slug}.json"
+    if target.resolve().parent != folder:
+        return False, f"the preset name {str(name)!r} can't be used as a file name"
+    folder.mkdir(parents=True, exist_ok=True)
     _write_text_atomic(target, json.dumps(preset, indent=2, default=str) + "\n")
-    return True, f"imported preset '{name}' to {target}"
+    return True, f"imported preset '{name}' to {target}{note}"
 
 
 def load_preset(name: str) -> dict | None:

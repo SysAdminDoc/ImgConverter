@@ -103,6 +103,7 @@ All notable changes to ImgConverter will be documented in this file.
 ### Security
 
 - ExifTool older than 13.68 is no longer used. Versions 13.20 to 13.67 can run code hidden in a photo's tags while copying them (CVE-2026-151084). With an older ExifTool, metadata is copied without it and each file says that 13.68 or newer is needed.
+- An imported preset can no longer save itself outside the preset folder or turn on in-place mode. Its name is cut down to safe characters, and a preset made for in-place mode is imported with it off and a note saying so.
 
 ## [v3.9.3] — 2026-08-12
 
