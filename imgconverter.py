@@ -4958,6 +4958,7 @@ def _commit_output(
         _copy_file_dates(src, temp, result)
     if before_publish is not None:
         before_publish(temp)
+    mode = stat.S_IMODE(src.stat().st_mode) if in_place else None
     published = None
     if in_place and _same_resolved_path(wanted, src):
         if not keep_reason and _file_fingerprint(src) != source_before:
@@ -4968,6 +4969,13 @@ def _commit_output(
         else:
             published = wanted
     published = published or _publish_output(temp, wanted)
+    if mode is not None:
+        # It takes the original's place, so it gets the same permissions. On
+        # Windows that's only the read-only flag.
+        try:
+            os.chmod(published, mode)
+        except OSError as exc:
+            _warn(result, f"permissions not copied from the original: {exc.strerror or exc}")
     result.written.append(published)
     return published
 

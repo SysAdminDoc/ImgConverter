@@ -2,6 +2,7 @@
 import json
 import multiprocessing
 import os
+import stat
 import struct
 import subprocess
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -279,15 +280,24 @@ def test_a_replaced_source_never_loses_its_name(tmp_path, monkeypatch, fake_tras
     assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["photo.jpg"]
 
 
-def test_a_read_only_source_can_be_replaced(tmp_path, rgb_image):
-    src = tmp_path / "photo.jpg"
-    rgb_image.save(src, quality=90)
+@pytest.mark.parametrize("name", ["photo.jpg", "photo.bmp"])
+def test_a_read_only_source_can_be_replaced(tmp_path, rgb_image, name):
+    src = tmp_path / name
+    rgb_image.save(src)
     src.chmod(0o444)
+    mode = stat.S_IMODE(src.stat().st_mode)
     result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="jpeg", in_place=True, sepia=True))
     assert result.success, result.error
-    assert result.dst == src and result.src_replaced
+    assert result.src_replaced or result.src_deleted
     assert not os.access(result.src_trash_path, os.W_OK)
-    result.src_trash_path.chmod(0o644)
+    # The output keeps the original's permissions: read-only here.
+    assert stat.S_IMODE(result.dst.stat().st_mode) == mode
+
+    done, note = imgconverter._undo_in_place(result)
+    assert done, note
+    assert src.exists() and not os.access(src, os.W_OK)
+    assert result.dst == src or not result.dst.exists()
+    src.chmod(0o644)
 
 
 def _die_while_publishing(src: Path, out: Path):
