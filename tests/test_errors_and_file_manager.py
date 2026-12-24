@@ -65,6 +65,73 @@ def test_the_packaged_app_starts_itself(system, monkeypatch, tmp_path):
         assert command.startswith(("'", '"')) or " " not in str(app)
 
 
+MENU_DLL = Path(__file__).resolve().parents[1] / "packaging" / "shellmenu" / "out" / "ImgConverterMenu.dll"
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not MENU_DLL.is_file(),
+                    reason="needs the Windows 11 menu DLL from packaging/shellmenu/build_shellmenu.py")
+def test_the_windows11_menu_runs_the_registered_commands(tmp_path):
+    import json
+    import shutil
+
+    menu = tmp_path / "menu"
+    menu.mkdir()
+    shutil.copy2(MENU_DLL, menu / MENU_DLL.name)
+    record, recorder = tmp_path / "runs.jsonl", tmp_path / "record.py"
+    recorder.write_text("import json, sys\nwith open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
+                        "    f.write(json.dumps(sys.argv[2:]) + chr(10))\n", encoding="utf-8")
+    base = f'"{sys.executable}" "{recorder}" "{record}"'
+    (menu / "shellmenu.cfg").write_text(f"Files={base} --files\nFolder={base} --input\n", encoding="utf-8")
+    photo, folder = tmp_path / "red barn.jpg", tmp_path / "trip photos"
+    photo.write_bytes(b"x")
+    folder.mkdir()
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("d1", ctypes.c_uint32), ("d2", ctypes.c_uint16), ("d3", ctypes.c_uint16),
+                    ("d4", ctypes.c_ubyte * 8)]
+
+    ole32, shell32 = ctypes.OleDLL("ole32"), ctypes.OleDLL("shell32")
+
+    def guid(text):
+        value = GUID()
+        ole32.CLSIDFromString(ctypes.c_wchar_p("{" + text + "}"), ctypes.byref(value))
+        return value
+
+    def method(obj, index, *argtypes, restype=ctypes.HRESULT):
+        vtable = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtable[index])
+
+    ctypes.windll.ole32.CoInitializeEx(None, 2)
+    dll = ctypes.OleDLL(str(menu / MENU_DLL.name))
+    factory, command, items = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    dll.DllGetClassObject(ctypes.byref(guid("7A3E5C1D-2B4F-4E8A-9C61-3F0D2B7E9A15")),
+                          ctypes.byref(guid("00000001-0000-0000-C000-000000000046")), ctypes.byref(factory))
+    method(factory, 3, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+        factory, None, ctypes.byref(guid("A08CE4D0-FA25-44AB-B57C-C7B1C323E0B9")), ctypes.byref(command))
+    make_pidl = ctypes.windll.shell32.ILCreateFromPathW
+    make_pidl.restype, make_pidl.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p]
+    pidls = (ctypes.c_void_p * 2)(make_pidl(str(photo)), make_pidl(str(folder)))
+    shell32.SHCreateShellItemArrayFromIDLists(2, pidls, ctypes.byref(items))
+
+    title = ctypes.c_void_p()
+    method(command, 3, ctypes.c_void_p, ctypes.c_void_p)(command, None, ctypes.byref(title))
+    assert ctypes.wstring_at(title.value) == "Convert with ImgConverter"
+    ole32.CoTaskMemFree(title)
+    method(command, 8, ctypes.c_void_p, ctypes.c_void_p)(command, items, None)  # Invoke
+    for obj in (items, command):
+        method(obj, 2, restype=ctypes.c_ulong)(obj)
+    for pidl in pidls:
+        ole32.CoTaskMemFree(ctypes.c_void_p(pidl))
+
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and (
+            not record.exists() or len(record.read_text(encoding="utf-8").splitlines()) < 2):
+        time.sleep(0.2)
+    runs = sorted(json.loads(line) for line in record.read_text(encoding="utf-8").splitlines())
+    assert runs == [["--files", str(photo)], ["--input", str(folder)]]
+    assert dll.DllCanUnloadNow() == 0  # S_OK once everything is released
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="checks how Windows splits a command")
 @pytest.mark.parametrize("frozen", [True, False])
 def test_the_command_line_accepts_what_explorer_runs(frozen, monkeypatch, tmp_path):

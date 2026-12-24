@@ -75,6 +75,8 @@ def isolated_batch_history(monkeypatch, tmp_path):
         return settings_class("ImgConverter", "ImgConverter")
 
     monkeypatch.setattr(imgconverter, "_app_settings", isolated_settings)
+    # Shell integration tests fake the registry; the Windows 11 menu would install a real package.
+    monkeypatch.setattr(imgconverter, "_windows_build", lambda: 0)
     yield
     _close_open_journals()
 

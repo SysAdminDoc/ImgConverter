@@ -14,6 +14,13 @@ pyinstaller ImgConverter.spec
 
 The exe lands in `dist/`, with `THIRD_PARTY_NOTICES.txt` beside it.
 
+On Windows the build also makes the first-level Windows 11 right-click menu
+(`packaging/shellmenu/build_shellmenu.py`): a small C++ DLL, a sparse MSIX
+package and its certificate. It needs the Visual Studio C++ build tools and the
+Windows SDK (`makeappx`, `signtool`). Each build signs the package with a new
+self-signed key and deletes the key right after, so the certificate that
+`--register-shell` trusts can't sign anything else.
+
 ## Unsigned release trust artifacts
 
 Every PyInstaller release asset is accompanied by:

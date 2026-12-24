@@ -1538,7 +1538,7 @@ class TestShellIntegration:
         assert _install_shell_integration(True) == imgconverter.EXIT_INPUT_ERROR
         assert "registry access denied" in capsys.readouterr().err
 
-    def test_shell_dialog_surfaces_unexpected_installer_error(self, monkeypatch):
+    def test_shell_dialog_surfaces_unexpected_installer_error(self, monkeypatch, qtbot):
         import imgconverter
 
         monkeypatch.setattr(
@@ -1549,7 +1549,8 @@ class TestShellIntegration:
         dialog = imgconverter.ShellIntegrationDialog()
         try:
             dialog._install()
-            assert "installer exploded" in dialog.result_label.text()
+            qtbot.waitUntil(lambda: "installer exploded" in dialog.result_label.text())
+            assert dialog.install_btn.isEnabled() or dialog.uninstall_btn.isEnabled()
         finally:
             dialog.close()
             dialog.deleteLater()

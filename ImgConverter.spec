@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 import importlib.util
+import sys
 from pathlib import Path
 
 # The README lists formats and features that need these. Without one of them the
@@ -18,6 +19,14 @@ runpy.run_path(str(Path(SPECPATH) / 'tools' / 'third_party_notices.py'), run_nam
 datas = [('icon.png', '.'), ('icon.ico', '.'), ('THIRD_PARTY_NOTICES.txt', '.')]
 datas.append(('translations/imgconverter_es.qm', 'translations'))
 datas.append(('translations/catalogs.json', 'translations'))
+
+# The first-level Windows 11 right-click menu: a small DLL, its sparse package and
+# the certificate --register-shell trusts. Needs the Visual Studio C++ build tools
+# and the Windows SDK; without them the build stops rather than ship without it.
+if sys.platform == 'win32':
+    runpy.run_path(str(Path(SPECPATH) / 'packaging' / 'shellmenu' / 'build_shellmenu.py'))['main']()
+    for menu_file in ('ImgConverterMenu.dll', 'ImgConverterMenu.msix', 'ImgConverterMenu.cer'):
+        datas.append((f'packaging/shellmenu/out/{menu_file}', 'shellmenu'))
 binaries = []
 hiddenimports = []
 

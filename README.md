@@ -108,6 +108,7 @@ Run `imgconverter --install-deps` to install all required + optional Python pack
 - **Conversion speed stats** — elapsed time + files/sec displayed in status bar during conversion
 - **Log context menu** — right-click for Copy Selection, Copy All, Open File Location
 - **Source/output overlap guard** — prevents output directory from overwriting source files
+- **Right-click to convert**: `--register-shell` (or Tools in the window) adds Convert with ImgConverter to the Explorer menu for images and folders. On Windows 11 it shows up right away, without opening Show more options. That part installs a tiny signed package, and Windows asks once for permission to trust its certificate. The key that signed it was thrown away when the app was built.
 - **Drag & drop and paste**: drop folders or image files onto the window, or paste files copied in Explorer. A pasted picture is saved to Pictures unless you pick another output folder
 - **Format filter** — per-family checkboxes to include or exclude input formats from scanning
 - **Skip existing** — resume interrupted batches by skipping files where output already exists

@@ -1,0 +1,4 @@
+LIBRARY ImgConverterMenu
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

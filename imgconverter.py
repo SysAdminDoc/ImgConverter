@@ -12557,6 +12557,29 @@ class CommandPaletteDialog(QDialog):
         super().keyPressEvent(event)
 
 
+class _ShellIntegrationWorker(QThread):
+    """Install or remove shell integration off the GUI thread (Windows 11 adds a package)."""
+
+    done = pyqtSignal(int, str)
+
+    def __init__(self, uninstall: bool, preset_name: str | None, parent=None):
+        super().__init__(parent)
+        self._uninstall = uninstall
+        self._preset_name = preset_name
+
+    def run(self):
+        notes: list[str] = []
+        try:
+            if self._uninstall:
+                rc = _install_shell_integration(uninstall=True, notes=notes)
+            else:
+                rc = _install_shell_integration(uninstall=False, preset_name=self._preset_name, notes=notes)
+        except Exception as exc:
+            rc = EXIT_INPUT_ERROR
+            notes.append(f"{type(exc).__name__}: {exc}".strip())
+        self.done.emit(rc, " ".join(notes))
+
+
 class ShellIntegrationDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -12695,41 +12718,42 @@ class ShellIntegrationDialog(QDialog):
             ).format(system), "ready")
 
     def _install(self):
-        error_detail = ""
-        try:
-            rc = _install_shell_integration(
-                uninstall=False,
-                preset_name=self._selected_preset_name(),
-            )
-        except Exception as exc:
-            rc = EXIT_INPUT_ERROR
-            error_detail = f"{type(exc).__name__}: {exc}".strip()
-        self.result_label.setVisible(True)
-        if rc == EXIT_OK:
-            _set_dialog_status(self.result_label, self.tr("File manager integration installed successfully."), "success")
-        else:
-            message = self.tr("Installation failed. Check permissions and try again.")
-            if error_detail:
-                message += f" {error_detail}"
-            _set_dialog_status(self.result_label, message, "danger")
-        self._detect_state()
+        self._start_worker(False)
 
     def _uninstall(self):
-        error_detail = ""
-        try:
-            rc = _install_shell_integration(uninstall=True)
-        except Exception as exc:
-            rc = EXIT_INPUT_ERROR
-            error_detail = f"{type(exc).__name__}: {exc}".strip()
+        self._start_worker(True)
+
+    def _start_worker(self, uninstall: bool):
+        if getattr(self, "_worker", None) is not None:
+            return
+        self.install_btn.setEnabled(False)
+        self.uninstall_btn.setEnabled(False)
         self.result_label.setVisible(True)
+        _set_dialog_status(self.result_label, self.tr("Removing...") if uninstall else self.tr("Installing..."), "ready")
+        self._worker = _ShellIntegrationWorker(
+            uninstall, None if uninstall else self._selected_preset_name(), self)
+        self._worker.done.connect(functools.partial(self._on_worker_done, uninstall))
+        self._worker.start()
+
+    def _on_worker_done(self, uninstall: bool, rc: int, detail: str):
+        self._worker.wait()
+        self._worker = None
         if rc == EXIT_OK:
-            _set_dialog_status(self.result_label, self.tr("File manager integration removed."), "success")
+            message = (self.tr("File manager integration removed.") if uninstall
+                       else self.tr("File manager integration installed successfully."))
+            _set_dialog_status(self.result_label, f"{message} {detail}".strip(), "success")
         else:
-            message = self.tr("Removal failed. Check permissions and try again.")
-            if error_detail:
-                message += f" {error_detail}"
-            _set_dialog_status(self.result_label, message, "danger")
+            message = (self.tr("Removal failed. Check permissions and try again.") if uninstall
+                       else self.tr("Installation failed. Check permissions and try again."))
+            _set_dialog_status(self.result_label, f"{message} {detail}".strip(), "danger")
+        self.install_btn.setEnabled(True)
+        self.uninstall_btn.setEnabled(True)
         self._detect_state()
+
+    def done(self, result):
+        if getattr(self, "_worker", None) is not None:
+            self._worker.wait()
+        super().done(result)
 
 
 def _refresh_widget_style(widget):
@@ -20577,10 +20601,140 @@ def _shell_commands(preset_name: str | None = None) -> tuple[str, str]:
     return f"{command} --files {selection}", f"{command} --input {selection}"
 
 
+SHELL_MENU_PACKAGE = "ImgConverter.ShellMenu"
+SHELL_MENU_FILES = ("ImgConverterMenu.dll", "ImgConverterMenu.msix", "ImgConverterMenu.cer")
+
+
+def _shell_menu_source() -> Path | None:
+    """The built Windows 11 menu (DLL, sparse package, certificate), if this copy has it."""
+    if meipass := getattr(sys, "_MEIPASS", None):
+        base = Path(meipass) / "shellmenu"
+    else:
+        base = Path(__file__).resolve().parent / "packaging" / "shellmenu" / "out"
+    return base if all((base / name).is_file() for name in SHELL_MENU_FILES) else None
+
+
+def _shell_menu_dir() -> Path:
+    local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(local) / "ImgConverter" / "shellmenu"
+
+
+def _run_hidden(args: list[str]) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    return subprocess.run(
+        args, capture_output=True, text=True, errors="replace", env=env, timeout=180,
+        stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _powershell(command: str) -> subprocess.CompletedProcess:
+    return _run_hidden(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                        "$ErrorActionPreference = 'Stop'; " + command])
+
+
+def _ps_quote(value) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _windows_build() -> int:
+    return sys.getwindowsversion().build if os.name == "nt" else 0
+
+
+def _windows11_menu(uninstall: bool, files_command: str = "", folders_command: str = "") -> str:
+    """Add or remove "Convert with ImgConverter" in the first level of the Windows 11 menu.
+
+    A sparse package gives the bundled IExplorerCommand DLL the identity Explorer
+    asks for. Windows installs it only when its certificate is in the machine's
+    Trusted People store (the user's store isn't enough: 0x800B0109), so adding
+    the certificate asks for elevation once. The key that signed it was thrown
+    away when the app was built, so the certificate can't vouch for anything
+    else. Returns what happened.
+    """
+    import hashlib
+
+    target = _shell_menu_dir()
+    remove = f"Get-AppxPackage -Name {SHELL_MENU_PACKAGE} | Remove-AppxPackage"
+    certificate = target / "ImgConverterMenu.cer"
+    if uninstall:
+        done = _powershell(remove)
+        if certificate.is_file():
+            thumbprint = hashlib.sha1(certificate.read_bytes()).hexdigest()
+            if _run_hidden(["certutil.exe", "-store", "TrustedPeople", thumbprint]).returncode == 0:
+                _run_elevated("certutil.exe", f"-delstore TrustedPeople {thumbprint}")
+        shutil.rmtree(target, ignore_errors=True)
+        if done.returncode:
+            raise OSError(_powershell_error(done))
+        return "removed the Windows 11 menu entry"
+    source = _shell_menu_source()
+    if source is None:
+        return ("the first-level Windows 11 menu comes with the packaged app; from source, "
+                "run packaging/shellmenu/build_shellmenu.py first")
+    target.mkdir(parents=True, exist_ok=True)
+    for name in SHELL_MENU_FILES:
+        new = (source / name).read_bytes()
+        if not (target / name).is_file() or (target / name).read_bytes() != new:
+            try:
+                (target / name).write_bytes(new)
+            except PermissionError as exc:
+                raise OSError(f"{name} is in use by Explorer; sign out and back in, "
+                              "then register again") from exc
+    files_prefix = files_command.removesuffix(' "%1"').replace("%%", "%")
+    folders_prefix = folders_command.removesuffix(' "%1"').replace("%%", "%")
+    (target / "shellmenu.cfg").write_text(
+        f"Title=Convert with ImgConverter\nIcon={_app_command()[0]},0\n"
+        f"Files={files_prefix}\nFolder={folders_prefix}\n", encoding="utf-8")
+    thumbprint = hashlib.sha1(certificate.read_bytes()).hexdigest()
+    if _run_hidden(["certutil.exe", "-store", "TrustedPeople", thumbprint]).returncode:
+        code = _run_elevated("certutil.exe", f'-addstore TrustedPeople "{certificate}"')
+        if code:
+            raise OSError("Windows didn't let ImgConverter trust its menu certificate"
+                          + (" (the permission request was declined)" if code == 1223 else f" (code {code})"))
+    done = _powershell(f"{remove}; Add-AppxPackage -Path {_ps_quote(target / SHELL_MENU_FILES[1])} "
+                       f"-ExternalLocation {_ps_quote(target)}")
+    if done.returncode:
+        raise OSError(_powershell_error(done))
+    return "added Convert with ImgConverter to the first level of the Windows 11 menu"
+
+
+def _powershell_error(done: subprocess.CompletedProcess) -> str:
+    lines = [line.strip() for line in (done.stderr or done.stdout or "").splitlines() if line.strip()]
+    for line in lines:
+        if line.lower().startswith("error 0x"):
+            return line
+    return lines[0] if lines else f"PowerShell exited with {done.returncode}"
+
+
+def _run_elevated(program: str, parameters: str) -> int:
+    """Run a program as administrator, hidden, and wait. Returns its exit code (1223: declined)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ShellExecuteInfo(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD), ("fMask", ctypes.c_ulong), ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR), ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int), ("hInstApp", wintypes.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY), ("dwHotKey", wintypes.DWORD),
+            ("hIconOrMonitor", wintypes.HANDLE), ("hProcess", wintypes.HANDLE),
+        ]
+
+    info = ShellExecuteInfo(cbSize=ctypes.sizeof(ShellExecuteInfo), fMask=0x40 | 0x400,  # wait, no UI
+                            lpVerb="runas", lpFile=program, lpParameters=parameters, nShow=0)
+    if not ctypes.WinDLL("shell32", use_last_error=True).ShellExecuteExW(ctypes.byref(info)):
+        return ctypes.get_last_error() or 1
+    kernel32 = ctypes.windll.kernel32
+    kernel32.WaitForSingleObject(info.hProcess, 120_000)
+    code = wintypes.DWORD()
+    kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
+    kernel32.CloseHandle(info.hProcess)
+    return code.value
+
+
 def _install_shell_integration(
     uninstall: bool = False,
     *,
     preset_name: str | None = None,
+    notes: list | None = None,
 ) -> int:
     """Install / uninstall OS-level shell integration.
 
@@ -20631,6 +20785,13 @@ def _install_shell_integration(
                     pass
                 except OSError as exc:
                     failures.append(f"{base}: {exc}")
+            if _windows_build() >= 22000:
+                try:
+                    print(f"[shell-integration] {_windows11_menu(True)}")
+                except (OSError, subprocess.SubprocessError) as exc:
+                    failures.append(f"Windows 11 menu: {exc}")
+                    if notes is not None:
+                        notes.append(f"Windows 11 menu: {exc}")
             if failures:
                 print(
                     f"[shell-integration] removal failed: {'; '.join(failures)}",
@@ -20652,6 +20813,15 @@ def _install_shell_integration(
             with winreg.CreateKeyEx(root, dir_cmd_key, 0, winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, "", 0, winreg.REG_SZ, folders_command)
             print(f"[shell-integration] installed: HKCU\\{file_base} and HKCU\\{dir_base}")
+            if _windows_build() >= 22000:
+                try:
+                    print(f"[shell-integration] {_windows11_menu(False, files_command, folders_command)}")
+                except (OSError, subprocess.SubprocessError) as exc:
+                    warning = (f"The first-level Windows 11 menu wasn't added ({exc}); "
+                               "the entry is under Show more options.")
+                    print(f"[shell-integration] warning: {warning}", file=sys.stderr)
+                    if notes is not None:
+                        notes.append(warning)
             return EXIT_OK
         except OSError as e:
             print(f"[shell-integration] failed: {e}", file=sys.stderr)
