@@ -78,7 +78,7 @@ Run `imgconverter --install-deps` to install all required + optional Python pack
 - **12+ input formats** — JPEG, PNG, HEIC, AVIF, WebP, JXL, RAW, TIFF, BMP, JP2, QOI, ICO
 - **Cross-format conversion** — convert between any formats (JPEG to WebP, PNG to JPEG, etc.); same-format no-ops auto-skipped
 - **AVIF output** — next-gen AV1 codec via Pillow's native encoder, best compression ratio
-- **JPEG XL output** through pillow-jxl-plugin. A JPEG you don't resize or edit is repacked without loss and can be turned back into the same JPEG later. Quality 100 is lossless for other sources. Browser support: Safari 17+ (default), Chrome 145+ (flag, expected default H2 2026), Firefox 152+ (Labs)
+- **JPEG XL output** through pillow-jxl-plugin. A JPEG you don't resize or edit is repacked without loss and can be turned back into the same JPEG later. Quality 100 is lossless for other sources. Safari 17+, Chrome 155+ and Firefox 158+ show JPEG XL by default
 - **CSV export** — structured conversion report with per-file status, sizes, timing, and warnings
 - **Versioned performance evidence** — JSON reports and support bundles carry a stable evidence schema with format/backend, dimensions, byte counts, elapsed time, warnings, native-codec inventory, and an explicitly optional Python allocation sample
 - **Persistent batch history** — completed GUI and CLI batches append a redacted local summary with counts, byte deltas, options, and report/support-bundle pointers
