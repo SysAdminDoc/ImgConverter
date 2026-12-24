@@ -93,9 +93,11 @@ DEP_FLOORS = {
     "c2pa":         ("c2pa-python",        "0.35"),       # optional
     "watchdog":     ("watchdog",           "6.0"),        # optional
     "imagecodecs":  ("imagecodecs",        "2026.11.11"), # optional
+    "resvg_py":     ("resvg-py",           "0.6.0"),      # optional
+    "pypdfium2":    ("pypdfium2",          "5.16.0"),     # optional
 }
 REQUIRED_DEPS = ("PIL", "pillow_heif", "PyQt6")
-OPTIONAL_DEPS = ("rawpy", "pillow_jxl", "c2pa", "watchdog", "imagecodecs")
+OPTIONAL_DEPS = ("rawpy", "pillow_jxl", "c2pa", "watchdog", "imagecodecs", "resvg_py", "pypdfium2")
 
 _CLI_ONLY_EXACT_FLAGS = frozenset({
     "--input", "-i", "--files", "--support-bundle",
@@ -358,6 +360,11 @@ try:
     HAS_RAWPY = True
 except ImportError:
     pass
+
+# Optional: SVG through resvg and PDF pages through PDFium. Both are imported
+# only by the decoder helper, so a missing or broken one costs nothing here.
+HAS_RESVG = importlib.util.find_spec("resvg_py") is not None
+HAS_PDFIUM = importlib.util.find_spec("pypdfium2") is not None
 
 
 # Optional: ExifTool for full metadata transport (MakerNotes, GPS sub-IFDs, IPTC,
@@ -4317,6 +4324,8 @@ GIF_EXTS   = {".gif"}
 # Conditional on optional deps
 JXL_EXTS = {".jxl"}
 RAW_EXTS = {".cr2", ".cr3", ".nef", ".arw", ".dng", ".orf", ".rw2", ".raf"}
+SVG_EXTS = {".svg", ".svgz"}
+PDF_EXTS = {".pdf"}
 QOI_EXTS = {".qoi"}
 
 # Family name -> (extension set, availability flag)
@@ -4334,7 +4343,33 @@ FORMAT_FAMILIES = {
     "JPEG XL":     (JXL_EXTS, HAS_JXL),
     "Camera RAW":  (RAW_EXTS, HAS_RAWPY),
     "QOI":         (QOI_EXTS, True),
+    "SVG":         (SVG_EXTS, HAS_RESVG),
+    "PDF":         (PDF_EXTS, HAS_PDFIUM),
 }
+# What to install for a family whose package is missing.
+MISSING_DECODER_HINTS = {
+    "JPEG XL": "pip install pillow-jxl-plugin",
+    "Camera RAW": "pip install rawpy",
+    "SVG": "pip install resvg-py",
+    "PDF": "pip install pypdfium2",
+}
+
+
+def _missing_decoders() -> dict[str, str]:
+    """Extension -> "Family (pip install ...)" for each family that can't be read without an add-on."""
+    return {
+        ext: f"{name} ({MISSING_DECODER_HINTS[name]})"
+        for name, (exts, available) in FORMAT_FAMILIES.items()
+        if not available and name in MISSING_DECODER_HINTS
+        for ext in exts
+    }
+
+
+def _missing_note(missing: dict[str, int]) -> str:
+    """One line about the files a scan left out because an add-on is missing."""
+    count = sum(missing.values())
+    parts = ", ".join(f"{number} {hint}" for hint, number in sorted(missing.items()))
+    return f"Left out {count} file{'s' if count != 1 else ''} that need{'s' if count == 1 else ''} an add-on: {parts}"
 
 
 # The types each extension may hold. Pillow goes by the content alone, so a file
@@ -4439,6 +4474,10 @@ def get_supported_extensions() -> set[str]:
         exts |= JXL_EXTS
     if HAS_RAWPY:
         exts |= RAW_EXTS
+    if HAS_RESVG:
+        exts |= SVG_EXTS
+    if HAS_PDFIUM:
+        exts |= PDF_EXTS
     exts |= set(PLUGIN_DECODERS)
     return exts
 
@@ -4451,6 +4490,10 @@ def get_format_support_summary() -> str:
         families.append("JPEG XL")
     if HAS_RAWPY:
         families.append("Camera RAW")
+    if HAS_RESVG:
+        families.append("SVG")
+    if HAS_PDFIUM:
+        families.append("PDF")
     if plugin_summary := get_plugin_capability_summary():
         families.append(plugin_summary)
     return ", ".join(families)
@@ -4486,6 +4529,7 @@ class ScanResult:
     files: list[Path] = field(default_factory=list)
     total_size: int = 0
     elapsed: float = 0.0
+    missing: dict[str, int] = field(default_factory=dict)  # "PDF (pip install ...)": files left out
 
 
 @dataclass(frozen=True)
@@ -4496,6 +4540,7 @@ class DecodeResourcePolicy:
     max_decoded_bytes: int = DEFAULT_MAX_DECODED_BYTES
     max_frames: int = DEFAULT_MAX_FRAMES
     max_decode_seconds: float = DEFAULT_MAX_DECODE_SECONDS
+    render_dpi: float = 0.0  # SVG and PDF; 0 means each one's default
 
 
 class DecodeResourceLimitError(ValueError):
@@ -4552,6 +4597,7 @@ class ConvertOptions:
     max_decoded_bytes: int = DEFAULT_MAX_DECODED_BYTES
     max_frames: int = DEFAULT_MAX_FRAMES
     max_decode_seconds: float = DEFAULT_MAX_DECODE_SECONDS
+    render_dpi: float = 0.0  # SVG and PDF; 0 means each one's default
     keep_dates: bool = True  # the original's modified (and on Windows, created) time
     journal_batch_id: str | None = field(default=None, repr=False, compare=False)
     journal_output_root: Path | None = field(default=None, repr=False, compare=False)
@@ -4582,6 +4628,7 @@ def _validate_decode_resource_policy(policy: DecodeResourcePolicy) -> DecodeReso
         max_decoded_bytes = int(policy.max_decoded_bytes)
         max_frames = int(policy.max_frames)
         max_decode_seconds = float(policy.max_decode_seconds)
+        render_dpi = float(policy.render_dpi)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"invalid decode resource policy: {exc}") from exc
     if max_pixels <= 0:
@@ -4592,11 +4639,14 @@ def _validate_decode_resource_policy(policy: DecodeResourcePolicy) -> DecodeReso
         raise ValueError("max_frames must be greater than 0")
     if not math.isfinite(max_decode_seconds) or max_decode_seconds < 0:
         raise ValueError("max_decode_seconds must be 0 or greater")
+    if not math.isfinite(render_dpi) or not 0 <= render_dpi <= MAX_RENDER_DPI:
+        raise ValueError(f"render_dpi must be between 0 and {MAX_RENDER_DPI}")
     return DecodeResourcePolicy(
         max_pixels=max_pixels,
         max_decoded_bytes=max_decoded_bytes,
         max_frames=max_frames,
         max_decode_seconds=max_decode_seconds,
+        render_dpi=render_dpi,
     )
 
 
@@ -4609,6 +4659,7 @@ def _resource_policy_from_options(opts: ConvertOptions | None) -> DecodeResource
         max_decoded_bytes=opts.max_decoded_bytes,
         max_frames=opts.max_frames,
         max_decode_seconds=opts.max_decode_seconds,
+        render_dpi=opts.render_dpi,
     ))
 
 
@@ -5518,6 +5569,7 @@ def scan_directory(
     """
     t0 = time.perf_counter()
     supported = extensions or get_supported_extensions()
+    missing = {ext: hint for ext, hint in _missing_decoders().items() if ext not in supported}
     result = ScanResult()
     current_dir = None
     dir_count = 0
@@ -5563,6 +5615,8 @@ def scan_directory(
             except OSError:
                 continue
             if p.suffix.lower() not in supported:
+                if hint := missing.get(p.suffix.lower()):
+                    result.missing[hint] = result.missing.get(hint, 0) + 1
                 continue
             try:
                 rel = p.relative_to(root)
@@ -7064,6 +7118,83 @@ def _decode_raw_pixels(src: str, policy: "DecodeResourcePolicy"):
     return ("RGB", (int(rgb.shape[1]), int(rgb.shape[0])), {}, {}, None), rgb.tobytes()
 
 
+SVG_DPI = 96   # an SVG's own size
+PDF_DPI = 150  # PDF pages, unless --render-dpi says otherwise
+MAX_RENDER_DPI = 2400
+
+
+def _render_svg_pixels(src: str, policy: "DecodeResourcePolicy"):
+    """Draw an SVG with its transparency, at its own size or at ``policy.render_dpi``."""
+    import resvg_py
+
+    started_at = time.perf_counter()
+    zoom = policy.render_dpi / SVG_DPI if policy.render_dpi else None
+    drawn = resvg_py.svg_to_bytes(svg_path=src, zoom=zoom)
+    with Image.open(io.BytesIO(bytes(drawn)), formats=["PNG"]) as img:
+        img = img.convert("RGBA")
+    _check_decode_resource_budget(img.size, img.mode, 1, policy, started_at)
+    return ("RGBA", img.size, {}, {}, "SVG"), img.tobytes()
+
+
+def _pdf_page_count(src: str, policy: "DecodeResourcePolicy"):
+    import pypdfium2
+
+    pdf = pypdfium2.PdfDocument(src)
+    try:
+        return (len(pdf),), b""
+    finally:
+        pdf.close()
+
+
+def _render_pdf_page(src: str, policy: "DecodeResourcePolicy", page: int = 0):
+    """Draw one PDF page on white at ``policy.render_dpi`` (150 by default)."""
+    import pypdfium2
+
+    started_at = time.perf_counter()
+    scale = (policy.render_dpi or PDF_DPI) / 72
+    pdf = pypdfium2.PdfDocument(src)
+    try:
+        sheet = pdf[page]
+        width, height = sheet.get_size()
+        _check_decode_resource_budget(
+            (max(1, round(width * scale)), max(1, round(height * scale))), "RGB", 1, policy, started_at)
+        img = sheet.render(scale=scale).to_pil().convert("RGB")
+    finally:
+        pdf.close()
+    return ("RGB", img.size, {}, {}, "PDF"), img.tobytes()
+
+
+class _PdfPages(Image.Image):
+    """A PDF's pages as the frames of one picture; each is drawn in the decoder helper when reached."""
+
+    format = "PDF"
+    format_description = "PDF document"
+
+    def __init__(self, src: Path, policy: "DecodeResourcePolicy"):
+        super().__init__()
+        self._src, self._policy = str(src), policy
+        self.filename, self.tile = self._src, []  # what code written for Pillow's file images reads
+        (self.n_frames,), _ = _decode_isolated(_pdf_page_count, self._src, policy)
+        if self.n_frames < 1:
+            raise UnidentifiedImageError("the PDF has no pages")
+        self.is_animated = self.n_frames > 1
+        self._page = -1
+        self.seek(0)
+
+    def seek(self, frame: int) -> None:
+        if not 0 <= frame < self.n_frames:
+            raise EOFError("no more pages")
+        if frame != self._page:
+            header, data = _decode_isolated(
+                functools.partial(_render_pdf_page, page=frame), self._src, self._policy)
+            page = Image.frombytes(header[0], header[1], data)
+            self.im, self._mode, self._size = page.im, page.mode, page.size
+            self._page = frame
+
+    def tell(self) -> int:
+        return self._page
+
+
 def _decode_picture_pixels(src: str, policy: "DecodeResourcePolicy"):
     """Decode a one-frame picture. Returns ``(None, b"")`` for animations."""
     started_at = time.perf_counter()
@@ -7109,6 +7240,15 @@ def _open_image(
                 close()
             raise
         return img, meta
+
+    if suffix in SVG_EXTS and HAS_RESVG:
+        header, data = _decode_isolated(_render_svg_pixels, str(src), policy)
+        img = Image.frombytes(header[0], header[1], data)
+        img.format = "SVG"
+        _enforce_decode_resource_policy(img, policy, started_at=started_at, load=True)
+        return img, meta
+    if suffix in PDF_EXTS and HAS_PDFIUM:
+        return _PdfPages(src, policy), meta
 
     _check_declared_size(src, policy, started_at)
     if suffix in RAW_EXTS and HAS_RAWPY:
@@ -7369,7 +7509,12 @@ def _multiframe_output_path(
 
     ``pad_width`` is the page number's width; None means a single output file.
     """
-    page = "" if pad_width is None else f".{seq:0{pad_width}d}"
+    if pad_width is None:
+        page = ""
+    elif src.suffix.lower() in PDF_EXTS:
+        page = f"-p{seq:0{pad_width}d}"
+    else:
+        page = f".{seq:0{pad_width}d}"
     if opts.name_template:
         out_path, notes = _path_from_template(
             opts, src, dest_dir, size, result.format, ext, seq, page)
@@ -7463,7 +7608,9 @@ def _convert_animated_or_sequence(
         ext = ext_map.get(fmt, ".jpg")
 
         _check_declared_size(src, policy, t0)
-        with _open_picture(src) as img:
+        pdf = src.suffix.lower() in PDF_EXTS and HAS_PDFIUM
+        extract_frames = extract_frames or pdf
+        with (_PdfPages(src, policy) if pdf else _open_picture(src)) as img:
             # Animated output keeps every frame in memory, so its header
             # estimate includes the complete frame set. Extraction writes one
             # frame at a time and is bounded by the per-frame estimate below.
@@ -7505,7 +7652,7 @@ def _convert_animated_or_sequence(
 
             n = getattr(img, "n_frames", 1)
             if extract_frames or fmt_pil not in ("WEBP", "GIF", "PNG"):
-                pad_width = max(3, len(str(n)))
+                pad_width = len(str(n)) if pdf else max(3, len(str(n)))
                 for i, frame in enumerate(ImageSequence.Iterator(img), start=1):
                     frame_save, frame_meta = prepare(frame)
                     dst = _multiframe_output_path(
@@ -8244,6 +8391,8 @@ def convert_file(
         strip_fields = frozenset({"all"})
     policy = _resource_policy_from_options(opts)
     _configure_heif_security_limit(policy.max_pixels)
+    if src.suffix.lower() in PDF_EXTS and HAS_PDFIUM and backend != "vips":
+        return _convert_animated_or_sequence(src, output_dir, fmt, True, opts=opts)
     if backend == "vips":
         return _convert_file_vips(
             background=opts.background,
@@ -8843,10 +8992,12 @@ class _ThumbnailLoader(QThread):
         sz = self._size
         while (path := self._next_file()) is not None:
             try:
-                with _open_picture(path) as img:
+                drawn = path.suffix.lower() in SVG_EXTS | PDF_EXTS  # Pillow can't read these
+                with (_open_image(path)[0] if drawn else _open_picture(path)) as img:
                     _enforce_decode_resource_policy(
                         img, DecodeResourcePolicy(), load=True,
                     )
+                    img = img.copy() if drawn else img
                     img.thumbnail((sz, sz), Image.Resampling.LANCZOS)
                     self.thumbnail_ready.emit(str(path), _qimage_from_picture(img))
             except Exception:
@@ -13346,6 +13497,10 @@ class MainWindow(QMainWindow):
             missing.append("JPEG XL (pip install pillow-jxl-plugin)")
         if not HAS_RAWPY:
             missing.append("Camera RAW (pip install rawpy)")
+        if not HAS_RESVG:
+            missing.append("SVG (pip install resvg-py)")
+        if not HAS_PDFIUM:
+            missing.append("PDF (pip install pypdfium2)")
         if missing:
             self._log(f"Optional add-ons unavailable: {', '.join(missing)}")
         if HAS_EXIFTOOL:
@@ -17646,6 +17801,8 @@ class MainWindow(QMainWindow):
 
     def _on_scan_done(self, result: ScanResult):
         self._scan_result = result
+        if result.missing:
+            self._log(f"[WARN] {_missing_note(result.missing)}")
         self._set_conversion_busy(False)
         self.scan_btn.setEnabled(True)
         self.progress_bar.setMaximum(100)
@@ -19074,6 +19231,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help=f"Reject animated/multi-page inputs above N frames (default: {DEFAULT_MAX_FRAMES}).")
     p.add_argument("--max-decode-seconds", type=float, default=DEFAULT_MAX_DECODE_SECONDS, metavar="SEC",
                    help="Reject a source when decoding exceeds SEC seconds (0 disables; default: disabled).")
+    p.add_argument("--render-dpi", type=float, default=0.0, metavar="DPI",
+                   help=f"Draw SVG and PDF sources at DPI (default: an SVG's own size, {PDF_DPI} for PDF pages)")
     p.add_argument("--register-shell", action="store_true",
                    help="Install OS shell integration: Windows Explorer right-click menu "
                         "or Linux .desktop file. macOS prints Automator recipe. Then exit.")
@@ -19154,6 +19313,8 @@ CLI_FLAG_PARITY = {
     "--install-deps": {"surface": "admin-only", "gui": (), "readme": True, "note": "Dependency installer"},
     "--input": {"surface": "gui", "gui": ("src_edit", "src_btn"), "readme": True, "note": "Source picker"},
     "--files": {"surface": "cli-only", "gui": (), "readme": True, "note": "Shell integration and direct file selection"},
+    "--render-dpi": {"surface": "cli-only", "gui": (), "readme": True,
+                     "note": "SVG and PDF render resolution; the window uses the defaults"},
     "--output": {"surface": "gui", "gui": ("dst_edit", "dst_btn"), "readme": True, "note": "Output picker"},
     "--format": {"surface": "gui", "gui": ("fmt_combo",), "readme": True, "note": "Output format selector"},
     "--quality": {"surface": "gui", "gui": ("quality_slider",), "readme": True, "note": "Quality slider"},
@@ -21245,6 +21406,7 @@ def _build_convert_options(args, *, resize_mode: str = "none",
         max_decode_seconds=float(
             getattr(args, "max_decode_seconds", DEFAULT_MAX_DECODE_SECONDS)
         ),
+        render_dpi=float(getattr(args, "render_dpi", 0.0) or 0.0),
         strip_fields=frozenset(_sf),
         brightness=_edit_num("brightness", -100, 100),
         contrast=_edit_num("contrast", -100, 100),
@@ -21393,6 +21555,9 @@ def _validate_cli_args(args) -> list[str]:
     )
     if not math.isfinite(max_decode_seconds) or max_decode_seconds < 0:
         errors.append("--max-decode-seconds must be 0 or greater")
+    render_dpi = getattr(args, "render_dpi", 0.0) or 0.0
+    if not math.isfinite(render_dpi) or not 0 <= render_dpi <= MAX_RENDER_DPI:
+        errors.append(f"--render-dpi must be between 0 and {MAX_RENDER_DPI}")
     if getattr(args, "backend", "pillow") == "vips":
         if getattr(args, "format", "auto") == "auto":
             errors.append("--backend vips requires an explicit --format")
@@ -21520,8 +21685,12 @@ def _scan_cli_inputs(
         else None
     )
 
+    missing = _missing_decoders()
+
     def _add_file(path: Path):
         if path.suffix.lower() not in supported:
+            if hint := missing.get(path.suffix.lower()):
+                scan.missing[hint] = scan.missing.get(hint, 0) + 1
             return
         if excluded_output and _path_is_within(path, excluded_output):
             return
@@ -21557,6 +21726,8 @@ def _scan_cli_inputs(
         )
         for path in sub.files:
             _add_file(path)
+        for hint, number in sub.missing.items():
+            scan.missing[hint] = scan.missing.get(hint, 0) + number
     for path in input_files:
         _add_file(path)
 
@@ -21860,6 +22031,8 @@ def _run_cli(args):
                             None if args.in_place else output_dir)
     found_files = bool(scan.files)
     print(f"Found {len(scan.files)} files ({_fmt_size(scan.total_size)}) in {scan.elapsed:.2f}s")
+    if scan.missing:
+        print(f"[skip] {_missing_note(scan.missing)}")
     _emit_progress("scan_done", {"count": len(scan.files), "total_bytes": scan.total_size,
                                   "elapsed": round(scan.elapsed, 3)}, enabled=_progress_on)
 

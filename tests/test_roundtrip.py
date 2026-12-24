@@ -295,3 +295,53 @@ def test_htj2k_is_lossless_at_quality_100_and_smaller_below(tmp_workdir, monkeyp
         imgconverter._run_cli(args)
     assert exc.value.code == imgconverter.EXIT_DEP_MISSING
     assert "pip install imagecodecs" in capsys.readouterr().err
+
+
+def test_svg_keeps_its_transparency_and_draws_at_the_dpi_asked(tmp_workdir):
+    import imgconverter
+    from PIL import Image
+    if not imgconverter.HAS_RESVG:
+        pytest.skip("resvg-py isn't installed")
+    svg = tmp_workdir / "icon.svg"
+    svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">'
+                   '<rect width="20" height="20" fill="red"/></svg>', encoding="utf-8")
+    own = convert_file(svg, tmp_workdir / "own", opts=imgconverter.ConvertOptions(fmt="png"))
+    big = convert_file(svg, tmp_workdir / "big", opts=imgconverter.ConvertOptions(fmt="png", render_dpi=192))
+    assert own.success and big.success, (own.error, big.error)
+    with Image.open(own.dst) as image:
+        assert image.size == (40, 20) and image.mode == "RGBA"
+        assert image.getpixel((5, 5)) == (255, 0, 0, 255)
+        assert image.getpixel((30, 10))[3] == 0
+    with Image.open(big.dst) as image:
+        assert image.size == (80, 40)
+
+
+def test_each_pdf_page_becomes_its_own_picture(tmp_workdir):
+    import imgconverter
+    from PIL import Image
+    if not imgconverter.HAS_PDFIUM:
+        pytest.skip("pypdfium2 isn't installed")
+    pdf = tmp_workdir / "scan.pdf"
+    pages = [Image.new("RGB", (144, 72), color) for color in ("red", "blue")]  # 2 by 1 inches at 72 DPI
+    pages[0].save(pdf, save_all=True, append_images=pages[1:], resolution=72)
+    result = convert_file(pdf, tmp_workdir / "out", opts=imgconverter.ConvertOptions(fmt="png"))
+    assert result.success, result.error
+    written = sorted((tmp_workdir / "out").rglob("*.png"))
+    assert [path.name for path in written] == ["scan-p1.png", "scan-p2.png"]
+    with Image.open(written[1]) as image:
+        assert image.size == (300, 150)  # 150 DPI unless --render-dpi says otherwise
+        red, green, blue = image.getpixel((150, 75))
+        assert blue > 200 and red < 50
+
+
+def test_a_scan_names_the_add_on_a_left_out_file_needs(tmp_workdir, monkeypatch):
+    import imgconverter
+    from PIL import Image
+    monkeypatch.setitem(imgconverter.FORMAT_FAMILIES, "PDF", (imgconverter.PDF_EXTS, False))
+    monkeypatch.setattr(imgconverter, "HAS_PDFIUM", False)
+    (tmp_workdir / "doc.pdf").write_bytes(b"%PDF-1.4")
+    Image.new("RGB", (4, 4)).save(tmp_workdir / "a.png")
+    scan = imgconverter.scan_directory(tmp_workdir)
+    assert [path.name for path in scan.files] == ["a.png"]
+    assert scan.missing == {"PDF (pip install pypdfium2)": 1}
+    assert "pip install pypdfium2" in imgconverter._missing_note(scan.missing)

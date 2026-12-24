@@ -51,6 +51,8 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | JPEG XL | `.jxl` | pillow-jxl-plugin | Optional |
 | Camera RAW | `.cr2` `.cr3` `.nef` `.arw` `.dng` `.orf` `.rw2` `.raf` | rawpy/libraw | Optional |
 | QOI | `.qoi` | Pillow | Required |
+| SVG | `.svg` `.svgz` | resvg-py | Optional |
+| PDF | `.pdf` (each page becomes its own picture, `<name>-p<n>`) | pypdfium2 | Optional |
 
 **Output formats:** JPEG, PNG, WebP, AVIF, TIFF, JPEG XL, and HTJ2K (High-Throughput JPEG 2000) when `imagecodecs` is installed. HTJ2K comes out as a bare `.j2c` codestream, the form DICOM and cinema pipelines take. Quality 100 makes it lossless. It has nowhere to keep EXIF, XMP or a color profile, so colors are converted to sRGB and the rest is left out.
 
@@ -66,8 +68,10 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | `ssimulacra2` | SSIMULACRA2 perceptual quality metric for `--target-ssimulacra2` | `pip install ssimulacra2` |
 | `ImageHash` | Find similar images, `--dedup-warn` and `--dedup-skip` | `pip install ImageHash` |
 | `imagecodecs` | Jpegli JPEG encoder for `--jpegli`, and HTJ2K output | `pip install imagecodecs` |
+| `resvg-py` | SVG input, transparency kept | `pip install resvg-py` |
+| `pypdfium2` | PDF input, one picture per page | `pip install pypdfium2` |
 
-Run `imgconverter --install-deps` to install all required + optional Python packages, or `pip install -r requirements.txt`. If a format-specific decoder is missing, that family is skipped gracefully and the app logs which are unavailable. `exiftool` is detected automatically when present on `PATH`; pass `--no-exiftool` to disable the tag-copy pass. It needs version 13.68 or newer. With an older one, metadata is copied without it and each file says why.
+Run `imgconverter --install-deps` to install all required + optional Python packages, or `pip install -r requirements.txt`. If a format-specific decoder is missing, that family is skipped and the app logs which are unavailable. A scan also says how many files it left out and what to install for them. `exiftool` is detected automatically when present on `PATH`; pass `--no-exiftool` to disable the tag-copy pass. It needs version 13.68 or newer. With an older one, metadata is copied without it and each file says why.
 
 ## Features
 
@@ -259,6 +263,7 @@ python imgconverter.py --history
 | `--skip-existing` | Skip files where output already exists |
 | `--progressive` | Save JPEGs as progressive |
 | `--chroma-420` | Use 4:2:0 chroma subsampling for JPEG |
+| `--render-dpi` | Draw SVG and PDF sources at this DPI. By default an SVG comes out at its own size and PDF pages at 150 DPI. The window always uses the defaults |
 | `--jpegli` | Write JPEGs with Jpegli, which makes files about 4 to 15% smaller at the same look (needs `imagecodecs`) |
 | `--lossless` | Save WebP in lossless mode |
 | `--srgb` | Convert embedded ICC profiles to sRGB |

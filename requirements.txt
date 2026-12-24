@@ -14,3 +14,5 @@ PyQt6>=6.10
 # watchdog>=6.0              # Lower-latency watch mode events
 # c2pa-python>=0.35          # Native C2PA manifest verification
 # imagecodecs>=2026.11.11    # Jpegli JPEG encoder (--jpegli) and HTJ2K output
+# resvg-py>=0.6.0            # SVG input
+# pypdfium2>=5.16.0          # PDF input, one picture per page
