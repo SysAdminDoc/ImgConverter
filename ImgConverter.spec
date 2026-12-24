@@ -61,6 +61,9 @@ a = Analysis(
     noarchive=False,
     optimize=2,
 )
+# Qt's software OpenGL renderer (20 MB). PyInstaller's Qt hook always collects
+# it, but the app draws with widgets only and never asks for OpenGL.
+a.binaries = [entry for entry in a.binaries if Path(entry[0]).name.lower() != 'opengl32sw.dll']
 pyz = PYZ(a.pure)
 
 exe = EXE(

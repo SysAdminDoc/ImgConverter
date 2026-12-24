@@ -121,6 +121,29 @@ def _suite(interpreter: Path, venv_dir: Path, *, repo_root: Path, env: dict[str,
     return version
 
 
+# Files the packaged app must not carry.
+UNWANTED_IN_BUNDLE = {
+    "opengl32sw.dll": "Qt's software OpenGL renderer; the app never uses OpenGL",
+}
+
+
+def _bundled_names(python: Path, artifact: Path, *, repo_root: Path, env: dict[str, str],
+                   logs: Path, timeout: int) -> list[str]:
+    """The names inside a one-file PyInstaller exe, read from its table of contents."""
+    script = ("import sys\nfrom PyInstaller.archive.readers import CArchiveReader\n"
+              "print('\\n'.join(CArchiveReader(sys.argv[1]).toc))")
+    listed = _run([str(python), "-c", script, str(artifact)], cwd=repo_root, env=env,
+                  log_path=logs / "bundle-contents.log", timeout=timeout)
+    return [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+
+
+def _check_bundle(names: list[str]) -> None:
+    for name in names:
+        reason = UNWANTED_IN_BUNDLE.get(re.split(r"[\\/]", name)[-1].lower())
+        if reason:
+            raise GateError(f"the exe contains {name} ({reason})")
+
+
 def _write_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp")
@@ -406,6 +429,8 @@ def _run_gate(args: argparse.Namespace) -> Path:
             raise GateError(f"PyInstaller did not produce {built_artifact}")
         artifact = output_dir / built_artifact.name
         shutil.copy2(built_artifact, artifact)
+        _check_bundle(_bundled_names(python, artifact, repo_root=repo_root, env=env,
+                                     logs=logs, timeout=gate_timeout))
 
         samples = str(repo_root / "packaging" / "gate_samples.py")
         _run(

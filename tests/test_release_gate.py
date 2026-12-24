@@ -93,3 +93,16 @@ def test_the_gate_takes_more_interpreters_to_test_with():
     gate._run_gate = lambda args: seen.setdefault("args", args) and Path(".")
     gate.main(["--test-python", "py311.exe", "--test-python", "py314.exe"])
     assert seen["args"].test_python == [Path("py311.exe"), Path("py314.exe")]
+
+
+def test_the_gate_refuses_an_exe_with_qt_software_opengl():
+    """The app draws with widgets only; the 20 MB fallback renderer is dead weight."""
+    gate = _release_gate_module()
+    gate._check_bundle(["PyQt6\\Qt6\\bin\\Qt6Gui.dll", "base_library.zip"])
+    with pytest.raises(gate.GateError, match="opengl32sw.dll"):
+        gate._check_bundle(["PyQt6\\Qt6\\bin\\opengl32sw.dll", "PyQt6\\Qt6\\bin\\Qt6Gui.dll"])
+
+
+def test_the_spec_leaves_software_opengl_out():
+    spec = (Path(__file__).resolve().parents[1] / "ImgConverter.spec").read_text(encoding="utf-8")
+    assert "opengl32sw.dll" in spec and "a.binaries = [" in spec
