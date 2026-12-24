@@ -71,7 +71,7 @@ Run `imgconverter --install-deps` to install all required + optional Python pack
 
 - **Persistent five-page workspace** — Convert, History, Watch folders, Plugins, and Tools are always one click away from the local-only navigation rail
 - **First-class operations pages** — inspect redacted batch history, run watch profiles, review exact-hash plugin trust, and manage local utilities without leaving the main window
-- **Command search and sticky actions** — `Ctrl+K` searches every action with disabled-state explanations while scan, convert, and output actions remain anchored at the bottom of the workspace
+- **Command search and sticky actions** — "Search commands" finds every action with disabled-state explanations while scan, convert, and output actions remain anchored at the bottom of the workspace
 - **Batch editing layer** — per-image adjustments (brightness, contrast, saturation, sharpness, blur, hue), tonal toggles (grayscale, sepia, invert), effects (vignette, film grain, color tint), a solid border, one-shot look presets (`--adjust-preset vivid|muted|bw|vintage|cold|warm`), and social-media size presets (`--social instagram-post`, …). Applied across the whole batch, alpha-preserving, and stackable with resize/canvas/watermark
 - **GUI editing controls** — the Advanced options > Batch edits group exposes the same 16 adjustment, effect, border, look-preset, and social-canvas controls as the CLI, with the recipe persisted between launches
 - **Auto format detection** — JPEG for photos, PNG when alpha channel is present

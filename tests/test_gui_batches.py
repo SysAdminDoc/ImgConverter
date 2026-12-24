@@ -611,3 +611,21 @@ def test_the_jpeg_background_is_remembered(window, qtbot):
     finally:
         other.background_edit.setText("white")
         other.close()
+
+
+def test_clearing_history_and_removing_a_profile_happen_at_once_with_undo(window, tmp_path):
+    imgconverter._append_batch_history({"id": "one", "counts": {"success": 3}})
+    window._refresh_history_page()
+    window._clear_history_from_page()
+    assert imgconverter._load_batch_history() == []
+    window._notices["history"].action_btn.click()
+    assert [record["id"] for record in imgconverter._load_batch_history()] == ["one"]
+
+    profiles = [{"source": str(tmp_path / name), "output": str(tmp_path / "out")} for name in ("a", "b")]
+    imgconverter._save_watch_profiles(profiles)
+    window._refresh_watch_page()
+    window.watch_page_table.selectRow(0)
+    window._remove_watch_profile_from_page()
+    assert [p["source"] for p in imgconverter._load_watch_profiles()] == [str(tmp_path / "b")]
+    window._notices["watch"].action_btn.click()
+    assert [p["source"] for p in imgconverter._load_watch_profiles()] == [str(tmp_path / n) for n in "ab"]

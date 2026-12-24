@@ -12599,7 +12599,7 @@ class MainWindow(QMainWindow):
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(8)
         header_layout.addLayout(actions)
-        command_button = QPushButton(self.tr("Search commands    Ctrl+K"))
+        command_button = QPushButton(self.tr("Search commands"))
         command_button.setObjectName("commandSearch")
         command_button.setIcon(_create_line_icon("scan"))
         command_button.clicked.connect(self._open_command_palette)
@@ -13036,21 +13036,32 @@ class MainWindow(QMainWindow):
     def _clear_history_from_page(self):
         if not self._history_records:
             return
-        answer = QMessageBox.question(
-            self,
-            self.tr("Clear Batch History"),
-            self.tr("Delete all redacted batch summaries stored on this device?"),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
         try:
-            _write_batch_history([])
-            self._refresh_history_page()
-            self.status_bar.showMessage(self.tr("Batch history cleared."), 5000)
+            with _batch_history_lock():
+                cleared, status = _read_batch_history_unlocked()
+                if status in {"unsupported", "unreadable"}:
+                    raise OSError(self.tr("the history file couldn't be read, so it was left as it is"))
+                _write_batch_history([])
         except OSError as exc:
             QMessageBox.warning(self, self.tr("Clear Failed"), str(exc))
+            return
+        self._refresh_history_page()
+
+        def undo():
+            self._hide_notice("history")
+            try:
+                with _batch_history_lock():
+                    since, _status = _read_batch_history_unlocked()
+                    _write_batch_history(cleared + since)
+            except OSError as exc:
+                QMessageBox.warning(self, self.tr("Undo Failed"), str(exc))
+            self._refresh_history_page()
+
+        self._show_notice(
+            "history",
+            self.tr("Batch history cleared: {} batches.").format(len(cleared)),
+            self.tr("Undo"), undo,
+        )
 
     def _build_watch_page(self) -> QWidget:
         page, body, actions = self._new_workspace_page(
@@ -13320,20 +13331,27 @@ class MainWindow(QMainWindow):
         source_index, profile = self._selected_watch_profile()
         if source_index is None or profile is None:
             return
-        answer = QMessageBox.question(
-            self,
-            self.tr("Remove Watch Profile"),
-            self.tr("Remove the selected watch profile?"),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
         profiles = _load_watch_profiles()
-        if 0 <= source_index < len(profiles):
-            profiles.pop(source_index)
-            _save_watch_profiles(profiles)
+        if not 0 <= source_index < len(profiles):
+            return
+        removed = profiles.pop(source_index)
+        if not _save_watch_profiles(profiles):
+            self._show_notice("watch", self.tr("The watch profile couldn't be removed. Details are in the log."))
+            return
         self._refresh_watch_page()
+
+        def undo():
+            self._hide_notice("watch")
+            restored = _load_watch_profiles()
+            restored.insert(min(source_index, len(restored)), removed)
+            _save_watch_profiles(restored)
+            self._refresh_watch_page()
+
+        self._show_notice(
+            "watch",
+            self.tr("Removed watch profile: {}.").format(removed.get("source", "")),
+            self.tr("Undo"), undo,
+        )
 
     def _build_plugins_page(self) -> QWidget:
         page, body, actions = self._new_workspace_page(
@@ -13729,7 +13747,7 @@ class MainWindow(QMainWindow):
         commands_card = self._make_tool_card(
             self.tr("Command palette"),
             self.tr("Search every available action and see disabled-state reasons."),
-            "Ctrl+K", "active", "scan",
+            self.tr("Search"), "active", "scan",
             self.tr("Open commands"), self._open_command_palette,
         )
         exports_card = self._make_tool_card(
@@ -14051,10 +14069,10 @@ class MainWindow(QMainWindow):
         self._header_tools.setSpacing(4)
         hdr.addLayout(self._header_tools)
 
-        self.command_search_btn = QPushButton(self.tr("Search commands    Ctrl+K"))
+        self.command_search_btn = QPushButton(self.tr("Search commands"))
         self.command_search_btn.setObjectName("commandSearch")
         self.command_search_btn.setIcon(_create_line_icon("scan"))
-        self.command_search_btn.setToolTip(self.tr("Open the command palette (Ctrl+K)"))
+        self.command_search_btn.setToolTip(self.tr("Open the command palette"))
         self.command_search_btn.clicked.connect(self._open_command_palette)
         self._header_tools.addWidget(self.command_search_btn)
         root.addWidget(header)

@@ -56,6 +56,7 @@ def isolated_batch_history(monkeypatch, tmp_path):
 
     monkeypatch.setattr(imgconverter, "BATCH_HISTORY_PATH", tmp_path / "batch-history.json")
     monkeypatch.setattr(imgconverter, "WATCH_STATE_PATH", tmp_path / "watch-state.sqlite")
+    monkeypatch.setattr(imgconverter, "WATCH_PROFILES_FILE", tmp_path / "watch-profiles.json")
     monkeypatch.setattr(imgconverter, "BATCH_JOURNAL_PATH", tmp_path / "batch-journal.json")
     monkeypatch.setattr(imgconverter, "USER_LOG_PATH", tmp_path / "log" / "imgconverter.log")
     (tmp_path / "log").mkdir()
