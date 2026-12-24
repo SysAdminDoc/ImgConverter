@@ -64,9 +64,8 @@ All notable changes to ImgConverter will be documented in this file.
 - An existing `.xmp`, Live Photo video or depth map next to an output isn't overwritten anymore.
 - A crash or power failure during an in-place run can't leave a photo without its name or with an empty file anymore.
 - In-place runs keep the source when an icon file holds several sizes, when an animation lost frames, or when a plugin's output can't be opened to check it. Phone photos with an HDR gain map count as one picture.
-- The libvips backend refuses cut-off files instead of filling the missing part with gray, handles large rotated photos, and closes WebP sources so they can be moved.
+- The libvips backend refuses cut-off files (an uncompressed TIFF included) instead of filling the missing part with gray or black, handles large rotated photos, and closes WebP sources so they can be moved.
 - Exported pages get normal file permissions. On Windows with Python 3.13 only the current user could open them.
-- Photos with camera or GPS details couldn't be saved as LZW or Deflate TIFF ("Error setting from dictionary"). They can now, and the details are kept.
 - `--strip-metadata`, `--strip-gps` and `--strip-device` now remove what they name in every format. JPEG XL kept GPS and serial numbers, XMP kept its own copy of the location, and a Google Photos sidecar put it back. Live Photo videos and HDR originals aren't copied along when you strip.
 - Colors stay right with `--strip-metadata`. The image is converted to sRGB before its color profile is dropped.
 - Outputs made with ExifTool installed no longer carry a "Rotate 180" tag, and `--srgb` no longer gets the old color profile back.
@@ -94,8 +93,7 @@ All notable changes to ImgConverter will be documented in this file.
 - A motion photo stays in place when only its picture could be converted. Its video used to be lost without a word, and lossless recompress dropped it too. Recompress now keeps the video, the HDR layer and every extra picture in the file.
 - A cursor file with several sizes stays in place, like icons already did.
 - An edit you save while an in-place batch is replacing that photo is never overwritten.
-- The libvips backend refuses an uncompressed TIFF that's cut off. It used to fill the missing part with black.
-- Compressed TIFF output works for photos from most cameras. It used to fail with "Error setting from dictionary". TIFF output also keeps the XMP block, which holds copyright, ratings and keywords, with or without ExifTool.
+- Compressed TIFF output (LZW or Deflate) works for photos with camera or GPS details. It used to fail with "Error setting from dictionary", and now the details are kept. TIFF output also keeps the XMP block, which holds copyright, ratings and keywords, with or without ExifTool.
 - Lossless recompress with GPS or device removal keeps the IPTC caption and copyright. It only takes out the place names or the program name.
 - GPS removal also covers a few more places: GeoRSS points, DJI rangefinder targets, shot locations, and the place names Panasonic, Leica, Ricoh, Samsung and Nikon cameras write into their maker notes. Device removal covers camera firmware, camera labels, flash models and the names of editing programs.
 - Removing metadata converts photos with a linear color profile to normal sRGB, even when the profile's name starts with "sRGB". They used to come out far too dark.
