@@ -3020,7 +3020,7 @@ def _undo_exiftool(dst: Path) -> bool:
 try:
     from PyQt6.QtCore import (
         Qt, QThread, pyqtSignal, QTimer, QSettings, QSize, QUrl, QLocale,
-        QTranslator,
+        QTranslator, QPointF, QRectF,
     )
     from PyQt6.QtGui import (
         QFont, QColor, QPalette, QIcon, QPixmap, QPainter, QPainterPath, QPen, QAction,
@@ -3053,7 +3053,7 @@ except ImportError:
 
     QThread = QMainWindow = QWidget = _Stub
     pyqtSignal = _signal_stub
-    Qt = QSettings = QSize = QUrl = QLocale = QTranslator = _Stub
+    Qt = QSettings = QSize = QUrl = QLocale = QTranslator = QPointF = QRectF = _Stub
     QFont = QColor = QPalette = QIcon = QPixmap = QPainter = QPainterPath = QPen = QAction = _Stub
     QDragEnterEvent = QDropEvent = QShortcut = QKeySequence = _Stub
     QApplication = QVBoxLayout = QHBoxLayout = QStackedWidget = _Stub
@@ -8271,23 +8271,252 @@ class _ThumbnailLoader(QThread):
                         img, DecodeResourcePolicy(), load=True,
                     )
                     img.thumbnail((sz, sz), Image.Resampling.LANCZOS)
-                    rgb = img if img.mode == "RGBA" else _reduce_depth(img).convert("RGB")
-                    from PyQt6.QtGui import QImage
-                    if rgb.mode == "RGBA":
-                        data = rgb.tobytes("raw", "RGBA")
-                        qimg = QImage(
-                            data, rgb.width, rgb.height, rgb.width * 4,
-                            QImage.Format.Format_RGBA8888,
-                        ).copy()
-                    else:
-                        data = rgb.tobytes("raw", "RGB")
-                        qimg = QImage(
-                            data, rgb.width, rgb.height, rgb.width * 3,
-                            QImage.Format.Format_RGB888,
-                        ).copy()
-                    self.thumbnail_ready.emit(str(path), qimg)
+                    self.thumbnail_ready.emit(str(path), _qimage_from_picture(img))
             except Exception:
                 pass
+
+
+def _qimage_from_picture(img: Image.Image):
+    """Copy a decoded picture into a QImage with an explicit row stride."""
+    from PyQt6.QtGui import QImage
+    rgb = img if img.mode == "RGBA" else _reduce_depth(img).convert("RGB")
+    if rgb.mode == "RGBA":
+        data = rgb.tobytes("raw", "RGBA")
+        return QImage(data, rgb.width, rgb.height, rgb.width * 4, QImage.Format.Format_RGBA8888).copy()
+    data = rgb.tobytes("raw", "RGB")
+    return QImage(data, rgb.width, rgb.height, rgb.width * 3, QImage.Format.Format_RGB888).copy()
+
+
+class _PreviewEncodeWorker(QThread):
+    """Encode one file with the batch settings, for the compare view."""
+    encoded = pyqtSignal(int, object, object, object, str)  # request, result, after, before, error
+
+    def __init__(self, request: int, src: Path, opts: "ConvertOptions", out_dir: Path, load_source: bool):
+        super().__init__()
+        self._request = request
+        self._src = src
+        self._opts = opts
+        self._out_dir = out_dir
+        self._load_source = load_source
+
+    def run(self):
+        before = after = None
+        try:
+            if self._load_source:
+                img, _meta = _open_image(self._src)
+                with img:
+                    before = _qimage_from_picture(ImageOps.exif_transpose(img))
+            result = convert_file(self._src, self._out_dir, opts=self._opts)
+            if result.success and not result.skipped and result.dst:
+                img, _meta = _open_image(result.dst)
+                with img:
+                    after = _qimage_from_picture(img)
+        except Exception as exc:  # shown in the dialog, never swallowed
+            self.encoded.emit(self._request, None, None, before, str(exc))
+            return
+        self.encoded.emit(self._request, result, after, before, "")
+
+
+class _CompareView(QWidget):
+    """The original left of the divider and the output right of it, under one zoom and pan."""
+
+    HANDLE = 10  # pixels either side of the divider that grab it
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.before: QPixmap | None = None
+        self.after: QPixmap | None = None
+        self.divider = 0.5        # share of the width left of the divider
+        self.zoom = 1.0           # 1.0 fits the whole picture
+        self.pan = QPointF(0, 0)  # picture offset in widget pixels
+        self._drag: str | None = None
+        self._last = QPointF(0, 0)
+        self.setMinimumSize(320, 240)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("Before and after comparison")
+        self.setAccessibleDescription("Original left of the divider, converted output right of it")
+
+    def image_rect(self) -> QRectF:
+        if self.before is None or self.before.isNull():
+            return QRectF()
+        width, height = self.before.width(), self.before.height()
+        scale = min(self.width() / width, self.height() / height) * self.zoom
+        return QRectF(
+            (self.width() - width * scale) / 2 + self.pan.x(),
+            (self.height() - height * scale) / 2 + self.pan.y(),
+            width * scale, height * scale,
+        )
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(CAT["crust"]))
+        if self.before is None:
+            painter.setPen(QColor(CAT["subtext0"]))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.tr("Loading..."))
+            return
+        target = self.image_rect()
+        split = self.width() * self.divider
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.zoom < 4)
+        for pixmap, clip in (
+            (self.before, QRectF(0, 0, split, self.height())),
+            (self.after, QRectF(split, 0, self.width() - split, self.height())),
+        ):
+            if pixmap is None:
+                continue
+            painter.save()
+            painter.setClipRect(clip)
+            painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
+            painter.restore()
+        pen = QPen(QColor(CAT["text"]))
+        pen.setWidth(2)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(split, 0), QPointF(split, self.height()))
+        painter.setBrush(QColor(CAT["blue"]))
+        painter.drawEllipse(QPointF(split, self.height() / 2), 7, 7)
+
+    def _near_divider(self, x: float) -> bool:
+        return abs(x - self.width() * self.divider) <= self.HANDLE
+
+    def mousePressEvent(self, event):
+        position = event.position()
+        self._drag = "divider" if self._near_divider(position.x()) else "pan"
+        self._last = position
+
+    def mouseMoveEvent(self, event):
+        position = event.position()
+        if self._drag == "divider":
+            self.divider = min(1.0, max(0.0, position.x() / max(1, self.width())))
+        elif self._drag == "pan":
+            self.pan += position - self._last
+            self._last = position
+        else:
+            self.setCursor(
+                Qt.CursorShape.SplitHCursor if self._near_divider(position.x())
+                else Qt.CursorShape.OpenHandCursor
+            )
+            return
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+
+    def wheelEvent(self, event):
+        steps = event.angleDelta().y() / 120
+        old = self.image_rect()
+        if not steps or old.isNull():
+            return
+        self.zoom = min(32.0, max(1.0, self.zoom * 1.25 ** steps))
+        if self.zoom == 1.0:
+            self.pan = QPointF(0, 0)
+        else:  # keep the point under the pointer where it is
+            position = event.position()
+            fx = (position.x() - old.x()) / old.width()
+            fy = (position.y() - old.y()) / old.height()
+            new = self.image_rect()
+            self.pan += QPointF(
+                position.x() - (new.x() + fx * new.width()),
+                position.y() - (new.y() + fy * new.height()),
+            )
+        self.update()
+
+    def keyPressEvent(self, event):
+        step = {Qt.Key.Key_Left: -0.05, Qt.Key.Key_Right: 0.05}.get(event.key())
+        if step is None:
+            super().keyPressEvent(event)
+            return
+        self.divider = min(1.0, max(0.0, self.divider + step))
+        self.update()
+
+
+class CompareDialog(QDialog):
+    """Show one file before and after conversion, re-encoding as quality changes."""
+
+    def __init__(self, src: Path, options_for: Callable[[int], "ConvertOptions"], quality: int, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(self.tr("Compare: {}").format(src.name))
+        self._src = src
+        self._options_for = options_for
+        self._scratch = tempfile.TemporaryDirectory(prefix="imgconverter-compare-")
+        self._request = 0
+        self._workers: list[_PreviewEncodeWorker] = []
+        self.last_result: ConvertResult | None = None
+
+        self.view = _CompareView(self)
+        self.before_label = QLabel(self.tr("Before: {}").format(_fmt_size(_size_or_zero(src))))
+        self.after_label = QLabel(self.tr("After: encoding..."))
+        self.after_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.quality_slider = QSlider(Qt.Orientation.Horizontal)
+        self.quality_slider.setRange(1, 100)
+        self.quality_slider.setValue(quality)
+        self.quality_slider.setAccessibleName(self.tr("Preview quality"))
+        self.quality_value = QLabel(str(quality))
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self._encode)
+        self.quality_slider.valueChanged.connect(lambda value: (self.quality_value.setText(str(value)), self._timer.start()))
+
+        sizes = QHBoxLayout()
+        sizes.addWidget(self.before_label)
+        sizes.addStretch(1)
+        sizes.addWidget(self.after_label)
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel(self.tr("Quality")))
+        controls.addWidget(self.quality_slider, 1)
+        controls.addWidget(self.quality_value)
+        hint = QLabel(self.tr("Drag the divider to compare. Scroll to zoom both sides, drag to pan."))
+        hint.setObjectName("hintLabel")
+        layout = QVBoxLayout(self)
+        layout.addLayout(sizes)
+        layout.addWidget(self.view, 1)
+        layout.addLayout(controls)
+        layout.addWidget(hint)
+        self.resize(960, 680)
+        self._encode()
+
+    def _encode(self):
+        self._request += 1
+        out_dir = Path(tempfile.mkdtemp(dir=self._scratch.name))
+        worker = _PreviewEncodeWorker(
+            self._request, self._src, self._options_for(self.quality_slider.value()),
+            out_dir, load_source=self.view.before is None and self._request == 1,
+        )
+        worker.encoded.connect(self._on_encoded)
+        self._workers = [w for w in self._workers if w.isRunning()] + [worker]
+        self.after_label.setText(self.tr("After: encoding..."))
+        worker.start()
+
+    def _on_encoded(self, request: int, result, after, before, error: str):
+        if before is not None:
+            self.view.before = QPixmap.fromImage(before)
+        if request != self._request:
+            self.view.update()
+            return  # a newer quality is on its way
+        self.last_result = result
+        if error or result is None:
+            self.after_label.setText(self.tr("After: couldn't encode ({})").format(error))
+        elif result.skipped:
+            self.view.after = None
+            self.after_label.setText(self.tr("After: a batch would skip this file ({})").format(result.error or "; ".join(result.warnings)))
+        elif not result.success:
+            self.view.after = None
+            self.after_label.setText(self.tr("After: failed ({})").format(result.error))
+        else:
+            self.view.after = QPixmap.fromImage(after) if after is not None else None
+            share = result.size_after / result.size_before * 100 if result.size_before else 0
+            self.after_label.setText(self.tr("After ({}): {}, {}% of the original").format(
+                (result.format or result.dst.suffix.lstrip(".")).upper(), _fmt_size(result.size_after), f"{share:.0f}",
+            ))
+        self.view.update()
+
+    def done(self, code):
+        self._timer.stop()
+        for worker in self._workers:
+            worker.wait()  # a deleted running thread ends the app
+        self._workers = []
+        self._scratch.cleanup()
+        super().done(code)
 
 
 class _SortKeyItem(QTableWidgetItem):
@@ -12374,6 +12603,7 @@ class MainWindow(QMainWindow):
         self._dedup_worker = None
         self._undo_worker: _UndoWorker | None = None
         self._old_loaders: list[_ThumbnailLoader] = []
+        self._compare_dialog: CompareDialog | None = None
         self._suggested_output = ""
         self._used_up_scan = None  # the list an in-place batch made out of date
         self._resumable: tuple[Path, list[Path]] | None = None  # a journal and its files left
@@ -15309,6 +15539,10 @@ class MainWindow(QMainWindow):
         self._review_table.horizontalHeader().sortIndicatorChanged.connect(lambda *_: self._thumb_timer.start())
         self._review_viewport = self._review_table.viewport()
         self._review_viewport.installEventFilter(self)
+        self._review_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._review_table.customContextMenuRequested.connect(self._review_table_menu)
+        self._review_table.cellDoubleClicked.connect(lambda row, _column: self._compare_review_row(row))
+        self._review_table.setToolTip(self.tr("Double-click a file, or right-click it, to compare it before and after"))
         self._review_table.setDragEnabled(True)
         self._review_table.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self._review_table.startDrag = self._review_table_start_drag
@@ -17055,12 +17289,23 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError):
             pass  # Network drives or unmounted paths may not support disk_usage
 
+        opts = self._gui_convert_options(fmt, in_place, max_decoded_bytes)
+        # The settings on screen go with the batch, so they're back after a crash.
+        self._save_state()
+        files = self._scan_result.files
+        if self._resumable and set(self._resumable[1]) <= set(files):
+            _delete_batch_journal(self._resumable[0])
+        self._start_batch(
+            files, Path(dst), opts, self.workers_spin.value(),
+            ["first", "all", "animate"][self.frames_combo.currentIndex()],
+        )
+
+    def _gui_convert_options(self, fmt: str, in_place: bool, max_decoded_bytes: int) -> ConvertOptions:
         resize_mode = "none"
         if self.resize_chk.isChecked():
             resize_mode = "max_dim" if self.resize_combo.currentIndex() == 0 else "scale"
-
         edit_values = self._gui_edit_values()
-        opts = ConvertOptions(
+        return ConvertOptions(
             fmt=fmt,
             jpeg_quality=self.quality_slider.value(),
             preserve_metadata=self.meta_combo.currentIndex() != 3,
@@ -17114,15 +17359,35 @@ class MainWindow(QMainWindow):
             border_width=edit_values["border_width"],
             border_color=edit_values["border_color"],
         )
-        # The settings on screen go with the batch, so they're back after a crash.
-        self._save_state()
-        files = self._scan_result.files
-        if self._resumable and set(self._resumable[1]) <= set(files):
-            _delete_batch_journal(self._resumable[0])
-        self._start_batch(
-            files, Path(dst), opts, self.workers_spin.value(),
-            ["first", "all", "animate"][self.frames_combo.currentIndex()],
-        )
+
+    def _open_compare(self, src: Path):
+        def options_for(quality: int) -> ConvertOptions:
+            fmt = self._fmt_values[self.fmt_combo.currentIndex()] if hasattr(self, "_fmt_values") else "auto"
+            budget = _parse_size_spec(self.max_decoded_bytes_edit.text().strip()) or DEFAULT_MAX_DECODED_BYTES
+            return replace(
+                self._gui_convert_options(fmt, False, budget),
+                jpeg_quality=quality, quality_mode=None, in_place=False, skip_existing=False,
+                preserve_structure=False, base_dir=None, name_template=None, prefix="", suffix="",
+                only_if_smaller_pct=None, emit_xmp_sidecar=False, keep_dates=False,
+            )
+
+        if self._compare_dialog is not None:
+            self._compare_dialog.close()
+        self._compare_dialog = CompareDialog(src, options_for, self.quality_slider.value(), self)
+        self._compare_dialog.show()
+
+    def _compare_review_row(self, row: int):
+        item = self._review_table.item(row, 0)
+        if item is not None and item.data(Qt.ItemDataRole.UserRole):
+            self._open_compare(Path(item.data(Qt.ItemDataRole.UserRole)))
+
+    def _review_table_menu(self, pos):
+        row = self._review_table.rowAt(pos.y())
+        if row < 0:
+            return
+        menu = QMenu(self)
+        menu.addAction(self.tr("Compare before and after"), lambda: self._compare_review_row(row))
+        menu.exec(self._review_table.viewport().mapToGlobal(pos))
 
     def _offer_resume(self):
         """Offer the newest batch that stopped before it was done."""
@@ -17989,6 +18254,8 @@ class MainWindow(QMainWindow):
         self._stop_thumbnails()
         for loader in self._old_loaders:
             loader.wait(10000)
+        if self._compare_dialog is not None:
+            self._compare_dialog.close()
         for profile_run in self.findChildren(_RunNowWorker):
             profile_run.stop()
             if not profile_run.wait(10000):

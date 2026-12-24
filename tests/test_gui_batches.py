@@ -223,6 +223,46 @@ def test_quality_targets_checks_and_json_reports_work_from_the_window(window, tm
     assert report["files"][0]["size_out"] == 40
 
 
+def test_compare_shows_both_sizes_with_a_divider_one_zoom_and_live_quality(window, qtbot, tmp_path):
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtGui import QWheelEvent
+    from PyQt6.QtWidgets import QApplication
+
+    source = tmp_path / "noise.png"
+    Image.frombytes("RGB", (96, 64), os.urandom(96 * 64 * 3)).save(source)
+    window.fmt_combo.setCurrentIndex(window._fmt_values.index("jpeg"))
+    window.quality_slider.setValue(90)
+    window._populate_review_table([source])
+    window._compare_review_row(0)
+    dialog = window._compare_dialog
+    qtbot.waitUntil(lambda: dialog.view.after is not None and dialog.view.before is not None, timeout=20000)
+    assert dialog.before_label.text().startswith("Before: ")
+    assert dialog.after_label.text().startswith("After (JPEG): ")
+    first_size = dialog.last_result.size_after
+
+    view = dialog.view
+    width, middle = view.width(), view.height() // 2
+    qtbot.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(width // 2, middle))
+    qtbot.mouseMove(view, QPoint(width // 4, middle))
+    qtbot.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(width // 4, middle))
+    assert view.divider == pytest.approx(0.25, abs=0.01)
+
+    QApplication.sendEvent(view, QWheelEvent(
+        QPointF(width * 0.75, middle), QPointF(width * 0.75, middle), QPoint(), QPoint(0, 240),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+    ))
+    assert view.zoom > 1.5  # one zoom draws both sides
+    grab = QPoint(width * 3 // 4, middle)
+    qtbot.mousePress(view, Qt.MouseButton.LeftButton, pos=grab)
+    qtbot.mouseMove(view, grab + QPoint(30, 20))
+    qtbot.mouseRelease(view, Qt.MouseButton.LeftButton, pos=grab + QPoint(30, 20))
+    assert view.pan != QPointF(0, 0) and view.divider == pytest.approx(0.25, abs=0.01)
+
+    dialog.quality_slider.setValue(10)
+    qtbot.waitUntil(lambda: dialog.last_result.size_after < first_size, timeout=20000)
+    dialog.close()
+
+
 def test_finding_similar_images_ends_its_thread_before_deleting_it(
     window, qtbot, tmp_path, monkeypatch,
 ):
