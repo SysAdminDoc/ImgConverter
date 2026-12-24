@@ -673,6 +673,38 @@ def _style_block(stylesheet: str, selector: str) -> str:
     return "" if match is None else match.group("body")
 
 
+def test_checkboxes_have_a_visible_outline_and_check_mark(qtbot, tmp_path, monkeypatch):
+    import imgconverter
+    from PyQt6.QtGui import QColor
+    from PyQt6.QtWidgets import QCheckBox, QVBoxLayout, QWidget
+
+    monkeypatch.setattr(imgconverter, "USER_CACHE_DIR", tmp_path)
+    panel = QWidget()
+    qtbot.addWidget(panel)
+    panel.setStyleSheet(imgconverter._style_with_check_mark())
+    layout = QVBoxLayout(panel)
+    boxes = {state: QCheckBox("Convert in place") for state in ("off", "on", "disabled")}
+    for box in boxes.values():
+        layout.addWidget(box)
+    boxes["on"].setChecked(True)
+    boxes["disabled"].setEnabled(False)
+    panel.resize(240, 120)
+    shot = panel.grab().toImage()
+    page = imgconverter.CAT["base"]
+
+    def indicator(box):
+        top = box.geometry().top()
+        return [QColor(shot.pixel(x, y)).name() for x in range(box.geometry().left(), box.geometry().left() + 22)
+                for y in range(top, top + box.height())]
+
+    for state, box in boxes.items():
+        assert max(_contrast_ratio(color, page) for color in indicator(box)) >= 3, state
+    blue, mark = imgconverter.CAT["blue"], imgconverter.CAT["crust"]
+    checked = indicator(boxes["on"])
+    assert checked.count(blue) > 20
+    assert sum(_contrast_ratio(color, blue) > 3 and color != page for color in checked) > 5
+
+
 class TestStylesheetAccessibility:
 
     def test_readable_stylesheet_pairs_meet_wcag_aa(self):
@@ -4098,12 +4130,6 @@ class TestQtAccessibility:
         import imgconverter
 
         assert self.window.findChildren(imgconverter.QShortcut) == []
-
-    def test_checkbox_indicator_uses_native_check_glyph(self):
-        import imgconverter
-
-        assert "QCheckBox::indicator:checked" not in imgconverter.STYLESHEET
-        assert "QCheckBox:focus" in imgconverter.STYLESHEET
 
     def test_scan_button_is_keyboard_activatable(self):
         w = self.window

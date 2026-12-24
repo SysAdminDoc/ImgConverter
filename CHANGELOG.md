@@ -99,6 +99,7 @@ All notable changes to ImgConverter will be documented in this file.
 - Batches of thousands of files no longer slow down as they go. Progress is added to the end of a file per batch instead of rewriting one big file for every step, and a second batch no longer replaces the record of the first, so `--resume` can still pick up an older one.
 - Two crashes at the same moment no longer overwrite each other's crash log.
 - Camera RAW files come out brighter, with the right mid-tones. They were developed with the video (BT.709) curve and then treated as sRGB, which made every RAW conversion darker than it should be.
+- Checkboxes that are off now have a visible outline. Before, an option that was off looked like plain text, the one that replaces originals included. Checked boxes are filled blue with a check mark, and disabled ones are dimmer but still visible.
 
 ### Security
 

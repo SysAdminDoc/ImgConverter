@@ -3544,8 +3544,25 @@ QCheckBox:disabled {{
     color: {CAT['subtext1']};
 }}
 QCheckBox::indicator {{
-    width: 18px;
-    height: 18px;
+    width: 14px;
+    height: 14px;
+    border: 2px solid {CAT['overlay2']};
+    border-radius: 4px;
+    background-color: {CAT['crust']};
+}}
+QCheckBox::indicator:hover, QCheckBox::indicator:focus {{
+    border-color: {CAT['lavender']};
+}}
+QCheckBox::indicator:checked {{
+    background-color: {CAT['blue']};
+    border-color: {CAT['blue']};
+}}
+QCheckBox::indicator:disabled {{
+    background-color: {CAT['base']};
+    border-color: {CAT['overlay0']};
+}}
+QCheckBox::indicator:checked:disabled {{
+    background-color: {CAT['overlay0']};
 }}
 QCheckBox:focus {{
     color: {CAT['lavender']};
@@ -8583,6 +8600,37 @@ def _save_crash_log(details: str) -> Path | None:
     except OSError:
         return None
     return path
+
+
+def _style_with_check_mark() -> str:
+    """The stylesheet, with a check mark. A checkbox with a styled outline loses Qt's own."""
+    from PyQt6.QtCore import QPointF
+    from PyQt6.QtGui import QPolygonF
+
+    folder = USER_CACHE_DIR / "style"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return STYLESHEET
+    for scale, name in ((1, "check.png"), (2, "check@2x.png")):
+        pixmap = QPixmap(14 * scale, 14 * scale)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(CAT["crust"]), 2.2 * scale)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.drawPolyline(QPolygonF([
+            QPointF(3 * scale, 7.5 * scale), QPointF(6 * scale, 10.5 * scale),
+            QPointF(11 * scale, 3.5 * scale),
+        ]))
+        painter.end()
+        if not pixmap.save(str(folder / name), "PNG"):
+            return STYLESHEET
+    return STYLESHEET + (
+        f'QCheckBox::indicator:checked {{ image: url("{(folder / "check.png").as_posix()}"); }}\n'
+    )
 
 
 def _install_crash_handler(show: Callable[[str, Path | None], None]) -> None:
@@ -20470,7 +20518,7 @@ def main():
 
     app.setWindowIcon(branding_icon)
     app.setStyle("Fusion")
-    app.setStyleSheet(STYLESHEET)
+    app.setStyleSheet(_style_with_check_mark())
 
     # Dark palette fallback
     palette = QPalette()
