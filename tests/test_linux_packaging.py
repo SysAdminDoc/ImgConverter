@@ -17,6 +17,7 @@ def _load(name):
     return module
 
 
+ROOT = LINUX.parents[1]
 desktop_entry = _load("desktop_entry")
 build_in_vm = _load("build_in_vm")
 check_bundle = _load("check_bundle")
@@ -40,6 +41,23 @@ def test_the_desktop_entry_opens_files_and_names_each_type_once():
     listed = types[:-1].split(";")
     assert len(listed) == len(set(listed))
     assert {"image/jpeg", "image/heif", "image/heic", "image/jxl", "image/x-adobe-dng"} <= set(listed)
+
+
+def test_the_metainfo_names_this_release_and_a_screenshot_in_the_repo():
+    import re
+    import xml.etree.ElementTree as ET
+
+    version = re.search(r'^APP_VERSION = "([0-9.]+)"', (ROOT / "imgconverter.py").read_text(encoding="utf-8"), re.M)[1]
+    released = re.search(rf"^## \[v{re.escape(version)}\] — (\d{{4}}-\d{{2}}-\d{{2}})$",
+                         (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
+    component = ET.parse(LINUX / "io.github.SysAdminDoc.ImgConverter.metainfo.xml").getroot()
+
+    newest = component.find("releases/release")
+    assert newest is not None, "add a <release> for each version, newest first"
+    assert (newest.get("version"), newest.get("date")) == (version, released[1])
+    image = component.find("screenshots/screenshot/image").text
+    prefix = "https://raw.githubusercontent.com/SysAdminDoc/ImgConverter/master/"
+    assert image.startswith(prefix) and (ROOT / image.removeprefix(prefix)).is_file()
 
 
 def test_the_guest_runs_the_build_once_and_reports_back():

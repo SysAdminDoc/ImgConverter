@@ -25,4 +25,13 @@
     <category>Graphics</category>
   </categories>
   <content_rating type="oars-1.1"/>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The Convert page, ready for a batch</caption>
+      <image>https://raw.githubusercontent.com/SysAdminDoc/ImgConverter/master/screenshot.png</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="3.9.3" date="2026-08-12"/>
+  </releases>
 </component>
