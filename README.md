@@ -118,7 +118,7 @@ Run `imgconverter --install-deps` to install all required + optional Python pack
 - **TIFF compression** — None, LZW, or Deflate when TIFF output is selected
 - **PNG compression level** — adjustable 1–9 for PNG output (default 6)
 - **Recent directories** — dropdown of last 10 source directories for quick re-access
-- **Metadata preservation** — EXIF, ICC color profiles, XMP
+- **Metadata preservation** — EXIF, ICC color profiles, XMP, and PNG text such as AI image prompts, ComfyUI workflows and comments. PNG text is kept as it's stored when the output is PNG. Other formats can't hold it, and the log says so.
 - **Parallel conversion** — 1–32 workers via ThreadPoolExecutor
 - **Recursive scanning** — processes entire directory trees
 - **Folder structure preservation** — mirrors source layout in output (optional)

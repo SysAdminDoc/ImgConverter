@@ -727,3 +727,30 @@ def test_exiftool_older_than_13_68_is_never_given_a_photo(tmp_path, monkeypatch)
     assert result.success
     assert "-tagsFromFile" not in asked.read_text(encoding="utf-8")
     assert [note for note in result.warnings if "copied without ExifTool" in note and "13.68" in note]
+
+
+def test_png_text_chunks_survive_png_output_and_go_with_strip(tmp_workdir, exiftool):
+    """tEXt, zTXt and iTXt come through PNG to PNG as stored; strip removes them."""
+    import imgconverter
+    from PIL import Image, PngImagePlugin
+
+    info = PngImagePlugin.PngInfo()
+    info.add_text("parameters", "a lighthouse at dusk, Steps: 30")
+    info.add_text("Comment", "scanned in 1998 " * 20, zip=True)
+    info.add_itxt("workflow", '{"nodes": [{"id": 1, "type": "KSampler"}]}', zip=True)
+    src = tmp_workdir / "render.png"
+    Image.new("RGB", (64, 48), (200, 120, 40)).save(src, pnginfo=info)
+    stored = imgconverter._png_text_chunks(src)
+    assert [kind for kind, _data in stored] == [b"tEXt", b"zTXt", b"iTXt"]
+
+    result = convert_file(src, tmp_workdir / "out", fmt="png", sepia=True)
+    assert result.success, result.error
+    assert imgconverter._png_text_chunks(result.dst) == stored
+
+    result = convert_file(src, tmp_workdir / "bare", fmt="png", sepia=True, preserve_metadata=False)
+    assert result.success, result.error
+    assert imgconverter._png_text_chunks(result.dst) == []
+
+    result = convert_file(src, tmp_workdir / "web", fmt="webp")
+    assert result.success, result.error
+    assert any("can't store PNG text (Comment, parameters, workflow)" in w for w in result.warnings)

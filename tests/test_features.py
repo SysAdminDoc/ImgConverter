@@ -2023,7 +2023,7 @@ class TestQualityTargeting:
         Image.fromarray(noise, "RGB").save(src)
         result = convert_file(
             src, tmp_workdir / "out", fmt="jpeg", quality_mode=("target-kb", 200.0),
-            strip_metadata=True, use_exiftool=False,
+            preserve_metadata=False, use_exiftool=False,
         )
         assert result.success, result.error
         note = next(w for w in result.warnings if "quality-mode" in w)

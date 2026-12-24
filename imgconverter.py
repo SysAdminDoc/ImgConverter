@@ -2297,6 +2297,47 @@ def _output_metadata(
     return kept
 
 
+PNG_TEXT_CHUNKS = (b"tEXt", b"zTXt", b"iTXt")
+
+
+def _png_text_chunks(src: Path, limit: int = 16 << 20) -> list[tuple[bytes, bytes]]:
+    """Every text chunk of a PNG file, as it's stored, except the XMP packet.
+
+    AI image tools keep their prompt and workflow here, and other programs a
+    comment or a title. Pillow merges them into one dict and loses which
+    were compressed, so they're copied as raw chunks.
+    """
+    chunks: list[tuple[bytes, bytes]] = []
+    total = 0
+    try:
+        with open(src, "rb") as fp:
+            if fp.read(8) != b"\x89PNG\r\n\x1a\n":
+                return []
+            while len(head := fp.read(8)) == 8:
+                size, kind = int.from_bytes(head[:4], "big"), head[4:8]
+                if kind == b"IEND":
+                    break
+                if kind in PNG_TEXT_CHUNKS and total + size <= limit:
+                    data = fp.read(size)
+                    if data.split(b"\0", 1)[0] != b"XML:com.adobe.xmp":
+                        chunks.append((kind, data))
+                        total += size
+                    fp.seek(4, 1)
+                else:
+                    fp.seek(size + 4, 1)
+    except OSError:
+        return []
+    return chunks
+
+
+def _png_text_left_out(meta: dict, fmt_pil: str, result: "ConvertResult") -> None:
+    """Say so when PNG text chunks can't go into the output format."""
+    if fmt_pil != "PNG" and (chunks := meta.get("png_text")):
+        names = sorted({data.split(b"\0", 1)[0].decode("latin-1") for _kind, data in chunks})
+        shown = ", ".join(names[:4]) + (f" and {len(names) - 4} more" if len(names) > 4 else "")
+        _warn(result, f"metadata: {fmt_pil} can't store PNG text ({shown}), so it was left out")
+
+
 def _metadata_save_args(fmt_pil: str, meta: dict) -> dict:
     """Pillow arguments that embed ``meta`` in one format."""
     arguments = {key: meta[key] for key in ("exif", "icc_profile") if meta.get(key)}
@@ -2307,6 +2348,10 @@ def _metadata_save_args(fmt_pil: str, meta: dict) -> dict:
             text = PngImagePlugin.PngInfo()
             text.add_itxt("XML:com.adobe.xmp", meta["xmp"].decode("utf-8", "replace"))
             arguments["pnginfo"] = text
+    if fmt_pil == "PNG" and meta.get("png_text"):
+        text = arguments.setdefault("pnginfo", PngImagePlugin.PngInfo())
+        for kind, data in meta["png_text"]:
+            text.add(kind, data)
     return arguments
 
 
@@ -2866,6 +2911,9 @@ EXIFTOOL_NEVER_COPY = (
     # Descriptions of a video or HDR layer that the output doesn't have.
     "--XMP-GCamera:MotionPhoto*", "--XMP-GCamera:MicroVideo*",
     "--XMP-GContainer:all", "--XMP-hdrgm:all",
+    # PNG text chunks are copied as stored by the encoder. ExifTool would
+    # write compressed ones back uncompressed.
+    "--PNG:all",
 )
 EXIFTOOL_STRIP = {
     "gps": (
@@ -6559,6 +6607,8 @@ def _open_image(
             meta["xmp"] = xmp
         if iptc := img.info.get("iptc") or img.info.get("photoshop"):
             meta["iptc"] = iptc
+        if img.format == "PNG" and (text := _png_text_chunks(src)):
+            meta["png_text"] = text
         try:
             maker = img.getexif().get(0x927C)
             if maker:
@@ -7819,6 +7869,7 @@ def convert_file(
             if old_img is not img:
                 old_img.close()
             save_kwargs = _metadata_save_args(out_fmt, meta)
+            _png_text_left_out(meta, out_fmt, result)
 
             # Format-specific options
             if out_fmt == "JPEG":
