@@ -347,6 +347,8 @@ Parser, GUI, and README parity is guarded by `build_cli_parity_matrix()` and the
 
 Decode resource limits apply before and during source materialization across Pillow, HEIF, RAW, animated, and trusted-plugin decoders. The defaults are 64 million pixels, 512 MiB of estimated decoded pixels, and 256 frames. A limit failure is reported per file with stable error code `1001`; `--max-decode-seconds 0` leaves the time budget disabled.
 
+Camera RAW and single-frame JPEG XL files are decoded in a helper process. It gets three times the decoded-bytes limit as memory (at least 2 GiB) and three minutes per file, or the `--max-decode-seconds` value when one is set. A file that crashes or hangs its decoder fails alone with a message saying so. Set `IMGCONVERTER_DECODE_IN_PROCESS=1` to decode in the main process instead.
+
 Trusted plugins may register decoder, encoder, and storage shapes from `PLUGINS.md`. File plugins are pinned by file SHA-256, and package entry-point plugins are pinned by a digest of their installed module and distribution metadata files. Registered decoders are included in scans, registered encoders can be selected with `--format <fmt>` or from the GUI format menu, and registered storage schemes appear in the startup support summary.
 
 Plugin hooks use API version `1` and capability schema `1`. A hook-bearing

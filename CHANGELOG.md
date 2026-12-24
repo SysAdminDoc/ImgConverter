@@ -108,6 +108,7 @@ All notable changes to ImgConverter will be documented in this file.
 
 - ExifTool older than 13.68 is no longer used. Versions 13.20 to 13.67 can run code hidden in a photo's tags while copying them (CVE-2026-151084). With an older ExifTool, metadata is copied without it and each file says that 13.68 or newer is needed.
 - An imported preset can no longer save itself outside the preset folder or turn on in-place mode. Its name is cut down to safe characters, and a preset made for in-place mode is imported with it off and a note saying so.
+- Camera RAW and JPEG XL files are decoded in a separate helper process with a memory limit and a three-minute time limit. A damaged file that crashes or hangs the decoder now fails on its own with a clear message, and the rest of the batch carries on. RAW support needs rawpy 0.28.0 or newer.
 
 ## [v3.9.3] — 2026-08-12
 

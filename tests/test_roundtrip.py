@@ -89,6 +89,8 @@ def test_raw_input_roundtrips_through_the_rawpy_decoder(tmp_workdir, monkeypatch
 
     monkeypatch.setattr(imgconverter, "HAS_RAWPY", True)
     monkeypatch.setattr(imgconverter, "rawpy", FakeRawPy)
+    # The stand-in only exists in this process.
+    monkeypatch.setattr(imgconverter, "ISOLATE_DECODERS", False)
     result = convert_file(source, tmp_workdir / "out", fmt="png")
 
     assert result.success, result.error
@@ -98,6 +100,28 @@ def test_raw_input_roundtrips_through_the_rawpy_decoder(tmp_workdir, monkeypatch
     assert calls["closed"] is True
     with Image.open(result.dst) as output:
         assert output.size == (8, 6)
+
+
+@pytest.mark.skipif(not HAS_JXL, reason="pillow-jxl-plugin missing")
+def test_a_decoder_that_crashes_or_hangs_fails_only_that_file(rgb_image, tmp_workdir):
+    import os
+    import time
+    import imgconverter
+    from PIL import Image
+
+    limit = imgconverter.DECODE_HELPER_MIN_MEMORY
+    with pytest.raises(imgconverter._DecoderStopped, match="stopped unexpectedly on a.dng"):
+        imgconverter._run_in_decoder_helper(os._exit, (3,), limit, 60, "a.dng")
+    with pytest.raises(imgconverter.DecodeResourceLimitError, match="b.jxl was still decoding"):
+        imgconverter._run_in_decoder_helper(time.sleep, (60,), limit, 2, "b.jxl")
+
+    source = tmp_workdir / "next.jxl"
+    rgb_image.save(source)
+    result = convert_file(source, tmp_workdir / "out", fmt="png")
+    assert result.success, result.error
+    assert imgconverter._DECODE_HELPERS, "the JPEG XL file was decoded in a helper"
+    with Image.open(result.dst) as output:
+        assert output.size == rgb_image.size
 
 
 def test_auto_rgb_selects_jpeg(rgb_image, tmp_workdir):

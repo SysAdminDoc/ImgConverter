@@ -85,7 +85,7 @@ DEP_FLOORS = {
     "PIL":          ("Pillow",             "13.0.0"),
     "pillow_heif":  ("pillow-heif",        "1.9.0"),
     "PyQt6":        ("PyQt6",              "6.10"),
-    "rawpy":        ("rawpy",              "0.27.0"),    # optional
+    "rawpy":        ("rawpy",              "0.28.0"),    # optional
     "pillow_jxl":   ("pillow-jxl-plugin",  "1.3.6"),     # optional
     "c2pa":         ("c2pa-python",        "0.35"),       # optional
     "watchdog":     ("watchdog",           "6.0"),        # optional
@@ -6033,6 +6033,218 @@ def _finalize_metadata_report(result: ConvertResult, after: dict[str, bool],
         result.warnings.append("metadata dropped: " + ", ".join(dropped))
 
 
+# LibRaw and libjxl are native code. A damaged file can crash them or keep
+# them busy forever, so they run in helper processes and a bad file fails alone.
+ISOLATE_DECODERS = os.environ.get("IMGCONVERTER_DECODE_IN_PROCESS", "") != "1"
+DECODE_HELPER_SECONDS = 180.0
+DECODE_HELPER_MIN_MEMORY = 2 << 30
+_DECODE_HELPERS: list = []
+_DECODE_HELPERS_LOCK = threading.Lock()
+
+
+class _DecoderStopped(RuntimeError):
+    """A helper process died while it decoded a file."""
+
+
+def _cap_own_memory(limit: int) -> None:
+    """Make allocations past ``limit`` bytes fail in this process."""
+    if os.name != "nt":
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+        return
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    job = kernel32.CreateJobObjectW(None, None)
+    limits = Extended()
+    limits.BasicLimitInformation.LimitFlags = 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    limits.ProcessMemoryLimit = limit
+    if not (
+        job
+        and kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+        and kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _decode_helper_main(conn, limit: int) -> None:
+    """A helper process: run one decode at a time until the pipe closes."""
+    try:
+        _cap_own_memory(limit)
+    except (OSError, ValueError) as exc:
+        # The cap is a safety net. Decoding still works without it.
+        print(f"[decoder] memory cap not set: {exc}", file=sys.stderr)
+    while True:
+        try:
+            request = conn.recv()
+        except (EOFError, OSError):
+            return
+        func, args = request
+        try:
+            header, data = func(*args)
+        except Exception as exc:
+            kinds = [kind.__name__ for kind in type(exc).__mro__]
+            conn.send(("error", kinds, str(exc) or kinds[0]))
+            continue
+        conn.send(("ok", header))
+        conn.send_bytes(data)
+
+
+class _DecodeHelper:
+    def __init__(self, limit: int):
+        context = multiprocessing.get_context("spawn")
+        self.limit = limit
+        self.conn, child = context.Pipe()
+        self.process = context.Process(
+            target=_decode_helper_main, args=(child, limit), daemon=True,
+            name="imgconverter-decoder",
+        )
+        self.process.start()
+        child.close()
+
+    def stop(self) -> None:
+        self.conn.close()
+        if self.process.is_alive():
+            self.process.kill()
+        self.process.join(5)
+
+
+def _rebuilt_error(kinds: list, text: str, limit: int) -> Exception:
+    """The helper's error as the same kind of exception, where that's possible."""
+    import builtins
+    if "DecodeResourceLimitError" in kinds:
+        return DecodeResourceLimitError(text)
+    if "MemoryError" in kinds:
+        return DecodeResourceLimitError(
+            f"max-decoded-bytes exceeded: decoding needed more than {limit >> 20:,} MB")
+    if "UnidentifiedImageError" in kinds:
+        return UnidentifiedImageError(text)
+    for name in kinds:
+        kind = getattr(builtins, name, None)
+        if isinstance(kind, type) and issubclass(kind, Exception):
+            try:
+                return kind(text)
+            except TypeError:
+                continue
+    return RuntimeError(text)
+
+
+def _run_in_decoder_helper(func, args: tuple, limit: int, seconds: float, what: str):
+    """Run ``func(*args)`` in a helper; it returns ``(header, bytes)``."""
+    helper = None
+    with _DECODE_HELPERS_LOCK:
+        for at, idle in enumerate(_DECODE_HELPERS):
+            if idle.limit == limit and idle.process.is_alive():
+                helper = _DECODE_HELPERS.pop(at)
+                break
+    if helper is None:
+        try:
+            helper = _DecodeHelper(limit)
+        except OSError as exc:
+            print(f"[decoder] no helper process ({exc}); decoding {what} here", file=sys.stderr)
+            return func(*args)
+    keep = False
+    try:
+        try:
+            helper.conn.send((func, args))
+            reply = helper.conn.recv() if helper.conn.poll(seconds) else None
+            data = helper.conn.recv_bytes() if reply and reply[0] == "ok" else b""
+        except (EOFError, OSError):
+            helper.process.join(5)
+            code = helper.process.exitcode
+            shown = f"{code:#x}" if isinstance(code, int) and code > 255 else code
+            raise _DecoderStopped(
+                f"the decoder stopped unexpectedly on {what} (exit code {shown})") from None
+        if reply is None:
+            raise DecodeResourceLimitError(
+                f"max-decode-seconds exceeded: {what} was still decoding after {seconds:g}s, "
+                "so it was stopped")
+        if reply[0] == "error":
+            keep = "MemoryError" not in reply[1]
+            raise _rebuilt_error(reply[1], reply[2], limit)
+        keep = True
+        return reply[1], data
+    finally:
+        if keep:
+            with _DECODE_HELPERS_LOCK:
+                _DECODE_HELPERS.append(helper)
+        else:
+            helper.stop()
+
+
+def _decode_isolated(func, src: str, policy: "DecodeResourcePolicy"):
+    """Run a native decoder in a helper process unless this is already a child."""
+    if not ISOLATE_DECODERS or multiprocessing.parent_process() is not None:
+        return func(src, policy)
+    seconds = policy.max_decode_seconds if policy.max_decode_seconds > 0 else DECODE_HELPER_SECONDS
+    limit = max(DECODE_HELPER_MIN_MEMORY, 3 * policy.max_decoded_bytes + (512 << 20))
+    return _run_in_decoder_helper(func, (src, policy), limit, seconds, Path(src).name)
+
+
+def _decode_raw_pixels(src: str, policy: "DecodeResourcePolicy"):
+    """Develop a RAW file. Returns ``(header, pixel bytes)``."""
+    started_at = time.perf_counter()
+    raw = None
+    try:
+        raw = rawpy.imread(src)
+        width = height = None
+        sizes = getattr(raw, "sizes", None)
+        if sizes is not None:
+            width = getattr(sizes, "width", None)
+            height = getattr(sizes, "height", None)
+        if not width or not height:
+            raw_shape = getattr(getattr(raw, "raw_image", None), "shape", ())
+            if len(raw_shape) >= 2:
+                height, width = raw_shape[:2]
+        if width and height:
+            _check_decode_resource_budget(
+                (int(width), int(height)), "RGB", 1, policy, started_at,
+            )
+        # rawpy's default curve is BT.709's. Everything after this treats
+        # the pixels as sRGB, so they need its curve.
+        rgb = raw.postprocess(use_camera_wb=True, output_bps=8, gamma=(2.4, 12.92))
+    finally:
+        if raw is not None:
+            raw.close()
+    return ("RGB", (int(rgb.shape[1]), int(rgb.shape[0])), {}, {}, None), rgb.tobytes()
+
+
+def _decode_picture_pixels(src: str, policy: "DecodeResourcePolicy"):
+    """Decode a one-frame picture. Returns ``(None, b"")`` for animations."""
+    started_at = time.perf_counter()
+    with _open_picture(src) as img:
+        if int(getattr(img, "n_frames", 1) or 1) > 1:
+            return None, b""
+        facts = _pixel_facts(img, Path(src))
+        _enforce_decode_resource_policy(img, policy, started_at=started_at, load=True)
+        info = {
+            key: value for key, value in img.info.items()
+            if isinstance(value, (bytes, str, int, float, bool, tuple, list, dict, type(None)))
+        }
+        return (img.mode, img.size, info, facts, img.format), img.tobytes()
+
+
 def _open_image(
     src: Path, policy: DecodeResourcePolicy | None = None,
 ) -> tuple[Image.Image, dict]:
@@ -6065,40 +6277,31 @@ def _open_image(
         return img, meta
 
     if suffix in RAW_EXTS and HAS_RAWPY:
-        raw = None
-        try:
-            raw = rawpy.imread(str(src))
-            width = height = None
-            sizes = getattr(raw, "sizes", None)
-            if sizes is not None:
-                width = getattr(sizes, "width", None)
-                height = getattr(sizes, "height", None)
-            if not width or not height:
-                raw_shape = getattr(getattr(raw, "raw_image", None), "shape", ())
-                if len(raw_shape) >= 2:
-                    height, width = raw_shape[:2]
-            if width and height:
-                _check_decode_resource_budget(
-                    (int(width), int(height)), "RGB", 1, policy, started_at,
-                )
-            # rawpy's default curve is BT.709's. Everything after this treats
-            # the pixels as sRGB, so they need its curve.
-            rgb = raw.postprocess(use_camera_wb=True, output_bps=8, gamma=(2.4, 12.92))
-        finally:
-            if raw is not None:
-                raw.close()
-        img = Image.fromarray(rgb)
+        header, data = _decode_isolated(_decode_raw_pixels, str(src), policy)
+        img = Image.frombytes(header[0], header[1], data)
         _enforce_decode_resource_policy(img, policy, started_at=started_at, load=True)
         # RAW files don't carry EXIF through rawpy — metadata not available
         return img, meta
 
+    img = None
+    if suffix in JXL_EXTS and HAS_JXL:
+        header, data = _decode_isolated(_decode_picture_pixels, str(src), policy)
+        if header is not None:
+            mode, size, info, facts, kind = header
+            img = Image.frombytes(mode, size, data)
+            img.info.update(info)
+            img.format = kind
+            meta.update(facts)
+    decoded = img is not None
     # Everything else goes through Pillow (+ plugins: pillow-heif, pillow-jxl)
-    img = _open_picture(src)
+    if img is None:
+        img = _open_picture(src)
     try:
-        meta.update(_pixel_facts(img, src))
-        # Image.open() is lazy; load() makes the policy cover the actual
-        # decompression rather than only the container header.
-        _enforce_decode_resource_policy(img, policy, started_at=started_at, load=True)
+        if not decoded:
+            meta.update(_pixel_facts(img, src))
+            # Image.open() is lazy; load() makes the policy cover the actual
+            # decompression rather than only the container header.
+            _enforce_decode_resource_policy(img, policy, started_at=started_at, load=True)
 
         # Extract metadata from Pillow's info dict
         if exif := _exif_from_image(img):
