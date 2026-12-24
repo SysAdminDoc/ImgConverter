@@ -4133,9 +4133,21 @@ def _open_picture(source, types: tuple[str, ...] | None = None) -> Image.Image:
             ("", ""))
         if right and set(_types_for(right)) & set(types):
             raise  # the right type, but damaged
+        kind = f"{'an' if name[:1] in ('A', 'E', 'i', 'I') else 'a'} {name} file"
+        # Saved under the wrong name, often by a browser or a phone. It opens
+        # with that one type's decoder, never with whatever Pillow would guess.
+        usable = [name for name in _types_for(right) if name in Image.OPEN] if right else []
+        if usable:
+            try:
+                picture = Image.open(source, formats=usable)
+            except UnidentifiedImageError:
+                pass
+            else:
+                picture.info["content_note"] = f"{Path(source).name} is {kind}"
+                return picture
         text = f"content doesn't match {ending}"
         if name:
-            text += f": it's {'an' if name[0] in 'AEiI' else 'a'} {name} file"
+            text += f": it's {kind}"
         if right:
             text += f". Rename it to {right} to convert it"
         raise UnidentifiedImageError(text) from None
@@ -7147,6 +7159,8 @@ def convert_file(
         _enforce_decode_resource_policy(
             img, policy, started_at=decode_started,
         )
+        if note := img.info.pop("content_note", None):
+            _warn(result, note)
         result.dimensions_in = tuple(map(int, img.size))
         left_out = _pictures_left_out(img, src)
         hdr_layer = _has_hdr_layer(img, src)

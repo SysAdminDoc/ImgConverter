@@ -53,15 +53,12 @@ def test_a_renamed_file_is_refused(tmp_path, no_ghostscript, fmt, ending, backen
     ("AVIF", ".jpg", ".avif", "an AVIF file"),
     ("TIFF", ".webp", ".tif", "a TIFF file"),
 ])
-def test_the_message_says_what_the_file_is(tmp_path, fmt, named, right, kind):
+def test_a_file_named_as_another_type_converts_as_what_it_is(tmp_path, fmt, named, right, kind):
     source = tmp_path / f"photo{named}"
     source.write_bytes(_picture(fmt))
-    options = ConvertOptions(fmt=_target(fmt))
-    result = convert_file(source, tmp_path / "out", opts=options)
-    assert f"content doesn't match {named}: it's {kind}. Rename it to {right}" in result.error
-
-    renamed = source.rename(source.with_suffix(right))
-    assert convert_file(renamed, tmp_path / "out", opts=options).success
+    result = convert_file(source, tmp_path / "out", opts=ConvertOptions(fmt=_target(fmt)))
+    assert result.success, result.error
+    assert f"photo{named} is {kind}" in result.warnings
 
 
 @pytest.mark.parametrize("head, kind", [(b"%PDF-1.7\n", "a PDF file"), (b"GIF89a", "a GIF file"),
