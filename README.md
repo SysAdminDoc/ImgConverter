@@ -150,7 +150,7 @@ Dependencies are explicit and are not installed silently at startup. Run `python
 
 GitHub release binaries are unsigned until platform signing infrastructure is available. Each release includes `SHA256SUMS`, per-binary `.sha256`, `.dependencies.txt`, `.sbom.json`, and `.provenance.json` files so downloads can be verified before use.
 
-Before publishing a local release candidate, run `python packaging/release_gate.py`. The gate uses a temporary virtual environment with the runtime, all optional, and development floors, runs the full suite, builds the unsigned PyInstaller artifact, smoke-tests `--version`, `--format-matrix`, `--backend-info`, and a representative conversion, then writes `dist/release-gate/release-manifest.json`, `SHA256SUMS`, dependency/SBOM/provenance evidence, and step logs. Its temporary environment and build directories are removed automatically.
+Before publishing a local release candidate, run `python packaging/release_gate.py`. The gate uses a temporary virtual environment with the runtime, all optional, and development floors, runs the full suite, builds the unsigned PyInstaller artifact, smoke-tests `--version`, `--format-matrix`, `--backend-info`, and a representative conversion, then writes `dist/release-gate/release-manifest.json`, `SHA256SUMS`, dependency/SBOM/provenance evidence, and step logs. The suite also has to pass on the oldest and newest Python the package claims, so pass those interpreters too: `python packaging/release_gate.py --test-python <python3.11> --test-python <python3.14>`. The gate fails when either end wasn't tested, and the manifest lists every version it ran on. Its temporary environment and build directories are removed automatically.
 
 ## Usage
 

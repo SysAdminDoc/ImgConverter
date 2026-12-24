@@ -69,3 +69,27 @@ def test_release_gate_needs_exiftool(tmp_path, monkeypatch):
     with pytest.raises(gate.GateError, match="ExifTool"):
         gate._run_gate(args)
     assert not (tmp_path / "release").exists()
+
+
+def test_the_claimed_python_versions_are_the_tested_range():
+    """Classifiers start at requires-python, and the gate wants both ends tested."""
+    import tomllib
+
+    gate = _release_gate_module()
+    repo_root = Path(__file__).resolve().parents[1]
+    claimed = gate._claimed_versions(repo_root)
+    project = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert claimed[0] == project["requires-python"].removeprefix(">=")
+    assert claimed == sorted(claimed, key=lambda v: tuple(map(int, v.split("."))))
+    assert "3.15" not in claimed  # pillow-jxl-plugin can't be installed there, so .[all] fails
+
+    assert gate._untested_ends(claimed, {"3.12"}) == [claimed[0], claimed[-1]]
+    assert gate._untested_ends(claimed, {claimed[0], claimed[-1]}) == []
+
+
+def test_the_gate_takes_more_interpreters_to_test_with():
+    gate = _release_gate_module()
+    seen = {}
+    gate._run_gate = lambda args: seen.setdefault("args", args) and Path(".")
+    gate.main(["--test-python", "py311.exe", "--test-python", "py314.exe"])
+    assert seen["args"].test_python == [Path("py311.exe"), Path("py314.exe")]

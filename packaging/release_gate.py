@@ -92,6 +92,35 @@ def _run(
     return completed
 
 
+def _claimed_versions(repo_root: Path) -> list[str]:
+    """The Python versions pyproject.toml's classifiers claim, oldest first."""
+    text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    found = set(re.findall(r'"Programming Language :: Python :: (3\.\d+)"', text))
+    return sorted(found, key=lambda version: tuple(map(int, version.split("."))))
+
+
+def _untested_ends(claimed: list[str], tested: set[str]) -> list[str]:
+    """The oldest and newest claimed versions the suite hasn't run on."""
+    ends = dict.fromkeys(claimed[:1] + claimed[-1:])
+    return [version for version in ends if version not in tested]
+
+
+def _suite(interpreter: Path, venv_dir: Path, *, repo_root: Path, env: dict[str, str],
+           logs: Path, basetemp: Path, timeout: int) -> str:
+    """Install .[all,dev] for one more Python and run the suite. Returns its X.Y version."""
+    _run([str(interpreter), "-m", "venv", str(venv_dir)],
+         cwd=repo_root, env=env, log_path=logs / f"venv-{venv_dir.name}.log", timeout=timeout)
+    python = _venv_python(venv_dir)
+    version = _run([str(python), "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+                   cwd=repo_root, env=env, log_path=logs / f"version-{venv_dir.name}.log",
+                   timeout=timeout).stdout.strip()
+    _run([str(python), "-m", "pip", "install", "--disable-pip-version-check", ".[all,dev]"],
+         cwd=repo_root, env=env, log_path=logs / f"pip-all-dev-{version}.log", timeout=timeout)
+    _run([str(python), "-m", "pytest", "-q", "--basetemp", str(basetemp)],
+         cwd=repo_root, env=env, log_path=logs / f"pytest-{version}.log", timeout=timeout)
+    return version
+
+
 def _write_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp")
@@ -348,6 +377,18 @@ def _run_gate(args: argparse.Namespace) -> Path:
             log_path=logs / "pytest.log",
             timeout=gate_timeout,
         )
+        tested = {"%d.%d" % sys.version_info[:2]}
+        for number, interpreter in enumerate(args.test_python or []):
+            tested.add(_suite(
+                Path(interpreter), temporary_root / f"venv-extra-{number}", repo_root=repo_root,
+                env=env, logs=logs, basetemp=temporary_root / f"pytest-extra-{number}",
+                timeout=gate_timeout))
+        claimed = _claimed_versions(repo_root)
+        if missing := _untested_ends(claimed, tested):
+            raise GateError(
+                f"pyproject.toml claims Python {claimed[0]} to {claimed[-1]}, but the suite "
+                f"didn't run on {' or '.join(missing)}. Pass those interpreters with --test-python, "
+                f"or drop the versions that don't pass from the classifiers.")
 
         stage_dist = temporary_root / "dist"
         stage_build = temporary_root / "build"
@@ -476,6 +517,7 @@ def _run_gate(args: argparse.Namespace) -> Path:
             "artifact": evidence[artifact.name],
             "evidence": evidence,
             "smoke": smoke_results,
+            "tested_python": sorted(tested, key=lambda v: tuple(map(int, v.split(".")))),
             "unsigned": True,
         }
         _write_json(output_dir / "release-manifest.json", manifest)
@@ -502,6 +544,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS,
         help="timeout in seconds for each isolated install/test/build step",
+    )
+    parser.add_argument(
+        "--test-python", type=Path, action="append", metavar="PYTHON",
+        help="also run the suite with this interpreter (repeat it). The oldest and newest "
+             "versions pyproject.toml claims must both be tested.",
     )
     args = parser.parse_args(argv)
     try:
