@@ -2014,6 +2014,21 @@ class TestQualityTargeting:
         )
         assert any("quality-mode" in w for w in result.warnings)
 
+    def test_target_kb_measures_the_file_it_writes(self, tmp_workdir):
+        import numpy as np
+        from PIL import Image
+
+        noise = np.random.default_rng(3).integers(0, 256, (300, 400, 3), dtype=np.uint8)
+        src = tmp_workdir / "grainy.bmp"
+        Image.fromarray(noise, "RGB").save(src)
+        result = convert_file(
+            src, tmp_workdir / "out", fmt="jpeg", quality_mode=("target-kb", 200.0),
+            strip_metadata=True, use_exiftool=False,
+        )
+        assert result.success, result.error
+        note = next(w for w in result.warnings if "quality-mode" in w)
+        assert f"size={result.size_after}B" in note
+
     def test_target_ssimulacra2_binary_search(self, tmp_workdir):
         """--target-ssimulacra2 should binary-search and produce a quality-mode warning."""
         img = Image.new("RGB", (128, 128))

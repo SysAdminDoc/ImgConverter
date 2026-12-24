@@ -5928,10 +5928,9 @@ def _binary_search_quality(
     best_metric = 0.0
     met = False  # a try that reaches the target replaces every try that missed it
     lo, hi = qmin, qmax
-    # Strip unstable optimize/subsampling combos that can throw "broken data
-    # stream" on high-entropy probe images; they re-apply in the final save.
-    search_kwargs = {k: v for k, v in base_kwargs.items()
-                     if k not in ("quality", "optimize")}
+    # The same settings as the final save, so a size target measures the
+    # file that's really written.
+    search_kwargs = {k: v for k, v in base_kwargs.items() if k != "quality"}
     for _ in range(max_iters):
         q = (lo + hi) // 2
         if q < qmin or q > qmax:
