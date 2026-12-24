@@ -26,6 +26,7 @@ All notable changes to ImgConverter will be documented in this file.
 
 ### Fixed
 
+- Size and quality targets (`--target-kb`, `--target-psnr`, `--target-ssimulacra2`) could save at quality 72 and report "not achieved" when another quality would have met the target. The search kept its first miss over every later hit. On a 100-image test set, a SSIMULACRA2 target of 70 was met for 50 images before and for all 100 now.
 - In-place runs could lose photos. Workers that wanted the same output name overwrote each other, and both originals were then deleted. Every output now claims its own name.
 - Multi-page TIFF, HEIC bursts, animations and stereo photos kept only their first picture in an in-place run while the source was deleted. The source now stays, and the result says "kept original: 1 of 3 frames written".
 - Lossless recompress, animated output, page exports and the libvips backend no longer write over other files or their own source. Every path writes a temp file, decodes it completely, and only then gives it a real name.

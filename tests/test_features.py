@@ -2061,6 +2061,36 @@ class TestQualityTargeting:
 # ── 7. Only-if-smaller ────────────────────────────────────────────────────────
 
 
+    def test_search_keeps_a_later_try_that_meets_the_target(self, rgb_image, monkeypatch):
+        """The first try missing the target used to be kept over every later one that met it."""
+        import io
+        import imgconverter
+
+        class Probe:
+            tried = []
+
+            def save(self, buf, fmt, **kwargs):
+                self.tried.append(kwargs["quality"])
+                rgb_image.save(buf, fmt, **kwargs)
+
+        monkeypatch.setattr(imgconverter, "_ssimulacra2_score", lambda a, b: float(a.tried[-1]))
+        quality, _size, score = imgconverter._binary_search_quality(
+            Probe(), "JPEG", 80.0, "target-ssimulacra2", {"subsampling": 0})
+        assert quality >= 80 and score >= 80.0
+
+        noisy = Image.effect_noise((160, 120), 60).convert("RGB")
+
+        def size_at(q):
+            buf = io.BytesIO()
+            noisy.save(buf, "JPEG", quality=q, subsampling=0)
+            return buf.tell()
+
+        assert size_at(72) > size_at(60)
+        limit_kb = size_at(60) / 1024
+        quality, size, _kb = imgconverter._binary_search_quality(
+            noisy, "JPEG", limit_kb, "target-kb", {"subsampling": 0})
+        assert size <= limit_kb * 1024 and quality == 60
+
 class TestOnlyIfSmaller:
 
     def test_output_discarded_when_not_smaller(self, rgb_image, tmp_workdir):

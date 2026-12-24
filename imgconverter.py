@@ -5858,6 +5858,7 @@ def _binary_search_quality(
     best_q = qmax
     best_size = -1
     best_metric = 0.0
+    met = False  # a try that reaches the target replaces every try that missed it
     lo, hi = qmin, qmax
     # Strip unstable optimize/subsampling combos that can throw "broken data
     # stream" on high-entropy probe images; they re-apply in the final save.
@@ -5877,11 +5878,12 @@ def _binary_search_quality(
         size_kb = cur_size / 1024.0
         if mode == "target-kb":
             if size_kb <= target:
-                if q > best_q or best_size < 0:
+                if not met or q > best_q:
                     best_q, best_size, best_metric = q, cur_size, size_kb
+                met = True
                 lo = q + 1
             else:
-                if best_size < 0:
+                if not met and (best_size < 0 or cur_size < best_size):
                     best_q, best_size, best_metric = q, cur_size, size_kb
                 hi = q - 1
         elif mode == "target-psnr":
@@ -5889,11 +5891,12 @@ def _binary_search_quality(
             with _open_picture(buf, (out_fmt,)) as decoded:
                 metric = _psnr(img, decoded)
             if metric >= target:
-                if q < best_q or best_size < 0:
+                if not met or q < best_q:
                     best_q, best_size, best_metric = q, cur_size, metric
+                met = True
                 hi = q - 1
             else:
-                if best_size < 0:
+                if not met and (best_size < 0 or metric > best_metric):
                     best_q, best_size, best_metric = q, cur_size, metric
                 lo = q + 1
         else:  # target-ssimulacra2
@@ -5901,11 +5904,12 @@ def _binary_search_quality(
             with _open_picture(buf, (out_fmt,)) as decoded:
                 metric = _ssimulacra2_score(img, decoded)
             if metric >= target:
-                if q < best_q or best_size < 0:
+                if not met or q < best_q:
                     best_q, best_size, best_metric = q, cur_size, metric
+                met = True
                 hi = q - 1
             else:
-                if best_size < 0:
+                if not met and (best_size < 0 or metric > best_metric):
                     best_q, best_size, best_metric = q, cur_size, metric
                 lo = q + 1
         if lo > hi:
