@@ -4771,12 +4771,26 @@ def _publish_frames(frames: list[tuple[Path, Path]]) -> list[Path]:
 
 
 def _move_to_trash(path: Path) -> tuple[bool, Path | None]:
-    """Move a file to the Recycle Bin. Returns (moved, where it is now)."""
-    if not HAS_PYQT6:
+    """Move a file to the Recycle Bin. Returns (moved, where it is now).
+
+    Only QtCore is needed, so this works on a server without display
+    libraries, where the window's QtGui and QtWidgets won't load.
+    """
+    try:
+        from PyQt6.QtCore import QFile
+    except ImportError:
         return False, None
-    from PyQt6.QtCore import QFile
     moved, where = QFile.moveToTrash(str(path))
     return bool(moved), Path(where) if where else None
+
+
+def _not_recycled_reason() -> str:
+    """Why a file couldn't go to the Recycle Bin, as the result shows it."""
+    try:
+        from PyQt6.QtCore import QFile  # noqa: F401
+    except ImportError:
+        return f"it couldn't be moved to the {TRASH_NAME}, which needs PyQt6 (pip install PyQt6)"
+    return f"it couldn't be moved to the {TRASH_NAME}"
 
 
 def _drop_trash_record(trashed: Path) -> None:
@@ -4846,17 +4860,16 @@ def _replace_source(
     another conversion can't take the name in between. Returns why the source
     was kept, or an empty string.
     """
-    not_recycled = f"it couldn't be moved to the {TRASH_NAME}"
     mode = stat.S_IMODE(src.stat().st_mode)
     try:
         spare = _second_name(src)
     except OSError as exc:
         _diag_log(f"no second name for {src.name}: {exc}", level="WARNING")
-        return not_recycled
+        return _not_recycled_reason()
     moved, trashed = _move_to_trash(spare)
     if not moved:
         _drop_second_name(spare, src, mode)
-        return not_recycled
+        return _not_recycled_reason()
 
     def forget_trashed() -> None:
         """Nothing happened to the source, so its extra copy isn't needed."""
@@ -5019,7 +5032,7 @@ def _settle_source(
                 result=result, source_delete="deleted",
             )
             return
-        keep_reason = keep_reason or f"it couldn't be moved to the {TRASH_NAME}"
+        keep_reason = keep_reason or _not_recycled_reason()
     _keep_source(result, keep_reason)
     committed("retained")
 

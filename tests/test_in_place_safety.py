@@ -23,6 +23,8 @@ from imgconverter import (
 )
 from tests.conftest import fake_trash_in
 
+REAL_MOVE_TO_TRASH = imgconverter._move_to_trash
+
 
 def _color(number: int) -> tuple[int, int, int]:
     return (number * 2, 255 - number * 2, (number * 37) % 256)
@@ -298,6 +300,39 @@ def test_a_read_only_source_can_be_replaced(tmp_path, rgb_image, name):
     assert src.exists() and not os.access(src, os.W_OK)
     assert result.dst == src or not result.dst.exists()
     src.chmod(0o644)
+
+
+def test_the_recycle_bin_needs_only_qtcore(tmp_path, monkeypatch, rgb_image):
+    import sys
+    import PyQt6.QtCore
+
+    trash = tmp_path / "bin"
+    trash.mkdir()
+
+    class QFile:
+        @staticmethod
+        def moveToTrash(name):
+            target = trash / Path(name).name
+            os.replace(name, target)
+            return True, str(target)
+
+    # QtGui and QtWidgets didn't load, so the window can't start.
+    monkeypatch.setattr(imgconverter, "HAS_PYQT6", False)
+    monkeypatch.setattr(imgconverter, "_move_to_trash", REAL_MOVE_TO_TRASH)
+    monkeypatch.setattr(PyQt6.QtCore, "QFile", QFile)
+    src = tmp_path / "photo.jpg"
+    rgb_image.save(src)
+    result = convert_file(src, tmp_path, opts=ConvertOptions(fmt="jpeg", in_place=True, sepia=True))
+    assert result.success, result.error
+    assert result.src_replaced and result.dst == src, result.warnings
+    assert result.src_trash_path.parent == trash
+    assert sorted(p.name for p in tmp_path.glob("*.jpg")) == ["photo.jpg"]
+
+    monkeypatch.setitem(sys.modules, "PyQt6.QtCore", None)
+    other = tmp_path / "other.jpg"
+    rgb_image.save(other)
+    result = convert_file(other, tmp_path, opts=ConvertOptions(fmt="jpeg", in_place=True, sepia=True))
+    assert "needs PyQt6" in result.src_kept_reason
 
 
 def _die_while_publishing(src: Path, out: Path):
