@@ -12,7 +12,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _qt_probe(tmp_path: Path, locale: str, *, persist_locale: bool = False) -> dict:
+def _qt_probe(tmp_path: Path, locale: str, *, persist_locale: bool = False, min_done: float | None = None) -> dict:
     profile = tmp_path / "profile"
     profile.mkdir()
     environment = os.environ.copy()
@@ -32,6 +32,8 @@ import imgconverter
 
 settings_file = Path(PROFILE_PATH) / "settings.ini"
 imgconverter._app_settings = lambda: QSettings(str(settings_file), QSettings.Format.IniFormat)
+if MIN_THRESHOLD is not None:
+    setattr(imgconverter, "GUI_LOC" "ALE_MIN_DONE", MIN_THRESHOLD)
 
 app = QApplication([])
 active, catalog = imgconverter._install_gui_translator(app, LOCALE)
@@ -51,7 +53,7 @@ print(json.dumps({
     "saved_preference": imgconverter._gui_locale_preference(),
 }))
 window.deleteLater()
-""".replace("PERSIST_LOCALE", repr(persist_locale)).replace("PROFILE_PATH", repr(str(profile))).replace("LOCALE", repr(locale))
+""".replace("MIN_THRESHOLD", repr(min_done)).replace("PERSIST_LOCALE", repr(persist_locale)).replace("PROFILE_PATH", repr(str(profile))).replace("LOCALE", repr(locale))
     completed = subprocess.run(
         [sys.executable, "-c", probe],
         cwd=REPO_ROOT,
@@ -78,8 +80,17 @@ def test_translation_assets_and_workflow_are_shipped():
     assert "lrelease" in localize_script
 
 
+def test_an_unfinished_catalog_is_not_offered(tmp_path):
+    payload = _qt_probe(tmp_path, "es-MX")
+
+    assert payload["active"] == "en"
+    assert payload["workflow"] == "Ready to scan"
+    assert payload["language_actions"] == ["English", "System default"]
+
+
 def test_spanish_catalog_translates_status_dialog_accessibility_and_keyboard_flow(tmp_path):
-    payload = _qt_probe(tmp_path, "es-MX", persist_locale=True)
+    # The pipeline itself, as it works once the catalog is done.
+    payload = _qt_probe(tmp_path, "es-MX", persist_locale=True, min_done=0.0)
 
     assert payload["active"] == "es"
     assert payload["catalog"].endswith("translations\\imgconverter_es.qm")

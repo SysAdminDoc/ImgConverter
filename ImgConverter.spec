@@ -17,6 +17,7 @@ runpy.run_path(str(Path(SPECPATH) / 'tools' / 'third_party_notices.py'), run_nam
 
 datas = [('icon.png', '.'), ('icon.ico', '.'), ('THIRD_PARTY_NOTICES.txt', '.')]
 datas.append(('translations/imgconverter_es.qm', 'translations'))
+datas.append(('translations/catalogs.json', 'translations'))
 binaries = []
 hiddenimports = []
 

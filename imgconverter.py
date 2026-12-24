@@ -58,6 +58,8 @@ GUI_LOCALE_OPTIONS = (
 )
 GUI_LOCALE_NAMES = {code: label for code, label in GUI_LOCALE_OPTIONS}
 GUI_LOCALE_SETTING = "gui_locale"
+# A half-done catalog mixes two languages on every page, so it isn't offered.
+GUI_LOCALE_MIN_DONE = 0.95
 
 # Structured exit-code matrix — documented in README + man-page-style.
 # CI / cron / Ansible scripts can branch on these without parsing log output.
@@ -3093,15 +3095,48 @@ def _system_gui_locale() -> str:
         return "en"
 
 
+def _catalog_completeness() -> dict[str, float]:
+    """How much of each language is translated, from translations/catalogs.json."""
+    for catalog in filter(None, (_translation_catalog_path(code) for code in GUI_LOCALE_NAMES
+                                 if code not in ("system", "en"))):
+        try:
+            data = json.loads((catalog.parent / "catalogs.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        shares = {}
+        for code, counts in data.items() if isinstance(data, dict) else ():
+            try:
+                shares[code] = int(counts["done"]) / max(1, int(counts["total"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return shares
+    return {}
+
+
+def _offered_gui_locales() -> tuple[tuple[str, str], ...]:
+    """The language picker's choices: English, and catalogs that are nearly done."""
+    shares = _catalog_completeness()
+    return tuple(
+        (code, label) for code, label in GUI_LOCALE_OPTIONS
+        if code in ("system", "en") or shares.get(code, 0) >= GUI_LOCALE_MIN_DONE
+    )
+
+
 def _resolve_gui_locale(explicit: str | None = None) -> str:
     """Resolve an explicit override, persisted choice, or OS language."""
     if explicit is not None:
         raw = str(explicit).strip().lower()
         if raw in ("", "system", "auto", "default"):
-            return _system_gui_locale()
-        return _normalize_gui_locale(raw) or "en"
-    preference = _gui_locale_preference()
-    return preference if preference != "system" else _system_gui_locale()
+            locale = _system_gui_locale()
+        else:
+            locale = _normalize_gui_locale(raw) or "en"
+    else:
+        preference = _gui_locale_preference()
+        locale = preference if preference != "system" else _system_gui_locale()
+    if locale != "en" and locale not in dict(_offered_gui_locales()):
+        _diag_log(f"GUI locale {locale!r} is too incomplete to use; using English")
+        return "en"
+    return locale
 
 
 def _third_party_notices_path() -> Path | None:
@@ -12606,7 +12641,7 @@ class MainWindow(QMainWindow):
         self.nav_locale_combo.setObjectName("navLocale")
         preference = _gui_locale_preference()
         selected = 0
-        for index, (code, _label) in enumerate(GUI_LOCALE_OPTIONS):
+        for index, (code, _label) in enumerate(_offered_gui_locales()):
             self.nav_locale_combo.addItem(self._gui_locale_label(code), code)
             if code == preference:
                 selected = index
@@ -13910,7 +13945,7 @@ class MainWindow(QMainWindow):
         self.tools_locale_combo.setAccessibleName(self.tr("Application language"))
         locale_preference = _gui_locale_preference()
         locale_index = 0
-        for index, (code, _name) in enumerate(GUI_LOCALE_OPTIONS):
+        for index, (code, _name) in enumerate(_offered_gui_locales()):
             self.tools_locale_combo.addItem(self._gui_locale_label(code), code)
             if code == locale_preference:
                 locale_index = index
@@ -15032,7 +15067,7 @@ class MainWindow(QMainWindow):
         self._locale_menu = more_menu.addMenu(self.tr("Language"))
         self._locale_actions = {}
         locale_preference = _gui_locale_preference()
-        for code, label in GUI_LOCALE_OPTIONS:
+        for code, label in _offered_gui_locales():
             action = self._locale_menu.addAction(self._gui_locale_label(code))
             action.setCheckable(True)
             action.setChecked(code == locale_preference)

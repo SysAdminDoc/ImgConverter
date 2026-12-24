@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
@@ -14,6 +16,31 @@ SOURCE = ROOT / "imgconverter.py"
 TRANSLATIONS = ROOT / "translations"
 TS_FILE = TRANSLATIONS / "imgconverter_es.ts"
 QM_FILE = TRANSLATIONS / "imgconverter_es.qm"
+# How much of each catalog is done. The app offers a language only from 95%.
+CATALOGS = TRANSLATIONS / "catalogs.json"
+
+
+def completeness(ts_file: Path) -> dict[str, int]:
+    """Translated and total strings in a Qt .ts file, leaving out removed ones."""
+    done = total = 0
+    for message in ET.parse(ts_file).getroot().iter("message"):
+        translation = message.find("translation")
+        kind = translation.get("type", "") if translation is not None else "unfinished"
+        if kind in ("vanished", "obsolete"):
+            continue
+        total += 1
+        if kind != "unfinished" and translation is not None and (translation.text or "").strip():
+            done += 1
+    return {"done": done, "total": total}
+
+
+def write_catalogs() -> dict:
+    catalogs = {
+        ts_file.stem.removeprefix("imgconverter_"): completeness(ts_file)
+        for ts_file in sorted(TRANSLATIONS.glob("imgconverter_*.ts"))
+    }
+    CATALOGS.write_text(json.dumps(catalogs, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    return catalogs
 
 
 def _tool(names: tuple[str, ...]) -> str:
@@ -57,6 +84,8 @@ def main() -> int:
             "-qm",
             str(QM_FILE),
         ])
+    for code, counts in write_catalogs().items():
+        print(f"[localize] {code}: {counts['done']} of {counts['total']} strings translated")
     print(f"[localize] wrote {TS_FILE.relative_to(ROOT)} and {QM_FILE.relative_to(ROOT)}")
     return 0
 

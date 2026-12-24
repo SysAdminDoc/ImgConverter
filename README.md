@@ -163,16 +163,9 @@ After the batch, **Undo** puts the originals back and moves the new files to the
 
 ### GUI localization
 
-ImgConverter ships an English catalog plus Spanish (`es`). The GUI follows the
-operating-system language when a catalog is available and otherwise falls back
-to English. Use the language selector at the bottom of the navigation rail or
-**Tools → Preferences** to save a preference for the next launch, or start
-directly with `python imgconverter.py --locale es`.
+ImgConverter is in English. A Spanish catalog (`es`) is in progress, and a language only shows up once at least 95% of its text is translated, so Spanish stays hidden until then. When a finished catalog matches the operating-system language, the GUI uses it. Pick a language at the bottom of the navigation rail or in **Tools → Preferences** to keep it for the next launch, or start with `python imgconverter.py --locale <code>`.
 
-Translation sources live in `translations/`. Run
-`python tools/localize.py --extract --compile` after changing translatable
-`self.tr()` strings; the command updates the `.ts` source and compiles the
-`.qm` catalog used by the GUI and packaged builds.
+Translation sources live in `translations/`. After changing translatable `self.tr()` strings, run `python tools/localize.py --extract --compile`. It updates the `.ts` source, compiles the `.qm` catalog and writes each language's done count to `translations/catalogs.json`, which decides what the picker offers.
 
 Enable **"Skip files that already have output"** to resume interrupted batches without re-converting.
 
