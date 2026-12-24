@@ -259,3 +259,30 @@ def test_adjacent_google_photos_json_ingested(rgb_image, tmp_workdir):
     result = convert_file(src, out_dir, fmt="png")
     assert result.success
     assert any("Google Photos" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize("photo, sidecar", [
+    ("a.jpg", "a.jpg.supplemental-metadata.json"),
+    ("a.jpg", "a.jpg.supplemental-m.json"),
+    ("a.jpg", "a.jpg.suppl.json"),
+    ("a(2).jpg", "a.jpg.supplemental-metadata(2).json"),
+    ("a.jpg", "a.jpg.json"),
+    ("a.jpg", "a.json"),
+    ("b.jpg", "b.jpg.supplemental-metadata.json"),
+])
+def test_takeout_sidecars_are_found_under_current_names(tmp_workdir, photo, sidecar):
+    from imgconverter import ConvertResult
+
+    src = tmp_workdir / photo
+    src.write_bytes(b"")
+    title = "a.jpg" if photo != "b.jpg" else "someone-else.jpg"
+    (tmp_workdir / sidecar).write_text(json.dumps({
+        "title": title, "photoTakenTime": {"timestamp": "1718712000"},
+    }), encoding="utf-8")
+    result = ConvertResult(src=src)
+    meta = imgconverter._ingest_adjacent_sidecars(src, {}, result)
+    if photo == "b.jpg":
+        assert "_gp_timestamp" not in meta
+        assert any("describes someone-else.jpg" in w for w in result.warnings)
+    else:
+        assert meta["_gp_timestamp"] == 1718712000, result.warnings

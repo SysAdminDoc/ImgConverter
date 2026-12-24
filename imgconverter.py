@@ -7110,6 +7110,50 @@ def _convert_animated_or_sequence(
     return result
 
 
+TAKEOUT_SUFFIX = ".supplemental-metadata"
+
+
+def _takeout_base_name(src: Path) -> tuple[str, str]:
+    """``a(2).jpg`` is the second ``a.jpg``: returns ("a.jpg", "2"), else (name, "")."""
+    match = re.fullmatch(r"(.+)\((\d+)\)(\.[^.()]+)", src.name)
+    return (match.group(1) + match.group(3), match.group(2)) if match else (src.name, "")
+
+
+@functools.lru_cache(maxsize=32)
+def _json_names_in(folder: str, changed_ns: int) -> frozenset[str]:
+    """The .json files in a folder, read once per change to it."""
+    try:
+        with os.scandir(folder) as entries:
+            return frozenset(entry.name for entry in entries if entry.name.lower().endswith(".json"))
+    except OSError:
+        return frozenset()
+
+
+def _takeout_sidecars(src: Path) -> list[Path]:
+    """Google Photos sidecars that may belong to ``src``, the likeliest first.
+
+    Takeout names them ``a.jpg.supplemental-metadata.json``, cuts the suffix
+    short when the name gets long (``a.jpg.supplemental-m.json``,
+    ``a.jpg.suppl.json``), and puts a duplicate's number at the end:
+    ``a(2).jpg`` goes with ``a.jpg.supplemental-metadata(2).json``. Older
+    exports used ``a.jpg.json`` and ``a.json``.
+    """
+    base, copy = _takeout_base_name(src)
+    number = f"({copy})" if copy else ""
+    cuts = [TAKEOUT_SUFFIX[:end] for end in range(len(TAKEOUT_SUFFIX), 1, -1)] + [""]
+    wanted = [f"{base}{cut}{number}.json" for cut in cuts]
+    if copy:
+        wanted += [f"{src.name}{cut}.json" for cut in cuts]
+    wanted.append(f"{src.stem}.json")
+    try:
+        changed = src.parent.stat().st_mtime_ns
+    except OSError:
+        return []
+    present = {name.lower(): name for name in _json_names_in(str(src.parent), changed)}
+    found = dict.fromkeys(present[name.lower()] for name in wanted if name.lower() in present)
+    return [src.parent / name for name in found]
+
+
 def _ingest_adjacent_sidecars(
     src: Path, meta: dict, result: "ConvertResult",
 ) -> dict:
@@ -7129,14 +7173,17 @@ def _ingest_adjacent_sidecars(
                 result.warnings.append(f"sidecar-import: failed to read {xmp_path.name} ({e})")
             break
 
-    gp_candidates = [
-        src.parent / f"{src.name}.json",
-        src.with_suffix(".json"),
-    ]
-    for gp_path in gp_candidates:
+    for gp_path in _takeout_sidecars(src):
         if gp_path.is_file():
             try:
                 gp_data = json.loads(gp_path.read_text(encoding="utf-8"))
+                title = gp_data.get("title") if isinstance(gp_data, dict) else None
+                if isinstance(title, str) and Path(title).suffix and title.lower() not in {
+                    src.name.lower(), _takeout_base_name(src)[0].lower(),
+                }:
+                    result.warnings.append(
+                        f"sidecar-import: {gp_path.name} describes {title}, so it wasn't used")
+                    continue
                 if isinstance(gp_data, dict) and ("photoTakenTime" in gp_data or "title" in gp_data):
                     meta["google_photos_sidecar"] = gp_data
                     result.warnings.append(f"sidecar-import: ingested Google Photos {gp_path.name}")
