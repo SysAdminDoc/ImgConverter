@@ -11629,9 +11629,7 @@ class MainWindow(QMainWindow):
         try:
             if self._closing or (self._update_worker and self._update_worker.isRunning()):
                 return
-            enabled_raw = self.settings.value("update_check_enabled", False)
-            enabled = enabled_raw == "true" or enabled_raw is True
-            if not enabled:
+            if not self._update_check_enabled():
                 return
             import time as _time
             last = float(self.settings.value("last_update_check", 0) or 0)
@@ -11645,12 +11643,28 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _update_check_enabled(self) -> bool:
+        enabled = self.settings.value("update_check_enabled", False)
+        return enabled == "true" or enabled is True
+
+    def _set_update_check(self, enabled: bool):
+        self.settings.setValue("update_check_enabled", bool(enabled))
+        if enabled:
+            self.settings.setValue("last_update_check", 0)  # look now, not tomorrow
+            self._maybe_check_for_update()
+        else:
+            self._hide_notice("update")
+
     def _on_update_result(self, latest: str):
         if self._closing:
             return
-        self._log(f"[UPDATE] ImgConverter v{latest} is available "
-                  f"(https://github.com/SysAdminDoc/ImgConverter/releases)")
+        page = "https://github.com/SysAdminDoc/ImgConverter/releases/latest"
+        self._log(f"[UPDATE] ImgConverter v{latest} is available ({page})")
         _diag_log(f"Update available: v{latest}")
+        self._show_notice(
+            "update", self.tr("ImgConverter v{} is available.").format(latest),
+            self.tr("Open the download page"), lambda: _open_path(page),
+        )
 
     def _log_startup(self):
         """Log startup readiness without flooding the first-run activity view."""
@@ -13043,6 +13057,24 @@ class MainWindow(QMainWindow):
             tools_grid.addWidget(card, index // 2, index % 2)
             tools_grid.setColumnStretch(index % 2, 1)
         body.addLayout(tools_grid)
+
+        update_card = QFrame()
+        update_card.setObjectName("workspaceCard")
+        update_layout = QVBoxLayout(update_card)
+        update_layout.setContentsMargins(16, 14, 16, 14)
+        update_layout.setSpacing(6)
+        self.update_check_chk = QCheckBox(self.tr("Check for a new version once a day"))
+        self.update_check_chk.setChecked(self._update_check_enabled())
+        self.update_check_chk.toggled.connect(self._set_update_check)
+        update_layout.addWidget(self.update_check_chk)
+        update_note = QLabel(self.tr(
+            "Off unless you turn it on. Once a day the app asks GitHub for the newest "
+            "release. Nothing about you or your images is sent."
+        ))
+        update_note.setObjectName("dialogHint")
+        update_note.setWordWrap(True)
+        update_layout.addWidget(update_note)
+        body.addWidget(update_card)
 
         detail_split = QSplitter(Qt.Orientation.Horizontal)
         detail_split.setObjectName("toolsPageSplitter")

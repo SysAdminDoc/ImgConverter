@@ -453,6 +453,19 @@ def test_a_stopped_batch_is_resumed_in_the_next_session(window, qtbot, tmp_path,
     assert "resume" not in again._notices
 
 
+def test_the_update_check_is_off_until_switched_on(window, qtbot, monkeypatch):
+    asked = []
+    monkeypatch.setattr(imgconverter, "_check_for_update", lambda version: asked.append(version) or "99.0.0")
+    assert not window.update_check_chk.isChecked()
+    window._maybe_check_for_update()
+    assert asked == []
+
+    window.update_check_chk.setChecked(True)
+    qtbot.waitUntil(lambda: "update" in window._notices, timeout=10000)
+    assert "v99.0.0" in window._notices["update"].label.text()
+    assert window._update_check_enabled()
+
+
 def test_a_pasted_picture_does_not_decide_the_next_session(
         window, qtbot, tmp_path, clipboard, monkeypatch):
     monkeypatch.setattr(imgconverter, "_pictures_dir", lambda: tmp_path / "Pictures")
