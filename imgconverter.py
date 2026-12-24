@@ -2297,6 +2297,10 @@ def _output_metadata(
             result.warnings.append("metadata: the XMP block couldn't be cleaned, so it was left out")
         else:
             kept["xmp"] = cleaned
+    if kept.pop("xmp_packed", False) and not HAS_EXIFTOOL:
+        result.warnings.append(
+            "metadata: this JPEG XL stores its XMP Brotli-compressed, which can't be read here, "
+            "so it wasn't copied")
     return kept
 
 
@@ -4662,6 +4666,44 @@ def _declared_size(src) -> tuple[int, int] | None:
     return None
 
 
+def _jxl_xmp(src) -> tuple[bytes | None, bool]:
+    """The XMP packet in a JPEG XL file's container, which pillow-jxl-plugin doesn't hand over.
+
+    Returns (packet, False) for a plain ``xml `` box. A Brotli-compressed one
+    (a ``brob`` box) can't be unpacked without another library, so that gives
+    (None, True) and the caller says the packet wasn't copied.
+    """
+    packed = False
+    try:
+        with open(src, "rb") as fp:
+            if fp.read(12) != b"\0\0\0\x0cJXL \r\n\x87\n":
+                return None, False  # a bare codestream has no boxes
+            end = fp.seek(0, os.SEEK_END)
+            at = 12
+            for _ in range(256):
+                fp.seek(at)
+                box = fp.read(16)
+                if len(box) < 8:
+                    break
+                size, kind, header = int.from_bytes(box[:4], "big"), box[4:8], 8
+                if size == 1:
+                    size, header = int.from_bytes(box[8:16], "big"), 16
+                elif size == 0:
+                    size = end - at
+                if size < header:
+                    break
+                if kind == b"xml " and size - header <= 16 * 1024 * 1024:
+                    fp.seek(at + header)
+                    return fp.read(size - header) or None, False
+                if kind == b"brob":
+                    fp.seek(at + header)
+                    packed = packed or fp.read(4) == b"xml "
+                at += size
+    except OSError:
+        pass
+    return None, packed
+
+
 def _check_declared_size(src: Path, policy: DecodeResourcePolicy, started_at: float | None = None) -> None:
     """Refuse a JPEG XL or WebP file that's too big before anything decodes it."""
     if Path(src).suffix.lower() in JXL_EXTS | WEBP_EXTS and (size := _declared_size(src)):
@@ -6655,6 +6697,12 @@ def _open_image(
             meta["icc_profile"] = icc
         if xmp := img.info.get("xmp") or img.info.get("XML:com.adobe.xmp"):
             meta["xmp"] = xmp
+        elif suffix in JXL_EXTS:
+            packet, packed = _jxl_xmp(src)
+            if packet:
+                meta["xmp"] = packet
+            elif packed:
+                meta["xmp_packed"] = True
         if iptc := img.info.get("iptc") or img.info.get("photoshop"):
             meta["iptc"] = iptc
         if img.format == "PNG" and (text := _png_text_chunks(src)):

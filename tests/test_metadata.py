@@ -754,3 +754,33 @@ def test_png_text_chunks_survive_png_output_and_go_with_strip(tmp_workdir, exift
     result = convert_file(src, tmp_workdir / "web", fmt="webp")
     assert result.success, result.error
     assert any("can't store PNG text (Comment, parameters, workflow)" in w for w in result.warnings)
+
+
+@pytest.mark.skipif(not HAS_JXL, reason="pillow-jxl-plugin isn't installed")
+def test_xmp_in_a_jpeg_xl_source_is_read_without_exiftool(tmp_path, monkeypatch):
+    """The plugin doesn't hand the packet over, so it's read from the file's own boxes."""
+    monkeypatch.setattr(imgconverter, "HAS_EXIFTOOL", False)
+    packet = (b'<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/">'
+              b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" '
+              b'xmlns:dc="http://purl.org/dc/elements/1.1/" dc:title="Harbour at dusk"/></rdf:RDF></x:xmpmeta>'
+              b'<?xpacket end="w"?>')
+    source = tmp_path / "photo.jxl"
+    Image.new("RGB", (32, 24), "teal").save(source, "JXL", xmp=packet)
+
+    result = convert_file(source, tmp_path / "out", opts=ConvertOptions(fmt="jpeg"))
+    assert result.success, result.error
+    with Image.open(result.dst) as out:
+        assert b"Harbour at dusk" in out.info["xmp"]
+
+    # The same box Brotli-compressed can't be unpacked here, and the log says so.
+    data = source.read_bytes()
+    at = data.index(b"xml ")
+    size = int.from_bytes(data[at - 4:at], "big")
+    packed = tmp_path / "packed.jxl"
+    # 0x06 is a complete Brotli stream that unpacks to nothing.
+    packed.write_bytes(data[:at - 4] + (13).to_bytes(4, "big") + b"brobxml \x06" + data[at - 4 + size:])
+    result = convert_file(packed, tmp_path / "out", opts=ConvertOptions(fmt="jpeg"))
+    assert result.success, result.error
+    assert any("Brotli" in warning for warning in result.warnings)
+    with Image.open(result.dst) as out:
+        assert "xmp" not in out.info

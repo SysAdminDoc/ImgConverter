@@ -33,6 +33,7 @@ All notable changes to ImgConverter will be documented in this file.
 
 - **No more half-Spanish pages.** A language now shows up in the language picker only when at least 95% of its text is translated. Spanish is about 9% done, so it's hidden for now and the app stays in English. A saved Spanish choice falls back to English too.
 - **Big folders no longer freeze the window.** With 10,000 files, loading previews locked the app for about half a minute. The scan table now fills in small steps, makes previews only for the rows you can see, and sorts the Size and Est. Output columns by size instead of alphabetically.
+- XMP stored in a JPEG XL source (titles, ratings, edits) is copied without ExifTool. It used to vanish unless ExifTool was installed. When the XMP is Brotli-compressed inside the file, the log says it wasn't copied.
 - Size and quality targets (`--target-kb`, `--target-psnr`, `--target-ssimulacra2`) could save at quality 72 and report "not achieved" when another quality would have met the target. The search kept its first miss over every later hit. On a 100-image test set, a SSIMULACRA2 target of 70 was met for 50 images before and for all 100 now.
 - In-place runs could lose photos. Workers that wanted the same output name overwrote each other, and both originals were then deleted. Every output now claims its own name.
 - Multi-page TIFF, HEIC bursts, animations and stereo photos kept only their first picture in an in-place run while the source was deleted. The source now stays, and the result says "kept original: 1 of 3 frames written".
