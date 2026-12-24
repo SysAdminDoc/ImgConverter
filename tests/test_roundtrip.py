@@ -518,6 +518,19 @@ def test_each_pdf_page_becomes_its_own_picture(tmp_workdir):
         assert blue > 200 and red < 50
 
 
+def test_a_pdf_page_keeps_its_pixel_size_when_points_are_fractional(tmp_workdir):
+    import imgconverter
+    from PIL import Image
+    if not imgconverter.HAS_PDFIUM:
+        pytest.skip("pypdfium2 isn't installed")
+    pdf = tmp_workdir / "page.pdf"
+    Image.new("RGB", (256, 192), "blue").save(pdf, resolution=150)  # 122.88 by 92.16 points
+    result = convert_file(pdf, tmp_workdir / "out", opts=imgconverter.ConvertOptions(fmt="png"))
+    assert result.success, result.error
+    with Image.open(tmp_workdir / "out" / "page-p1.png") as image:
+        assert image.size == (256, 192)
+
+
 def test_a_scan_names_the_add_on_a_left_out_file_needs(tmp_workdir, monkeypatch):
     import imgconverter
     from PIL import Image

@@ -7362,9 +7362,13 @@ def _render_pdf_page(src: str, policy: "DecodeResourcePolicy", page: int = 0):
     try:
         sheet = pdf[page]
         width, height = sheet.get_size()
-        _check_decode_resource_budget(
-            (max(1, round(width * scale)), max(1, round(height * scale))), "RGB", 1, policy, started_at)
+        # PDFium keeps page sizes as float32, so a 192 px page measures 192.0000076 and
+        # pypdfium2's ceil makes it 193. Round up only past float noise, then crop.
+        target = (max(1, math.ceil(width * scale - 0.001)), max(1, math.ceil(height * scale - 0.001)))
+        _check_decode_resource_budget(target, "RGB", 1, policy, started_at)
         img = sheet.render(scale=scale).to_pil().convert("RGB")
+        if img.size != target:
+            img = img.crop((0, 0, *target))
     finally:
         pdf.close()
     return ("RGB", img.size, {}, {}, "PDF"), img.tobytes()
