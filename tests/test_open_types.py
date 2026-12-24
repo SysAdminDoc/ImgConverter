@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 
 import pytest
-from PIL import EpsImagePlugin, Image
+from PIL import EpsImagePlugin, Image, ImageSequence
 
 import imgconverter
 from imgconverter import ConvertOptions, convert_file
@@ -61,8 +61,7 @@ def test_a_file_named_as_another_type_converts_as_what_it_is(tmp_path, fmt, name
     assert f"photo{named} is {kind}" in result.warnings
 
 
-@pytest.mark.parametrize("head, kind", [(b"%PDF-1.7\n", "a PDF file"), (b"GIF89a", "a GIF file"),
-                                        (b"\0\0\0\x18ftypisom", "a video file")])
+@pytest.mark.parametrize("head, kind", [(b"%PDF-1.7\n", "a PDF file"), (b"\0\0\0\x18ftypisom", "a video file")])
 def test_types_it_cannot_convert_get_no_rename_advice(tmp_path, head, kind):
     source = tmp_path / "photo.jpg"
     source.write_bytes(head + bytes(64))
@@ -75,7 +74,7 @@ def test_types_it_cannot_convert_get_no_rename_advice(tmp_path, head, kind):
     ("TIFF", imgconverter.TIFF_EXTS), ("BMP", imgconverter.BMP_EXTS), ("JPEG2000", imgconverter.JP2_EXTS),
     ("ICO", imgconverter.ICO_EXTS), ("HEIF", imgconverter.HEIC_EXTS | imgconverter.AVIF_EXTS),
     ("AVIF", imgconverter.HEIC_EXTS | imgconverter.AVIF_EXTS), ("JXL", imgconverter.JXL_EXTS),
-    ("QOI", imgconverter.QOI_EXTS),
+    ("QOI", imgconverter.QOI_EXTS), ("GIF", imgconverter.GIF_EXTS),
 ])
 def test_every_usual_extension_still_opens(tmp_path, fmt, endings):
     Image.init()
@@ -87,6 +86,34 @@ def test_every_usual_extension_still_opens(tmp_path, fmt, endings):
         source.write_bytes(data)
         result = convert_file(source, tmp_path / "out", opts=ConvertOptions(fmt=_target(fmt)))
         assert result.success, f"{ending}: {result.error}"
+
+
+def test_an_animated_gif_converts(tmp_path):
+    source = tmp_path / "clip.gif"
+    frames = [Image.new("RGB", (48, 32), colour) for colour in ("red", "green", "blue")]
+    frames[0].save(source, "GIF", save_all=True, append_images=frames[1:], duration=[40, 60, 80], loop=0)
+    assert ".gif" in imgconverter.get_supported_extensions()
+
+    animated = imgconverter._convert_animated_or_sequence(
+        source, tmp_path / "animated", "webp", extract_frames=False, opts=ConvertOptions(fmt="webp"))
+    assert animated.success, animated.error
+    with Image.open(animated.dst) as image:
+        durations = []
+        for frame in ImageSequence.Iterator(image):
+            frame.load()  # WebP only knows a frame's duration once it's decoded
+            durations.append(frame.info.get("duration"))
+    assert durations == [40, 60, 80]
+
+    still = convert_file(source, tmp_path / "still", opts=ConvertOptions(fmt="jpeg"))
+    assert still.success, still.error
+    with Image.open(still.dst) as image:
+        red, green, blue = image.getpixel((10, 10))
+        assert image.format == "JPEG" and red > 200 and green < 60 and blue < 60
+
+    limited = imgconverter._convert_animated_or_sequence(
+        source, tmp_path / "limited", "webp", extract_frames=False,
+        opts=ConvertOptions(fmt="webp", max_frames=2))
+    assert limited.error_code == imgconverter.ERROR_CODE_RESOURCE_LIMIT
 
 
 def test_a_phone_photo_with_two_pictures_opens(tmp_path):

@@ -1,6 +1,6 @@
 # ImgConverter
 
-Universal image batch converter with a modern, local-first GUI. Scans directories recursively and converts JPEG, PNG, HEIC, AVIF, WebP, JPEG XL, Camera RAW, TIFF, BMP, JPEG 2000, QOI, and ICO files to JPEG, PNG, WebP, AVIF, TIFF, or JPEG XL with full metadata preservation.
+Universal image batch converter with a modern, local-first GUI. Scans directories recursively and converts JPEG, PNG, HEIC, AVIF, WebP, JPEG XL, Camera RAW, TIFF, BMP, JPEG 2000, QOI, ICO, and GIF files to JPEG, PNG, WebP, AVIF, TIFF, or JPEG XL with full metadata preservation.
 
 ![Version](https://img.shields.io/badge/Version-3.9.3-blue)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
@@ -31,7 +31,7 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | **Format selection** | Force you to pick JPEG or PNG for everything | Auto-detects: JPEG for photos, PNG only when transparency exists |
 | **Metadata** | Online converters and many CLI tools strip EXIF/GPS/timestamps | Preserves EXIF, ICC, and XMP data by default |
 | **Performance** | Single-threaded or limited concurrency | Parallel conversion with configurable worker count (up to 32) |
-| **Format coverage** | Most only handle HEIC or one format at a time | 12+ input format families from a single tool |
+| **Format coverage** | Most only handle HEIC or one format at a time | 13+ input format families from a single tool |
 | **Privacy** | Free online converters upload your images to remote servers — FBI/IC3 warned (March 2025) some install ransomware or scrape EXIF GPS data | Runs entirely offline. Your files never leave your machine. The only request it can make is a daily update check on the Tools page, which is off unless you turn it on |
 
 ## Supported Input Formats
@@ -47,6 +47,7 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | BMP | `.bmp` | Pillow | Required |
 | JPEG 2000 | `.jp2` `.j2k` `.jpx` | Pillow | Required |
 | ICO/CUR | `.ico` `.cur` | Pillow | Required |
+| GIF | `.gif` | Pillow | Required |
 | JPEG XL | `.jxl` | pillow-jxl-plugin | Optional |
 | Camera RAW | `.cr2` `.cr3` `.nef` `.arw` `.dng` `.orf` `.rw2` `.raf` | rawpy/libraw | Optional |
 | QOI | `.qoi` | Pillow | Required |
@@ -77,7 +78,7 @@ Run `imgconverter --install-deps` to install all required + optional Python pack
 - **Quality targets in the window.** Advanced options has Target KB, Target PSNR and Target SSIMULACRA2 (one at a time) and can score each output against its original after saving. **Export report** saves a batch as CSV or as the same JSON that `--report` writes, and **Scan** shows what a batch would convert without writing anything.
 - **Before and after compare.** Double-click a file in the scan table (or right-click it) to see the original and the converted result split by a divider you drag. Scrolling zooms both sides together, and moving the quality slider re-encodes the preview with both file sizes shown.
 - **Auto format detection** — JPEG for photos, PNG when alpha channel is present
-- **12+ input formats** — JPEG, PNG, HEIC, AVIF, WebP, JXL, RAW, TIFF, BMP, JP2, QOI, ICO
+- **13+ input formats** — JPEG, PNG, HEIC, AVIF, WebP, JXL, RAW, TIFF, BMP, JP2, QOI, ICO, GIF
 - **Cross-format conversion** — convert between any formats (JPEG to WebP, PNG to JPEG, etc.); same-format no-ops auto-skipped
 - **AVIF output** — next-gen AV1 codec via Pillow's native encoder, best compression ratio
 - **JPEG XL output** through pillow-jxl-plugin. A JPEG you don't resize or edit is repacked without loss and can be turned back into the same JPEG later. Quality 100 is lossless for other sources. Safari 17+, Chrome 155+ and Firefox 158+ show JPEG XL by default

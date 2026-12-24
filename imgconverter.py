@@ -4179,6 +4179,7 @@ TIFF_EXTS  = {".tif", ".tiff"}
 BMP_EXTS   = {".bmp"}
 JP2_EXTS   = {".jp2", ".j2k", ".jpx"}
 ICO_EXTS   = {".ico", ".cur"}
+GIF_EXTS   = {".gif"}
 
 # Conditional on optional deps
 JXL_EXTS = {".jxl"}
@@ -4196,6 +4197,7 @@ FORMAT_FAMILIES = {
     "BMP":         (BMP_EXTS, True),
     "JPEG 2000":   (JP2_EXTS, True),
     "ICO/CUR":     (ICO_EXTS, True),
+    "GIF":         (GIF_EXTS, True),
     "JPEG XL":     (JXL_EXTS, HAS_JXL),
     "Camera RAW":  (RAW_EXTS, HAS_RAWPY),
     "QOI":         (QOI_EXTS, True),
@@ -4212,6 +4214,7 @@ TYPES_BY_EXTENSION = {
     **dict.fromkeys(BMP_EXTS, ("BMP",)),
     **dict.fromkeys(JP2_EXTS, ("JPEG2000",)),
     **dict.fromkeys(ICO_EXTS, ("ICO", "CUR")),
+    **dict.fromkeys(GIF_EXTS, ("GIF",)),
     **dict.fromkeys(JXL_EXTS, ("JXL",)),
     **dict.fromkeys(QOI_EXTS, ("QOI",)),
     # Both are HEIF containers, and programs mix up the names.
@@ -4229,7 +4232,7 @@ CONTENT_SIGNATURES = (
     (4, b"JXL ", "JPEG XL", ".jxl"), (0, b"\xff\x0a", "JPEG XL", ".jxl"), (0, b"qoif", "QOI", ".qoi"),
     (4, b"ftypavi", "AVIF", ".avif"), (4, b"ftyphe", "HEIC", ".heic"),
     (4, b"ftypmif1", "HEIC", ".heic"), (4, b"ftypmsf1", "HEIC", ".heic"),
-    (4, b"ftyp", "video", ""), (0, b"GIF8", "GIF", ""), (0, b"%PDF", "PDF", ""),
+    (4, b"ftyp", "video", ""), (0, b"GIF8", "GIF", ".gif"), (0, b"%PDF", "PDF", ""),
     (0, b"%!PS", "PostScript", ""), (0, b"\xc5\xd0\xd3\xc6", "EPS", ""), (0, b"8BPS", "Photoshop", ""),
 )
 
@@ -4297,7 +4300,8 @@ def get_format_families() -> dict[str, tuple[set[str], bool]]:
 
 def get_supported_extensions() -> set[str]:
     """Return all input extensions we can currently decode."""
-    exts = JPEG_EXTS | PNG_EXTS | HEIC_EXTS | AVIF_EXTS | WEBP_EXTS | TIFF_EXTS | BMP_EXTS | JP2_EXTS | ICO_EXTS | QOI_EXTS
+    exts = (JPEG_EXTS | PNG_EXTS | HEIC_EXTS | AVIF_EXTS | WEBP_EXTS | TIFF_EXTS | BMP_EXTS | JP2_EXTS
+            | ICO_EXTS | GIF_EXTS | QOI_EXTS)
     if HAS_JXL:
         exts |= JXL_EXTS
     if HAS_RAWPY:
@@ -4308,7 +4312,7 @@ def get_supported_extensions() -> set[str]:
 
 def get_format_support_summary() -> str:
     """Human-readable list of supported format families."""
-    families = ["JPEG", "PNG", "HEIC/HEIF", "AVIF", "WebP", "TIFF", "BMP", "JPEG 2000", "ICO/CUR"]
+    families = ["JPEG", "PNG", "HEIC/HEIF", "AVIF", "WebP", "TIFF", "BMP", "JPEG 2000", "ICO/CUR", "GIF"]
     families.append("QOI")
     if HAS_JXL:
         families.append("JPEG XL")
@@ -10474,6 +10478,8 @@ def build_format_capability_matrix() -> list[dict[str, object]]:
             entry["metadata"] = "none (format does not support metadata)"
         elif name in ("BMP", "ICO/CUR"):
             entry["metadata"] = "limited (no EXIF/XMP)"
+        elif name == "GIF":
+            entry["metadata"] = "limited (comment and XMP only)"
         elif name == "JPEG 2000":
             entry["metadata"] = "limited (ICC only, no EXIF via Pillow)"
         elif name == "AVIF":
@@ -17134,6 +17140,8 @@ class MainWindow(QMainWindow):
                     ext_counts["QOI"] = ext_counts.get("QOI", 0) + 1
                 elif s in ICO_EXTS:
                     ext_counts["ICO"] = ext_counts.get("ICO", 0) + 1
+                elif s in GIF_EXTS:
+                    ext_counts["GIF"] = ext_counts.get("GIF", 0) + 1
             breakdown = ", ".join(f"{v} {k}" for k, v in sorted(ext_counts.items(), key=lambda x: -x[1]))
             self._log(f"Breakdown: {breakdown}")
             self.progress_bar.setFormat(self.tr("Ready to convert"))
