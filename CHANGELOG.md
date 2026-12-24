@@ -15,6 +15,8 @@ All notable changes to ImgConverter will be documented in this file.
 
 ### Changed
 
+- A SSIMULACRA2 target stops searching at the first try that scores up to 5 points above the target. On a 100-image test set at a target of 70 that took 3.0 encodes per image instead of 5.4, for files about 6% larger, and every image still met the target. The log line shows the number of tries.
+- With a size or SSIMULACRA2 target, a JPEG that scores below 60 is tried again with 4:2:0 color. The smaller file wins for a score target and the better-looking one for a size target, and the log says which was used. The Advanced header now names what the panel holds; it used to promise "Auto chroma".
 - In-place originals go to the Recycle Bin (Trash on macOS and Linux). When a file can't be moved there, it stays where it is and the summary lists it.
 - `--use-processes` needs about 740 MB less memory per worker.
 - Batches with ExifTool run about five times faster, because one ExifTool process handles many files. No console windows flash up for helper programs.

@@ -2091,6 +2091,43 @@ class TestQualityTargeting:
             noisy, "JPEG", limit_kb, "target-kb", {"subsampling": 0})
         assert size <= limit_kb * 1024 and quality == 60
 
+    def test_search_stops_once_the_score_is_close_enough(self, rgb_image, monkeypatch):
+        """A score inside [target, target + 5] ends the search; more tries buy nothing."""
+        import imgconverter
+
+        class Probe:
+            tried = []
+
+            def save(self, buf, fmt, **kwargs):
+                self.tried.append(kwargs["quality"])
+                rgb_image.save(buf, fmt, **kwargs)
+
+        probe = Probe()
+        monkeypatch.setattr(imgconverter, "_ssimulacra2_score", lambda a, b: float(a.tried[-1]))
+        stats = {}
+        quality, _size, score = imgconverter._binary_search_quality(
+            probe, "JPEG", 60.0, "target-ssimulacra2", {"subsampling": 0}, stats=stats)
+        assert probe.tried == [72, 60]
+        assert (quality, score, stats["tries"]) == (60, 60.0, 2)
+
+    @pytest.mark.parametrize("score, sampling", [(55.0, 2), (80.0, 0)])
+    def test_low_scoring_jpeg_target_switches_to_420(self, tmp_workdir, monkeypatch, score, sampling):
+        """Below a score of 60, 4:2:0 gives the smaller file at the same score."""
+        import imgconverter
+        from PIL import JpegImagePlugin
+        noise = Image.effect_noise((160, 120), 60)
+        img = Image.merge("RGB", [noise, noise.point(lambda v: v * 7 % 256), noise.point(lambda v: v * 13 % 256)])
+        src = tmp_workdir / "src.png"
+        img.save(src)
+        monkeypatch.setattr(imgconverter, "_ssimulacra2_score", lambda a, b: score)
+        result = convert_file(src, tmp_workdir / "out", fmt="jpeg",
+                              quality_mode=("target-ssimulacra2", 50.0))
+        assert result.success
+        with Image.open(result.dst) as out:
+            assert JpegImagePlugin.get_sampling(out) == sampling
+        note = next(w for w in result.warnings if w.startswith("quality-mode"))
+        assert ("chroma 4:2:0" in note) == (sampling == 2)
+
 class TestOnlyIfSmaller:
 
     def test_output_discarded_when_not_smaller(self, rgb_image, tmp_workdir):

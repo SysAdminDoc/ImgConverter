@@ -113,7 +113,7 @@ Run `imgconverter --install-deps` to install all required + optional Python pack
 - **Filename prefix/suffix** — prepend or append text to output filenames
 - **Progressive JPEG** — optional progressive encoding for web-optimized output
 - **Lossless WebP** — optional lossless mode when WebP is selected as output
-- **JPEG chroma subsampling** — toggle between 4:4:4 (default, max fidelity) and 4:2:0 (smaller files)
+- **JPEG chroma subsampling** — toggle between 4:4:4 (default, max fidelity) and 4:2:0 (smaller files). With a size or SSIMULACRA2 target, a JPEG that scores below 60 is also tried at 4:2:0 and the better result is kept
 - **sRGB color conversion** — convert embedded ICC profiles (Display P3, Adobe RGB, etc.) to sRGB
 - **TIFF compression** — None, LZW, or Deflate when TIFF output is selected
 - **PNG compression level** — adjustable 1–9 for PNG output (default 6)
@@ -312,9 +312,9 @@ python imgconverter.py --history
 | `--tone-map CURVE` | Turn HDR (PQ or HLG) pictures into normal ones: `none`, `reinhard`, `hable`, `clip`. Other pictures aren't touched |
 | `--xmp-sidecar` | Emit `.xmp` sidecar alongside output |
 | `--recompress` | Lossless JPEG→JPEG via jpegoptim/jpegtran |
-| `--target-kb N` | Binary-search quality to hit target output size (KB) |
+| `--target-kb N` | Binary-search quality to hit target output size (KB). The log line shows the quality, the number of tries and, for a low-scoring JPEG, whether 4:2:0 color was used |
 | `--target-psnr DB` | Binary-search quality to hit a minimum PSNR score |
-| `--target-ssimulacra2 SCORE` | Binary-search quality to hit a minimum SSIMULACRA2 perceptual score (requires `ssimulacra2`) |
+| `--target-ssimulacra2 SCORE` | Binary-search quality to hit a minimum SSIMULACRA2 perceptual score (requires `ssimulacra2`). Stops at the first try that scores up to 5 points above the target |
 | `--only-if-smaller PCT` | Discard output if not PCT% smaller than input |
 | `--frames MODE` | Multi-frame: `first`, `all`, `animate` (default: first) |
 | `--register-shell` | Install OS shell integration for selected files/folders. Add `--preset NAME` to convert with that preset |

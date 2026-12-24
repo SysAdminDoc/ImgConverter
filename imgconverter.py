@@ -5836,6 +5836,10 @@ def _ssimulacra2_score(a: "Image.Image", b: "Image.Image") -> float:
     return float(msssim.score())
 
 
+QUALITY_SCORE_BAND = 5.0  # a score this far above the target is close enough
+JPEG_420_BELOW = 60.0     # under this SSIMULACRA2 score, 4:2:0 gives more for the bytes
+
+
 def _binary_search_quality(
     img: "Image.Image",
     out_fmt: str,
@@ -5845,12 +5849,17 @@ def _binary_search_quality(
     qmin: int = 50,
     qmax: int = 95,
     max_iters: int = 8,
+    stats: dict | None = None,
 ) -> tuple[int, int, float]:
     """Binary-search the quality knob to hit a target.
 
     mode == 'target-kb' -> target = output size in kilobytes
     mode == 'target-psnr' -> target = minimum PSNR (dB) vs source
     mode == 'target-ssimulacra2' -> target = minimum SSIMULACRA2 score
+
+    A SSIMULACRA2 score inside [target, target + QUALITY_SCORE_BAND] ends the
+    search: the tries after it cost an encode and a metric run each and move
+    the result by a point or two. ``stats["tries"]`` counts the encodes.
 
     Returns (best_quality, best_size, best_metric).
     """
@@ -5874,6 +5883,8 @@ def _binary_search_quality(
             img.save(buf, out_fmt, **kwargs)
         except Exception:
             break
+        if stats is not None:
+            stats["tries"] = stats.get("tries", 0) + 1
         cur_size = int(buf.tell())
         size_kb = cur_size / 1024.0
         if mode == "target-kb":
@@ -5907,6 +5918,8 @@ def _binary_search_quality(
                 if not met or q < best_q:
                     best_q, best_size, best_metric = q, cur_size, metric
                 met = True
+                if metric <= target + QUALITY_SCORE_BAND:
+                    break
                 hi = q - 1
             else:
                 if not met and (best_size < 0 or metric > best_metric):
@@ -5915,6 +5928,67 @@ def _binary_search_quality(
         if lo > hi:
             break
     return best_q, best_size, best_metric
+
+
+def _jpeg_score(img: "Image.Image", save_kwargs: dict, quality: int) -> float:
+    """SSIMULACRA2 score of ``img`` saved as JPEG with these arguments."""
+    import io as _io
+    kwargs = {k: v for k, v in save_kwargs.items() if k != "optimize"}
+    kwargs["quality"] = quality
+    buf = _io.BytesIO()
+    img.save(buf, "JPEG", **kwargs)
+    buf.seek(0)
+    with _open_picture(buf, ("JPEG",)) as decoded:
+        return _ssimulacra2_score(img, decoded)
+
+
+def _search_at_420(
+    img: "Image.Image",
+    target: float,
+    mode: str,
+    save_kwargs: dict,
+    found: tuple[int, int, float],
+    stats: dict | None = None,
+) -> tuple[int, int, float] | None:
+    """Repeat a JPEG quality search at 4:2:0 when the 4:4:4 result scores low.
+
+    Under a SSIMULACRA2 score of about 60, full-resolution color costs bytes
+    that buy more as a higher quality setting. ``found`` is the 4:4:4 result.
+    Returns the 4:2:0 result when it is the better one: the smaller file when
+    both reach a score target, the better-looking one when both fit a size.
+    """
+    quality, size, metric = found
+    if size < 0 or mode not in ("target-kb", "target-ssimulacra2"):
+        return None
+    try:
+        score = metric if mode == "target-ssimulacra2" else _jpeg_score(img, save_kwargs, quality)
+        if score >= JPEG_420_BELOW:
+            return None
+        kwargs = dict(save_kwargs, subsampling=2)
+        again = _binary_search_quality(img, "JPEG", target, mode, kwargs, stats=stats)
+        if again[1] < 0:
+            return None
+        if stats is not None:
+            stats["tried_420"] = True
+        if mode == "target-ssimulacra2":
+            met, met_again = metric >= target, again[2] >= target
+            if met != met_again:
+                better = met_again
+            elif met:
+                better = again[1] < size
+            else:
+                better = again[2] > metric
+        else:
+            fits, fits_again = size <= target * 1024, again[1] <= target * 1024
+            if fits != fits_again:
+                better = fits_again
+            elif not fits:
+                better = again[1] < size
+            else:
+                better = _jpeg_score(img, kwargs, again[0]) > score
+    except (RuntimeError, OSError, ValueError):
+        return None  # no metric library, or an encode that failed: keep 4:4:4
+    return again if better else None
 
 
 def _is_photographic(img: Image.Image) -> bool:
@@ -7733,9 +7807,21 @@ def convert_file(
             # or PSNR target. Only meaningful for lossy formats with a quality knob.
             if quality_mode and out_fmt in ("JPEG", "WEBP", "AVIF", "JXL"):
                 mode_name, target_val = quality_mode
+                search = {}
                 best_q, best_sz, best_metric = _binary_search_quality(
-                    img, out_fmt, target_val, mode_name, save_kwargs,
+                    img, out_fmt, target_val, mode_name, save_kwargs, stats=search,
                 )
+                chroma_note = ""
+                if out_fmt == "JPEG" and not chroma_subsampling:
+                    at_420 = _search_at_420(
+                        img, target_val, mode_name, save_kwargs,
+                        (best_q, best_sz, best_metric), search)
+                    if at_420:
+                        best_q, best_sz, best_metric = at_420
+                        save_kwargs["subsampling"] = 2
+                        chroma_note = ", chroma 4:2:0"
+                    elif search.get("tried_420"):
+                        chroma_note = ", chroma 4:4:4 (4:2:0 was no better)"
                 save_kwargs["quality"] = best_q
                 target_met = True
                 if mode_name == "target-kb" and best_sz > 0:
@@ -7746,7 +7832,8 @@ def convert_file(
                         target_met = False
                 msg = (
                     f"quality-mode {mode_name}: q={best_q}, "
-                    f"size={best_sz}B, metric={best_metric:.2f}"
+                    f"size={best_sz}B, metric={best_metric:.2f}, "
+                    f"tries={search.get('tries', 0)}{chroma_note}"
                 )
                 if not target_met:
                     msg += f" (target {target_val} not achieved at q={best_q})"
@@ -14141,7 +14228,7 @@ class MainWindow(QMainWindow):
         self.adv_toggle.setCheckable(True)
         self.adv_toggle.setChecked(False)
         self.adv_toggle.setArrowType(Qt.ArrowType.RightArrow)
-        self.adv_toggle.setText(self.tr("Advanced encoding    Auto chroma, quality mapping"))
+        self.adv_toggle.setText(self.tr("Advanced encoding    Naming, watermark, size target, limits"))
         self.adv_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.adv_toggle.toggled.connect(self._toggle_advanced)
         scroll_layout.addWidget(self.adv_toggle)
@@ -15112,7 +15199,7 @@ class MainWindow(QMainWindow):
         self.adv_toggle.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
         self.adv_toggle.setText(
             self.tr("Hide advanced encoding")
-            if checked else self.tr("Advanced encoding    Auto chroma, quality mapping")
+            if checked else self.tr("Advanced encoding    Naming, watermark, size target, limits")
         )
 
     def _toggle_batch_edits(self, checked: bool):
