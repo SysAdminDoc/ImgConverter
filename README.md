@@ -279,7 +279,7 @@ python imgconverter.py --history
 | `--png-level` | PNG compression level 1–9 (default: 6) |
 | `--no-structure` | Flatten output (no subdirectory mirroring) |
 | `--avif-speed N` | AVIF encoding speed 0-10 (default: 6). Lower = smaller, slower |
-| `--avif-codec CODEC` | AVIF encoder: `auto`, `aom`, `rav1e`, `svt` (default: auto) |
+| `--avif-codec CODEC` | AVIF encoder: `auto`, `aom`, `rav1e`, `svt` (default: auto). Pillow's own wheels carry only aom; rav1e and svt need a Pillow built with them |
 | `--png-lossy` | Run pngquant on PNG output for lossy size reduction |
 | `--max-file-size SIZE` | Skip files larger than SIZE (e.g. `500MB`, `2GB`) |
 | `--max-pixels N` | Reject decoded images above N pixels (default: 64,000,000) |
@@ -392,7 +392,7 @@ User presets live in `~/.imgconverter/presets/*.json`. Presets should include `s
   "quality": 77,
   "template": "{rel_dir}/{stem}_{seq:###}",
   "avif_speed": 3,
-  "avif_codec": "svt",
+  "avif_codec": "aom",
   "watermark": "Demo|bottom-right|0.6",
   "canvas": "1920x1080",
   "canvas_bg": "#101010",

@@ -330,6 +330,21 @@ def test_the_output_follows_the_source_until_one_is_picked(window, tmp_path):
     assert window.dst_edit.text() == str(tmp_path / "mine")
 
 
+def test_avif_encoders_pillow_lacks_are_greyed_out_and_not_restored(window, qtbot, monkeypatch):
+    monkeypatch.setattr(imgconverter, "_avif_encoders", lambda: ("aom",))
+    again = imgconverter.MainWindow()
+    qtbot.addWidget(again)
+    model = again.avif_codec_combo.model()
+    assert [model.item(i).isEnabled() for i in range(4)] == [True, True, False, False]
+    again.settings.setValue("avif_codec", 3)
+    notes = []
+    monkeypatch.setattr(imgconverter.MainWindow, "_log", lambda self, message: notes.append(message))
+    third = imgconverter.MainWindow()
+    qtbot.addWidget(third)
+    assert third.avif_codec_combo.currentIndex() == 0
+    assert any("svt" in note for note in notes)
+
+
 @pytest.mark.parametrize("picked", [False, True])
 def test_the_next_session_knows_whether_the_output_was_picked(window, qtbot, tmp_path, picked):
     window.src_edit.setText(str(tmp_path / "one"))

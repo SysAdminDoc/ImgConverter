@@ -295,6 +295,28 @@ try:
 except ImportError:
     HAS_AVIF = False
 
+
+@functools.lru_cache(maxsize=1)
+def _avif_encoders() -> tuple[str, ...]:
+    """The AVIF encoders this Pillow build can use. Pillow's own wheels carry only aom."""
+    if not HAS_AVIF:
+        return ()
+    try:
+        from PIL import _avif
+
+        return tuple(name for name in ("aom", "rav1e", "svt") if _avif.encoder_codec_available(name))
+    except (ImportError, AttributeError):
+        return ()
+
+
+def _usable_avif_codec(codec: str | None) -> tuple[str | None, str]:
+    """The encoder to name to Pillow (None for its default), and a note when the choice can't be used."""
+    if not codec or codec == "auto":
+        return None, ""
+    if codec in _avif_encoders():
+        return codec, ""
+    return None, f"avif: {codec} isn't in this Pillow build, so Pillow's default encoder was used"
+
 try:
     _opts = pillow_heif.options
     if hasattr(_opts, "DECODE_THREADS"):
@@ -7269,8 +7291,11 @@ def _multiframe_save_kwargs(
     elif fmt_pil == "AVIF":
         save_kwargs["quality"] = opts.jpeg_quality
         save_kwargs["speed"] = opts.avif_speed
-        if opts.avif_codec and opts.avif_codec != "auto":
-            save_kwargs["codec"] = opts.avif_codec
+        codec, note = _usable_avif_codec(opts.avif_codec)
+        if codec:
+            save_kwargs["codec"] = codec
+        if note:
+            _warn(result, note)
     elif fmt_pil == "JXL":
         save_kwargs.update(_jxl_quality(opts.jpeg_quality), effort=7)
 
@@ -8484,8 +8509,11 @@ def convert_file(
             elif out_fmt == "AVIF":
                 save_kwargs["quality"] = jpeg_quality
                 save_kwargs["speed"] = avif_speed
-                if avif_codec and avif_codec != "auto":
-                    save_kwargs["codec"] = avif_codec
+                codec, note = _usable_avif_codec(avif_codec)
+                if codec:
+                    save_kwargs["codec"] = codec
+                if note:
+                    _warn(result, note)
             elif out_fmt == "JXL":
                 save_kwargs.update(
                     {"quality": jpeg_quality} if quality_mode else _jxl_quality(jpeg_quality),
@@ -11358,7 +11386,12 @@ def _apply_preset_to_gui_controls(window, preset: dict):
         if key in norm and hasattr(window, attr):
             getattr(window, attr).setValue(norm[key])
     if "avif_codec" in norm:
-        window.avif_codec_combo.setCurrentIndex(_choice_index(norm["avif_codec"], AVIF_CODEC_CHOICES))
+        codec = norm["avif_codec"]
+        if codec != "auto" and codec not in _avif_encoders():
+            if log := getattr(window, "_log", None):
+                log(f"Preset: AVIF codec {codec} isn't in this Pillow build, so Auto is used.")
+            codec = "auto"
+        window.avif_codec_combo.setCurrentIndex(_choice_index(codec, AVIF_CODEC_CHOICES))
     if "frames" in norm:
         window.frames_combo.setCurrentIndex(_choice_index(norm["frames"], FRAMES_CHOICES))
     if "tone_map" in norm:
@@ -12960,7 +12993,7 @@ MAIN_WINDOW_ACCESSIBILITY_LABELS = (
     ("target_psnr_spin",    "Target PSNR",              "Use the lowest quality whose PSNR reaches this many dB"),
     ("target_ssim2_spin",   "Target SSIMULACRA2",       "Use the lowest quality whose SSIMULACRA2 score reaches this"),
     ("verify_quality_chk",  "Check quality after saving", "Score each output against its original"),
-    ("avif_codec_combo",    "AVIF codec",               "AVIF encoder: auto, aom, rav1e, or svt"),
+    ("avif_codec_combo",    "AVIF codec",               "AVIF encoder: auto or aom; rav1e and svt need a Pillow built with them"),
     ("png_lossy_chk",       "Lossy PNG",                "Run pngquant for lossy PNG size reduction"),
     ("chroma_chk",          "Chroma subsampling",       "Use 4:2:0 chroma for smaller JPEG files"),
     ("srgb_chk",            "Convert to sRGB",          "Convert embedded ICC profiles to sRGB"),
@@ -15392,9 +15425,13 @@ class MainWindow(QMainWindow):
         adv_grid.addWidget(self.avif_codec_label, 1, 2)
         self.avif_codec_combo = QComboBox()
         self.avif_codec_combo.addItems(["Auto", "aom", "rav1e", "svt"])
+        for index, name in enumerate(AVIF_CODEC_CHOICES):
+            if name != "auto" and name not in _avif_encoders():
+                item = self.avif_codec_combo.model().item(index)
+                item.setEnabled(False)
+                item.setToolTip(self.tr("This Pillow build doesn't include this encoder."))
         self.avif_codec_combo.setToolTip(
-            self.tr("AVIF encoder. Auto lets Pillow choose, svt is fastest, "
-            "aom has best compression, rav1e is in between.")
+            self.tr("AVIF encoder. Auto lets Pillow choose. Encoders this Pillow build lacks are greyed out.")
         )
         adv_grid.addWidget(self.avif_codec_combo, 1, 3)
 
@@ -18573,6 +18610,9 @@ class MainWindow(QMainWindow):
         if (n := self._safe_int(self.settings.value("avif_speed"))) is not None:
             self.avif_speed_spin.setValue(n)
         if (n := self._safe_int(self.settings.value("avif_codec"))) is not None and 0 <= n < self.avif_codec_combo.count():
+            if n and AVIF_CODEC_CHOICES[n] not in _avif_encoders():
+                self._log(f"AVIF codec {AVIF_CODEC_CHOICES[n]} isn't in this Pillow build, so Auto is used.")
+                n = 0
             self.avif_codec_combo.setCurrentIndex(n)
         if (n := self._safe_int(self.settings.value("frames_mode"))) is not None and 0 <= n < self.frames_combo.count():
             self.frames_combo.setCurrentIndex(n)
@@ -18949,8 +18989,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         "slower encode. 0 = best compression, 10 = fastest.")
     p.add_argument("--avif-codec", type=str, default="auto",
                    choices=["auto", "aom", "rav1e", "svt"],
-                   help="AVIF encoder codec. 'auto' (default) lets Pillow choose, "
-                        "'svt' is fastest, 'aom' is smallest, 'rav1e' is in between.")
+                   help="AVIF encoder. 'auto' (default) lets Pillow choose. Pillow's own "
+                        "wheels carry only aom, which made the smallest files in a 24-photo "
+                        "test; rav1e and svt need a Pillow built with them.")
     p.add_argument("--max-file-size", type=str, default=None, metavar="SIZE",
                    help="Skip files larger than SIZE. Accepts: '500MB', '2GB', '100KB'. "
                         "Prevents OOM on multi-gigapixel images.")
@@ -21633,6 +21674,12 @@ def _run_cli(args):
               "output. Choose another --output, or use --in-place.", file=sys.stderr)
         sys.exit(EXIT_INPUT_ERROR)
 
+    codec = getattr(args, "avif_codec", "auto")
+    if args.format == "avif" and codec != "auto" and codec not in _avif_encoders():
+        print(f"[ERROR] --avif-codec {codec}: this Pillow build has no {codec} encoder "
+              f"(it has: {', '.join(_avif_encoders()) or 'none'}). Use --avif-codec auto.",
+              file=sys.stderr)
+        sys.exit(EXIT_DEP_MISSING)
     print(f"ImgConverter v{APP_VERSION} (CLI mode)")
     _log_dep_versions_cli()
     if getattr(args, "backend", "pillow") == "vips":

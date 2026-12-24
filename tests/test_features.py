@@ -1676,6 +1676,59 @@ class _FakePresetWindow:
             setattr(self, attr, _FakeLine())
 
 
+class TestAvifEncoders:
+    """Only the AVIF encoders this Pillow build has are offered. Pillow's own wheels carry aom alone."""
+
+    def test_the_encoders_are_the_ones_pillow_reports(self):
+        import imgconverter
+
+        if not imgconverter.HAS_AVIF:
+            pytest.skip("no AVIF in this Pillow")
+        from PIL import _avif
+
+        expected = tuple(name for name in ("aom", "rav1e", "svt") if _avif.encoder_codec_available(name))
+        assert imgconverter._avif_encoders() == expected
+
+    def test_a_missing_encoder_falls_back_with_a_note(self, tmp_path, monkeypatch):
+        import imgconverter
+
+        if not imgconverter.HAS_AVIF:
+            pytest.skip("no AVIF in this Pillow")
+        monkeypatch.setattr(imgconverter, "_avif_encoders", lambda: ("aom",))
+        src = tmp_path / "a.png"
+        Image.new("RGB", (64, 48), "teal").save(src)
+        result = imgconverter.convert_file(
+            src, tmp_path / "out", opts=imgconverter.ConvertOptions(fmt="avif", avif_codec="rav1e"))
+        assert result.success, result.error
+        assert any("rav1e isn't in this Pillow build" in warning for warning in result.warnings)
+
+    def test_the_cli_stops_before_the_batch(self, tmp_path, monkeypatch, capsys):
+        import imgconverter
+
+        monkeypatch.setattr(imgconverter, "_avif_encoders", lambda: ("aom",))
+        (tmp_path / "in").mkdir()
+        Image.new("RGB", (64, 48), "teal").save(tmp_path / "in" / "a.png")
+        args = _build_parser().parse_args([
+            "--input", str(tmp_path / "in"), "--output", str(tmp_path / "out"),
+            "--format", "avif", "--avif-codec", "svt"])
+        with pytest.raises(SystemExit) as stop:
+            imgconverter._run_cli(args)
+        assert stop.value.code == imgconverter.EXIT_DEP_MISSING
+        assert "--avif-codec svt" in capsys.readouterr().err
+        assert not list((tmp_path / "out").rglob("*.avif"))
+
+    def test_a_preset_naming_a_missing_encoder_loads_as_auto(self, monkeypatch):
+        import imgconverter
+
+        monkeypatch.setattr(imgconverter, "_avif_encoders", lambda: ("aom",))
+        fake = _FakePresetWindow()
+        notes = []
+        fake._log = notes.append
+        imgconverter._apply_preset_to_gui_controls(fake, _advanced_preset_payload())
+        assert fake.avif_codec_combo.value == 0
+        assert any("svt" in note for note in notes)
+
+
 class TestPresets:
     """Verify list_presets returns built-in presets and can merge user presets."""
 
@@ -1745,9 +1798,10 @@ class TestPresets:
         assert args.no_structure is True
         assert args.resize == "scale:50"
 
-    def test_gui_preset_applies_advanced_controls(self):
+    def test_gui_preset_applies_advanced_controls(self, monkeypatch):
         import imgconverter
 
+        monkeypatch.setattr(imgconverter, "_avif_encoders", lambda: ("aom", "rav1e", "svt"))
         fake = _FakePresetWindow()
         imgconverter._apply_preset_to_gui_controls(fake, _advanced_preset_payload())
 

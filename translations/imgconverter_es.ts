@@ -1881,8 +1881,13 @@ Quitar todo: elimina todos los metadatos EXIF, ICC y XMP</translation>
     </message>
     <message>
         <location filename="..\imgconverter.py" line="15343" />
-        <source>AVIF encoder. Auto lets Pillow choose, svt is fastest, aom has best compression, rav1e is in between.</source>
-        <translation>Codificador AVIF. Automático deja elegir a Pillow, svt es el más rápido, aom comprime mejor y rav1e queda en medio.</translation>
+        <source>AVIF encoder. Auto lets Pillow choose. Encoders this Pillow build lacks are greyed out.</source>
+        <translation>Codificador AVIF. Automático deja elegir a Pillow. Los codificadores que esta versión de Pillow no incluye aparecen en gris.</translation>
+    </message>
+    <message>
+        <location filename="..\imgconverter.py" line="15342" />
+        <source>This Pillow build doesn't include this encoder.</source>
+        <translation>Esta versión de Pillow no incluye este codificador.</translation>
     </message>
     <message>
         <location filename="..\imgconverter.py" line="15348" />
