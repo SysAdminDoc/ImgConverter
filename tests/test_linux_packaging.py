@@ -139,8 +139,21 @@ def test_the_bundle_check_reads_ldd_and_objdump():
     assert check_bundle.missing_libraries(ldd) == ["libxcb-cursor.so.0"]
     assert check_bundle.glibc_floor(objdump) == (2, 34)
     assert check_bundle.glibc_floor("") == (2, 2)
+    assert check_bundle.glibcxx_need(objdump) == 0
     assert check_bundle.always_loaded("libpython3.11.so.1.0")
     assert check_bundle.always_loaded("PyQt6/Qt6/plugins/platforms/libqxcb.so")
     assert not check_bundle.always_loaded("PyQt6/Qt6/plugins/platformthemes/libqgtk3.so")
     assert not check_bundle.always_loaded("PyQt6/Qt6/plugins/platforms/libqwayland-egl.so")
 
+
+def test_the_libstdcxx_floor_names_the_gcc_release_that_first_had_each_symbol():
+    objdump = ("0000 DF *UND* 0000 (GLIBCXX_3.4.21) _ZNSt7__cxx1112basic_string\n"
+               "0000 DF *UND* 0000 (GLIBCXX_3.4.29) _ZNSt15__exception_ptr\n"
+               "0000 DF *UND* 0000 (CXXABI_1.3.13) __cxa_init_primary_exception\n")
+
+    assert check_bundle.glibcxx_need(objdump) == 29
+    assert check_bundle.gcc_for(29) == "11"
+    assert check_bundle.gcc_for(28) == "9.3"
+    assert check_bundle.gcc_for(10) == "8"  # older than any table entry: any supported distro has it
+    assert check_bundle.gcc_for(0) == "0"
+    assert check_bundle.gcc_for(99) is None  # newer than the table: the check stops and says so

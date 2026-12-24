@@ -32,7 +32,7 @@ trap send_results EXIT
 # What Qt's X11 and Wayland platform plugins load from the system. The .deb depends on this
 # list, and check_bundle.py proves nothing else is missing. Only these and the
 # build tools are installed when it runs, so test-only packages can't hide a gap.
-RUNTIME=(libc6 libfontconfig1 libfreetype6 libdbus-1-3 libgl1 libegl1 libglib2.0-0 libx11-6 libx11-xcb1
+RUNTIME=(libc6 libstdc++6 libgcc-s1 libexpat1 libfontconfig1 libfreetype6 libdbus-1-3 libgl1 libegl1 libglib2.0-0 libx11-6 libx11-xcb1
          libxkbcommon0 libxkbcommon-x11-0 libxcb1 libxcb-cursor0 libxcb-glx0 libxcb-icccm4 libxcb-image0
          libxcb-keysyms1 libxcb-randr0 libxcb-render0 libxcb-render-util0 libxcb-shape0 libxcb-shm0
          libxcb-sync1 libxcb-util1 libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 libwayland-client0
@@ -58,7 +58,7 @@ VERSION=$(python3 -c 'import re; print(re.search(r"^APP_VERSION\s*=\s*\"([0-9.]+
 rm -rf build dist/ImgConverter
 pyinstaller --noconfirm --log-level WARN ImgConverter.spec
 python3 packaging/linux/check_bundle.py dist/ImgConverter | tee "$OUT/bundle-check.txt"
-GLIBC=$(tail -1 "$OUT/bundle-check.txt")
+read -r GLIBC GCC < <(tail -1 "$OUT/bundle-check.txt")
 BIN=$OUT/ImgConverter-Linux-x86_64
 cp dist/ImgConverter "$BIN"
 apt-get install -y -q --no-install-recommends desktop-file-utils xvfb xauth
@@ -76,7 +76,15 @@ for size in 256 512; do
 done
 install -Dm644 LICENSE "$PKG/usr/share/doc/imgconverter/copyright"
 install -Dm644 THIRD_PARTY_NOTICES.txt "$PKG/usr/share/doc/imgconverter/THIRD_PARTY_NOTICES.txt"
-depends=$(printf '%s, ' "${RUNTIME[@]/#libc6/libc6 (>= $GLIBC)}")
+deps=()
+for package in "${RUNTIME[@]}"; do
+    case $package in
+        libc6) deps+=("libc6 (>= $GLIBC)") ;;
+        libstdc++6) deps+=("libstdc++6 (>= $GCC)") ;;
+        *) deps+=("$package") ;;
+    esac
+done
+depends=$(printf '%s, ' "${deps[@]}")
 mkdir -p "$PKG/DEBIAN"
 cat > "$PKG/DEBIAN/control" <<EOF
 Package: imgconverter

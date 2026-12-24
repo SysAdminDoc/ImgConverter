@@ -73,8 +73,11 @@ afterwards unless you pass `--keep`. Everything lands in `dist/linux/`:
 `build.sh` is what runs in the guest. `check_bundle.py` unpacks the binary's
 libraries and runs `ldd` on each with only the .deb's dependencies installed,
 so a missing system library stops the build. It also finds the newest glibc
-any of them needs, which becomes the .deb's `libc6` floor: 2.36 today, set by
-the `libstdc++` and `libexpat` that come from Debian 12. The guest converts a
+any of them needs, which becomes the .deb's `libc6` floor (2.34 today, set by
+Qt), and the oldest GCC whose libstdc++ has every `GLIBCXX` version they use,
+which becomes its `libstdc++6` floor (GCC 11). `ImgConverter.spec` leaves
+libstdc++, libgcc_s, libexpat and libmvec to the system on Linux, because
+Debian 12's copies would raise the glibc floor to 2.36. The guest converts a
 test picture with the binary, the installed .deb and the Flatpak, and opens
 the window of each under Xvfb for the screenshots. Nothing is published.
 

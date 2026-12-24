@@ -6,7 +6,8 @@ Unpacks the libraries inside the binary the way it does when it starts, runs
 ldd on each, and fails if one that always loads can't find a system library.
 Qt plugins that load only on some desktops (GTK themes, Wayland, input
 methods) are listed but don't fail the check. The last line printed is the
-newest glibc version anything inside needs: the .deb's libc6 floor.
+newest glibc version anything inside needs and the oldest GCC whose libstdc++
+has every GLIBCXX version they use: the .deb's libc6 and libstdc++6 floors.
 """
 from __future__ import annotations
 
@@ -22,6 +23,12 @@ from pathlib import Path
 ALWAYS_LOADED_PLUGINS = ("platforms/libqxcb.so", "xcbglintegrations/", "imageformats/", "iconengines/", "styles/")
 
 
+# The GCC release whose libstdc++ first has each GLIBCXX_3.4.N symbol version
+# (from libstdc++'s ABI policy page), for the .deb's libstdc++6 floor.
+GCC_FOR_GLIBCXX = {25: "8", 26: "9", 27: "9.2", 28: "9.3", 29: "11", 30: "12", 31: "13", 32: "13.2",
+                   33: "14", 34: "15"}
+
+
 def always_loaded(name: str) -> bool:
     if "/plugins/" not in f"/{name}":
         return True
@@ -31,6 +38,21 @@ def always_loaded(name: str) -> bool:
 def glibc_floor(objdump_output: str) -> tuple[int, int]:
     found = [(int(major), int(minor)) for major, minor in re.findall(r"\bGLIBC_(\d+)\.(\d+)\b", objdump_output)]
     return max(found, default=(2, 2))
+
+
+def glibcxx_need(objdump_output: str) -> int:
+    """The newest GLIBCXX_3.4.N this library uses, as N (0 when it uses none)."""
+    return max((int(n) for n in re.findall(r"\bGLIBCXX_3\.4\.(\d+)\b", objdump_output)), default=0)
+
+
+def gcc_for(glibcxx: int) -> str | None:
+    """The oldest GCC whose libstdc++ has GLIBCXX_3.4.<glibcxx>, or None when the table is too old to say."""
+    if glibcxx == 0:
+        return "0"
+    if glibcxx > max(GCC_FOR_GLIBCXX):
+        return None
+    # Anything older than the table is in every libstdc++ a distro still ships.
+    return GCC_FOR_GLIBCXX[max(glibcxx, min(GCC_FOR_GLIBCXX))]
 
 
 def missing_libraries(ldd_output: str) -> list[str]:
@@ -65,13 +87,14 @@ def main(argv: list[str]) -> int:
             return 1
         # The binary puts its own folder on the library path when it starts.
         env = dict(os.environ, LD_LIBRARY_PATH=str(root))
-        floors = {binary.name: glibc_floor(subprocess.run(["objdump", "-T", str(binary)], capture_output=True,
-                                                          text=True).stdout)}
+        floors, cxx = {}, {}
         failed = False
-        for elf in sorted(elves):
-            name = elf.relative_to(root).as_posix()
-            floors[name] = glibc_floor(subprocess.run(["objdump", "-T", str(elf)], capture_output=True,
-                                                      text=True).stdout)
+        for elf in [binary, *sorted(elves)]:
+            name = binary.name if elf == binary else elf.relative_to(root).as_posix()
+            symbols = subprocess.run(["objdump", "-T", str(elf)], capture_output=True, text=True).stdout
+            floors[name], cxx[name] = glibc_floor(symbols), glibcxx_need(symbols)
+            if elf == binary:
+                continue
             missing = missing_libraries(subprocess.run(["ldd", str(elf)], capture_output=True, text=True,
                                                        env=env).stdout)
             if missing:
@@ -82,7 +105,16 @@ def main(argv: list[str]) -> int:
         newest = sorted(name for name, needs in floors.items() if needs == floor)
         print(f"{len(elves)} libraries checked; glibc {floor[0]}.{floor[1]} is needed by {', '.join(newest[:8])}"
               + (f" and {len(newest) - 8} more" if len(newest) > 8 else ""))
-        print(f"{floor[0]}.{floor[1]}")
+        glibcxx = max(cxx.values())
+        gcc = gcc_for(glibcxx)
+        users = sorted(name for name, needs in cxx.items() if needs == glibcxx)
+        if gcc is None:
+            print(f"GLIBCXX_3.4.{glibcxx} (used by {', '.join(users[:4])}) is newer than GCC_FOR_GLIBCXX knows: add it")
+            return 1
+        if glibcxx:
+            print(f"libstdc++ from GCC {gcc} or newer is needed for GLIBCXX_3.4.{glibcxx}, used by {', '.join(users[:4])}"
+                  + (f" and {len(users) - 4} more" if len(users) > 4 else ""))
+        print(f"{floor[0]}.{floor[1]} {gcc}")
     return 1 if failed else 0
 
 

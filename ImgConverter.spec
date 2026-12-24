@@ -81,6 +81,12 @@ a = Analysis(
 # Qt's software OpenGL renderer (20 MB). PyInstaller's Qt hook always collects
 # it, but the app draws with widgets only and never asks for OpenGL.
 a.binaries = [entry for entry in a.binaries if Path(entry[0]).name.lower() != 'opengl32sw.dll']
+# Every glibc system has these, and the build machine's copies would need its
+# glibc: Debian 12's libstdc++ and libexpat want 2.36, while everything else
+# inside runs on 2.34 (Ubuntu 22.04, RHEL 9). libmvec is part of glibc itself.
+if sys.platform.startswith('linux'):
+    LINUX_SYSTEM_LIBRARIES = {'libstdc++.so.6', 'libgcc_s.so.1', 'libexpat.so.1', 'libmvec.so.1'}
+    a.binaries = [entry for entry in a.binaries if Path(entry[0]).name not in LINUX_SYSTEM_LIBRARIES]
 pyz = PYZ(a.pure)
 
 exe = EXE(
