@@ -419,6 +419,15 @@ class TestReleaseMetadataConsistency:
         readme = Path("README.md").read_text(encoding="utf-8")
         assert f"Version-{imgconverter.APP_VERSION}-" in readme
 
+    def test_readme_opening_names_every_format_and_the_download_page(self):
+        import imgconverter
+        opening = Path("README.md").read_text(encoding="utf-8").split("\n## ")[0]
+        outputs = {"webp": "WebP", "jxl": "JPEG XL"}
+        names = [*imgconverter.FORMAT_FAMILIES] + [
+            outputs.get(code, code.upper()) for code in imgconverter.FORMAT_CHOICES if code != "auto"]
+        assert [name for name in names if name not in opening] == []
+        assert "https://github.com/SysAdminDoc/ImgConverter/releases" in opening
+
     def test_dependency_floors_match_across_sources(self):
         pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
         reqs_text = Path("requirements.txt").read_text(encoding="utf-8")

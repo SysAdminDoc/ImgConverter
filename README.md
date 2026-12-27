@@ -1,11 +1,21 @@
 # ImgConverter
 
-Universal image batch converter with a modern, local-first GUI. Scans directories recursively and converts JPEG, PNG, HEIC, AVIF, WebP, JPEG XL, Camera RAW, TIFF, BMP, JPEG 2000, QOI, ICO, and GIF files to JPEG, PNG, WebP, AVIF, TIFF, or JPEG XL with full metadata preservation.
+Universal image batch converter with a modern, local-first GUI. Scans directories recursively and converts JPEG, PNG, HEIC/HEIF, AVIF, WebP, TIFF, BMP, JPEG 2000, ICO/CUR, GIF, JPEG XL, Camera RAW, QOI, SVG, PDF, PSD, FITS, OpenEXR, DPX/Cineon and GIMP XCF files to JPEG, PNG, WebP, AVIF, TIFF, JPEG XL or HTJ2K with full metadata preservation.
 
 ![Version](https://img.shields.io/badge/Version-3.9.3-blue)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)
+
+**Free here, paid in other converters:**
+
+- Watch folders that convert new files as they arrive
+- A full command line for scripts and scheduled jobs
+- "Convert with ImgConverter" in the first level of the Windows 11 right-click menu
+- HEIC and HEIF without Microsoft's paid HEVC Video Extensions
+- Google Takeout repair: dates, places and descriptions from the `.supplemental-metadata.json` files go back into the photos
+
+**Official downloads:** only at https://github.com/SysAdminDoc/ImgConverter/releases. Other sites offering ImgConverter downloads are not this project.
 
 <p align="center">
   <a href="https://ko-fi.com/X8K126YVER">
@@ -31,7 +41,7 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 | **Format selection** | Force you to pick JPEG or PNG for everything | Auto-detects: JPEG for photos, PNG only when transparency exists |
 | **Metadata** | Online converters and many CLI tools strip EXIF/GPS/timestamps | Preserves EXIF, ICC, and XMP data by default |
 | **Performance** | Single-threaded or limited concurrency | Parallel conversion with configurable worker count (up to 32) |
-| **Format coverage** | Most only handle HEIC or one format at a time | 13+ input format families from a single tool |
+| **Format coverage** | Most only handle HEIC or one format at a time | 20 input format families from a single tool |
 | **Privacy** | Free online converters upload your images to remote servers — FBI/IC3 warned (March 2025) some install ransomware or scrape EXIF GPS data | Runs entirely offline. Your files never leave your machine. The only request it can make is a daily update check on the Tools page, which is off unless you turn it on |
 
 ## Supported Input Formats
