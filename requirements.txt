@@ -5,14 +5,14 @@
 # Required:
 Pillow>=13.0.0
 pillow-heif>=1.9.0
-PyQt6>=6.10
+PyQt6>=6.11
 
 # Optional — install only if you need that format family:
 # numpy>=1.26                 # HDR tone mapping + PSNR quality target
-# pillow-jxl-plugin>=1.3.6   # JPEG XL input + output
+# pillow-jxl-plugin>=1.3.8   # JPEG XL input + output
 # rawpy>=0.28.0              # Camera RAW (CR2/CR3/NEF/ARW/DNG/...)
 # watchdog>=6.0              # Lower-latency watch mode events
-# c2pa-python>=0.35          # Native C2PA manifest verification
+# c2pa-python>=0.39.2        # Native C2PA manifest verification
 # imagecodecs>=2026.11.11    # Jpegli JPEG encoder (--jpegli) and HTJ2K output; Python 3.12 or newer
 # resvg-py>=0.6.0            # SVG input
 # pypdfium2>=5.16.0          # PDF input, one picture per page

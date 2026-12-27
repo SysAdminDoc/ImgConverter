@@ -84,13 +84,19 @@ ERROR_CODE_RESOURCE_LIMIT = 1001
 # Dependency floors. Pillow 13.0 closes the critical advisories against 12.x
 # (https://github.com/python-pillow/Pillow/security/advisories), and
 # pillow-heif 1.9.0 is the first with libheif 1.23.7, a security release.
+# pillow-jxl-plugin 1.3.8 is the first that writes 16-bit gray and float
+# pictures, and c2pa-python 0.39.2 links c2pa-rs 0.92.9, which bounds OCSP
+# downloads (0.35 linked 0.88.0). PyQt6 6.11 is the first whose Qt runtime
+# brings an msvcp140.dll (14.44) new enough for libraries built with Visual
+# Studio 2022 17.10 or later: Qt 6.10's 14.26 made OpenImageIO's EXR writer
+# crash. packaging/release_gate.py runs the suite with every package at its floor.
 DEP_FLOORS = {
     "PIL":          ("Pillow",             "13.0.0"),
     "pillow_heif":  ("pillow-heif",        "1.9.0"),
-    "PyQt6":        ("PyQt6",              "6.10"),
+    "PyQt6":        ("PyQt6",              "6.11"),
     "rawpy":        ("rawpy",              "0.28.0"),    # optional
-    "pillow_jxl":   ("pillow-jxl-plugin",  "1.3.6"),     # optional
-    "c2pa":         ("c2pa-python",        "0.35"),       # optional
+    "pillow_jxl":   ("pillow-jxl-plugin",  "1.3.8"),     # optional
+    "c2pa":         ("c2pa-python",        "0.39.2"),     # optional
     "watchdog":     ("watchdog",           "6.0"),        # optional
     "imagecodecs":  ("imagecodecs",        "2026.11.11"), # optional
     "resvg_py":     ("resvg-py",           "0.6.0"),      # optional

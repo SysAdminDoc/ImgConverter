@@ -8,6 +8,7 @@ requested output directory and never invokes a signing tool.
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import hashlib
 import json
@@ -105,19 +106,35 @@ def _untested_ends(claimed: list[str], tested: set[str]) -> list[str]:
     return [version for version in ends if version not in tested]
 
 
+def _floor_pins(repo_root: Path, version: tuple[int, int]) -> tuple[str, ...]:
+    """DEP_FLOORS from imgconverter.py as exact pins, without what this Python can't install."""
+    found = {}
+    for node in ast.parse((repo_root / "imgconverter.py").read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            found[node.targets[0].id] = node.value
+    floors = ast.literal_eval(found["DEP_FLOORS"])
+    newer = ast.literal_eval(found["DEP_MIN_PYTHON"])
+    return tuple(f"{name}=={floor}" for module, (name, floor) in floors.items()
+                 if version >= newer.get(module, version))
+
+
 def _suite(interpreter: Path, venv_dir: Path, *, repo_root: Path, env: dict[str, str],
-           logs: Path, basetemp: Path, timeout: int) -> str:
-    """Install .[all,dev] for one more Python and run the suite. Returns its X.Y version."""
+           logs: Path, basetemp: Path, timeout: int, floors: tuple[str, ...] = ()) -> str:
+    """Install .[all,dev] for one more Python and run the suite. Returns its X.Y version.
+
+    ``floors`` pins packages to their declared minimums.
+    """
     _run([str(interpreter), "-m", "venv", str(venv_dir)],
          cwd=repo_root, env=env, log_path=logs / f"venv-{venv_dir.name}.log", timeout=timeout)
     python = _venv_python(venv_dir)
     version = _run([str(python), "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
                    cwd=repo_root, env=env, log_path=logs / f"version-{venv_dir.name}.log",
                    timeout=timeout).stdout.strip()
-    _run([str(python), "-m", "pip", "install", "--disable-pip-version-check", ".[all,dev]"],
-         cwd=repo_root, env=env, log_path=logs / f"pip-all-dev-{version}.log", timeout=timeout)
+    label = f"{version}-floors" if floors else version
+    _run([str(python), "-m", "pip", "install", "--disable-pip-version-check", ".[all,dev]", *floors],
+         cwd=repo_root, env=env, log_path=logs / f"pip-all-dev-{label}.log", timeout=timeout)
     _run([str(python), "-m", "pytest", "-q", "--basetemp", str(basetemp)],
-         cwd=repo_root, env=env, log_path=logs / f"pytest-{version}.log", timeout=timeout)
+         cwd=repo_root, env=env, log_path=logs / f"pytest-{label}.log", timeout=timeout)
     return version
 
 
@@ -266,16 +283,16 @@ def _smoke_environment(smoke_home: Path) -> dict[str, str]:
     return environment
 
 
-def _check_window(artifact: Path, *, home: Path, env: dict[str, str], logs: Path,
-                  timeout: int = 180) -> None:
-    """Open the packaged window offscreen. It has to start, stay open and log no error."""
+def _check_window(command: list[str], *, home: Path, env: dict[str, str], logs: Path,
+                  log_name: str = "smoke-window.log", timeout: int = 180) -> None:
+    """Open the app's window offscreen. It has to start, stay open and log no error."""
     app_log = home / ".cache" / "imgconverter" / "imgconverter.log"
     crashes = app_log.parent / "crashes"
     app_log.unlink(missing_ok=True)
     own_group = {"start_new_session": True} if os.name != "nt" else {}
-    with open(logs / "smoke-window.log", "wb") as output:
+    with open(logs / log_name, "wb") as output:
         process = subprocess.Popen(
-            [str(artifact)], cwd=str(home), env=env,
+            command, cwd=str(home), env=env,
             stdin=subprocess.DEVNULL, stdout=output, stderr=output, **own_group,
         )
         try:
@@ -283,9 +300,9 @@ def _check_window(artifact: Path, *, home: Path, env: dict[str, str], logs: Path
             started = 0.0
             while not started or time.monotonic() < started + 5:
                 if process.poll() is not None:
-                    raise GateError(f"the packaged window closed with code {process.returncode}")
+                    raise GateError(f"the window closed with code {process.returncode}")
                 if time.monotonic() > deadline:
-                    raise GateError(f"the packaged window didn't open within {timeout}s")
+                    raise GateError(f"the window didn't open within {timeout}s")
                 if not started and app_log.is_file() and "started (GUI mode)" in app_log.read_text(
                         encoding="utf-8", errors="replace"):
                     started = time.monotonic()
@@ -300,7 +317,7 @@ def _check_window(artifact: Path, *, home: Path, env: dict[str, str], logs: Path
             process.wait(timeout=60)
     failures = sorted(crashes.glob("crash-*.txt"))
     if failures:
-        raise GateError("the packaged window logged an error:\n"
+        raise GateError("the window logged an error:\n"
                         + failures[0].read_text(encoding="utf-8", errors="replace"))
 
 
@@ -414,6 +431,12 @@ def _run_gate(args: argparse.Namespace) -> Path:
                 f"pyproject.toml claims Python {claimed[0]} to {claimed[-1]}, but the suite "
                 f"didn't run on {' or '.join(missing)}. Pass those interpreters with --test-python, "
                 f"or drop the versions that don't pass from the classifiers.")
+        floors_venv = temporary_root / "venv-floors"
+        _suite(Path(sys.executable), floors_venv, repo_root=repo_root, env=env, logs=logs,
+               basetemp=temporary_root / "pytest-floors", timeout=gate_timeout,
+               floors=_floor_pins(repo_root, sys.version_info[:2]))
+        _check_window([str(_venv_python(floors_venv)), str(repo_root / "imgconverter.py")],
+                      home=smoke_home, env=env, logs=logs, log_name="window-floors.log")
 
         stage_dist = temporary_root / "dist"
         stage_build = temporary_root / "build"
@@ -490,7 +513,7 @@ def _run_gate(args: argparse.Namespace) -> Path:
             log_path=logs / "smoke-conversion-verify.log",
             timeout=300,
         )
-        _check_window(artifact, home=smoke_home, env=env, logs=logs)
+        _check_window([str(artifact)], home=smoke_home, env=env, logs=logs)
         if os.name == "nt":
             photo = smoke_workspace / "my photos" / "red barn.heic"
             photo.parent.mkdir()
