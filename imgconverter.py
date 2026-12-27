@@ -536,10 +536,19 @@ except ImportError:
 def _verify_c2pa(path: Path) -> dict[str, object] | None:
     """Verify C2PA manifest. Prefers c2pa-python SDK, falls back to c2patool subprocess."""
     if HAS_C2PA_PYTHON:
-        return _verify_c2pa_sdk(path)
+        # The SDK parses the manifest in native code, so it gets a helper process.
+        try:
+            return _decode_isolated(_c2pa_report, str(path), DecodeResourcePolicy())[0]
+        except Exception as e:
+            return {"status": "not-verified", "error": _redact_text(str(e)[:200])}
     if C2PATOOL_PATH:
         return _verify_c2pa_tool(path)
     return None
+
+
+def _c2pa_report(src: str, _policy) -> tuple:
+    """``_verify_c2pa_sdk`` in the shape a decoder helper returns."""
+    return _verify_c2pa_sdk(Path(src)), b""
 
 
 def _verify_c2pa_sdk(path: Path) -> dict[str, object] | None:
@@ -6967,8 +6976,9 @@ def _finalize_metadata_report(result: ConvertResult, after: dict[str, bool],
         result.warnings.append("metadata dropped: " + ", ".join(dropped))
 
 
-# LibRaw and libjxl are native code. A damaged file can crash them or keep
-# them busy forever, so they run in helper processes and a bad file fails alone.
+# LibRaw, libjxl, OpenJPEG and the C2PA SDK are native code. A damaged file can
+# crash them or keep them busy forever, so they run in helper processes and a
+# bad file fails alone.
 ISOLATE_DECODERS = os.environ.get("IMGCONVERTER_DECODE_IN_PROCESS", "") != "1"
 DECODE_HELPER_SECONDS = 180.0
 DECODE_HELPER_MIN_MEMORY = 2 << 30
@@ -7581,7 +7591,7 @@ def _open_image(
         return img, meta
 
     img = None
-    if suffix in JXL_EXTS and HAS_JXL:
+    if (suffix in JXL_EXTS and HAS_JXL) or suffix in JP2_EXTS:
         header, data = _decode_isolated(_decode_picture_pixels, str(src), policy)
         if header is not None:
             mode, size, info, facts, kind = header

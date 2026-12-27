@@ -308,6 +308,24 @@ def test_a_decoder_that_crashes_or_hangs_fails_only_that_file(rgb_image, tmp_wor
         assert output.size == rgb_image.size
 
 
+def test_jpeg_2000_and_c2pa_run_in_the_helper(rgb_image, tmp_workdir, monkeypatch):
+    import imgconverter
+
+    def here(*args, **kwargs):
+        raise AssertionError("ran in the app's own process")
+
+    source = tmp_workdir / "photo.jp2"
+    rgb_image.save(source)
+    monkeypatch.setattr(imgconverter, "_open_picture", here)
+    picture, _meta = imgconverter._open_image(source)
+    assert picture.size == rgb_image.size and picture.format == "JPEG2000"
+    if imgconverter.HAS_C2PA_PYTHON:
+        plain = tmp_workdir / "plain.jpg"
+        rgb_image.save(plain)
+        monkeypatch.setattr(imgconverter, "_verify_c2pa_sdk", here)
+        assert imgconverter._verify_c2pa(plain) == {"status": "no-manifest"}
+
+
 @pytest.mark.parametrize("ext, size, how", [
     (".webp", (37, 29), {"lossless": True}), (".webp", (640, 480), {"quality": 80}),
     (".webp", (300, 200), {"exif": b"Exif\0\0MM\0*\0\0\0\x08\0\0"}),
