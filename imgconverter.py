@@ -20,6 +20,7 @@ import re
 import secrets
 import stat
 import struct
+import zlib
 import sys, os, subprocess, importlib, platform, ctypes, argparse, shutil, tempfile, shlex, math
 import contextlib
 import importlib.util
@@ -2406,6 +2407,23 @@ def _png_text_chunks(src: Path, limit: int = 16 << 20) -> list[tuple[bytes, byte
     return chunks
 
 
+def _add_png_chunks(path: Path, chunks: list[tuple[bytes, bytes]]) -> None:
+    """Put chunks right after a finished PNG's header, unless it has them already."""
+    data = path.read_bytes()
+    at, present = 8, set()
+    while at + 8 <= len(data):
+        size, kind = struct.unpack_from(">I4s", data, at)
+        if kind == b"IDAT":
+            break
+        present.add(kind)
+        at += 12 + size
+    added = b"".join(
+        struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        for kind, body in chunks if kind not in present)
+    if added:
+        path.write_bytes(data[:33] + added + data[33:])
+
+
 def _png_text_left_out(meta: dict, fmt_pil: str, result: "ConvertResult") -> None:
     """Say so when PNG text chunks can't go into the output format."""
     if fmt_pil != "PNG" and (chunks := meta.get("png_text")):
@@ -2627,7 +2645,9 @@ FORMAT_MODES = {
     "HTJ2K": ("L", "RGB", "RGBA", "I;16"),
 }
 # Things about the pixels that Pillow doesn't pass on. See _pixel_facts.
-PIXEL_FACTS = ("bit_depth", "color_code", "white_is_zero")
+PIXEL_FACTS = ("bit_depth", "color_code", "white_is_zero", "hdr_chunks")
+# Chunks that say how bright an HDR PNG is. Pillow writes none of them back.
+PNG_HDR_CHUNKS = (b"cICP", b"mDCV", b"cLLI")
 
 
 def _warn(result: "ConvertResult", text: str) -> None:
@@ -2687,6 +2707,7 @@ WIDE_PRIMARIES = {
         (0.67348, 0.27904, -0.00194), (0.16566, 0.67535, 0.02998), (0.12505, 0.04561, 0.79685))),
 }
 HDR_CURVES = {16: "pq", 18: "hlg"}
+HDR_PALE = "hdr: this picture is stored as HDR ({}), so it will look pale. Turn on tone mapping to fix that"
 
 
 def _pixel_facts(img: Image.Image, src: Path) -> dict:
@@ -2711,9 +2732,19 @@ def _pixel_facts(img: Image.Image, src: Path) -> dict:
             if depth == 16 and isinstance(clear, tuple):
                 # Pillow keeps the top 8 bits of the pixels, but not of this.
                 img.info["transparency"] = tuple(value >> 8 for value in clear)
-            at = head.find(b"\0\0\0\4cICP")
-            if at > 0:
-                code = head[at + 8], head[at + 9]
+            at, found = 8, []
+            while at + 8 <= len(head):
+                size, kind = struct.unpack_from(">I4s", head, at)
+                if kind in (b"IDAT", b"IEND"):
+                    break
+                if kind in PNG_HDR_CHUNKS and len(data := head[at + 8:at + 8 + size]) == size:
+                    found.append((kind, data))
+                at += 12 + size
+            cicp = dict(found).get(b"cICP", b"")
+            if len(cicp) == 4:
+                code = cicp[0], cicp[1]
+                if code[1] in HDR_CURVES:
+                    facts["hdr_chunks"] = found
         else:
             at = head.find(b"av1C")
             if 0 < at < len(head) - 6:
@@ -7715,12 +7746,12 @@ def _transform_image(
         if wants_tone_map:
             img = _tone_map_hdr(img, opts.tone_map, transfer, _color_code(meta)[0], src)
             meta.pop("icc_profile", None)
+            meta.pop("hdr_chunks", None)
             if opts.icc_override:
                 meta["icc_profile"] = _srgb_profile()  # so the next step converts from it
             _warn(result, f"hdr: detected {transfer}; tone-mapped with {opts.tone_map} curve")
         else:
-            _warn(result, f"hdr: this picture is stored as HDR ({transfer.upper()}), so it will "
-                          "look pale. Turn on tone mapping to fix that")
+            _warn(result, HDR_PALE.format(transfer.upper()))
     elif wants_tone_map and meta.get("bit_depth", 8) > 8:
         _warn(result, "tone-map: skipped, because the picture isn't stored as HDR (PQ or HLG)")
 
@@ -7728,11 +7759,15 @@ def _transform_image(
     if opts.icc_override and not opts.convert_to_srgb:
         try:
             img = _use_profile(img, meta, opts.icc_override, result)
+            meta.pop("hdr_chunks", None)  # they'd win over the chosen profile
             _warn(result, f"icc-override: embedded {opts.icc_override}")
         except Exception as e:
             _warn(result, f"icc-override failed: {e}")
     if opts.convert_to_srgb:
-        img = _to_srgb(img, meta, result)
+        converted = _to_srgb(img, meta, result)
+        if converted is not img:
+            meta.pop("hdr_chunks", None)
+        img = converted
 
     img = _resize_image(img, opts, result)
 
@@ -9128,6 +9163,12 @@ def convert_file(
                         result.warnings.append("png: pngquant skipped (output not smaller)")
                 except Exception as e:
                     result.warnings.append(f"pngquant failed: {e}")
+            if out_fmt == "PNG" and (hdr_chunks := meta.get("hdr_chunks")):
+                _add_png_chunks(temp_path, hdr_chunks)
+                pale = HDR_PALE.format(_detect_hdr(meta).upper())
+                if pale in result.warnings:
+                    result.warnings.remove(pale)
+                _warn(result, "hdr: kept the PNG's HDR tags, so HDR screens show it as it was")
 
         # ExifTool pass: maker notes, IPTC and whatever else Pillow can't carry,
         # plus values from a Google Photos sidecar. One run for all of it.

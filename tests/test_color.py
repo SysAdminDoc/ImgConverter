@@ -836,3 +836,23 @@ def test_tone_mapping_gray_and_with_a_chosen_profile(tmp_path):
     with Image.open(plain.dst) as one, Image.open(chosen.dst) as other:
         seen = looks_like(other.convert("RGB"), other.info["icc_profile"]).getpixel((9, 9))
         assert seen == pytest.approx(one.convert("RGB").getpixel((9, 9)), abs=2)
+
+
+def test_hdr_png_keeps_its_hdr_tags_unless_tone_mapped(tmp_path):
+    tags = [(b"cICP", bytes([9, 16, 0, 1])), (b"mDCV", bytes(range(24))),
+            (b"cLLI", struct.pack(">II", 10_000_000, 4_000_000))]
+    src = png16(tmp_path / "pq.png", 2, (38000,) * 3, (38000,) * 3, tags)
+
+    def chunks(path):
+        data, at, found = path.read_bytes(), 8, {}
+        while at < len(data):
+            size, kind = struct.unpack_from(">I4s", data, at)
+            found[kind] = data[at + 8:at + 8 + size]
+            at += 12 + size
+        return found
+
+    kept = convert(src, tmp_path / "kept", "png", resize_mode="scale", resize_value=50)
+    assert {kind: chunks(kept.dst).get(kind) for kind, _ in tags} == dict(tags)
+    assert not any("look pale" in w for w in kept.warnings)
+    mapped = convert(src, tmp_path / "mapped", "png", resize_mode="scale", resize_value=50, tone_map="reinhard")
+    assert not set(dict(tags)) & set(chunks(mapped.dst))
