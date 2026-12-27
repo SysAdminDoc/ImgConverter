@@ -2254,6 +2254,16 @@ Quitar todo: elimina todos los metadatos EXIF, ICC y XMP</translation>
         <translation>Los archivos convertidos reciben la fecha de modificación del original (y en Windows, también la de creación), así los álbumes siguen ordenados por cuándo se hicieron las fotos</translation>
     </message>
     <message>
+        <location filename="..\imgconverter.py" line="15812" />
+        <source>Use the date the photo was taken</source>
+        <translation>Usar la fecha en que se hizo la foto</translation>
+    </message>
+    <message>
+        <location filename="..\imgconverter.py" line="15813" />
+        <source>Converted files get the date the photo was taken (EXIF DateTimeOriginal, in the camera's time zone when it saved one). Pictures without it get the original's dates</source>
+        <translation>Los archivos convertidos reciben la fecha en que se hizo la foto (EXIF DateTimeOriginal, en la zona horaria de la cámara si la guardó). Las imágenes sin ella reciben las fechas del original</translation>
+    </message>
+    <message>
         <location filename="..\imgconverter.py" line="15815" />
         <source>Target PSNR</source>
         <translation>PSNR mín.</translation>

@@ -297,6 +297,7 @@ python imgconverter.py --history
 | `--import-preset PATH` | Import a preset bundle JSON file into `~/.imgconverter/presets/` |
 | `--exclude PATTERN` | Glob pattern to exclude from scan (repeatable) |
 | `--no-keep-dates` | Give converted files today's date. By default they get the original's modified date, and on Windows its created date too |
+| `--capture-dates` | Give converted files the date the photo was taken (EXIF DateTimeOriginal, adjusted by OffsetTimeOriginal), and on Windows the same created date. Pictures without it get the original's dates |
 | `--no-exiftool` | Skip the ExifTool tag-copy pass (use Pillow's EXIF/ICC/XMP only) |
 | `--install-deps` | Install/upgrade all required + optional Python deps, then exit |
 | `--list-plugins` | List plugin files and trust status without loading them |

@@ -460,6 +460,35 @@ def test_converted_files_keep_the_original_dates(tmp_workdir, in_place, fake_tra
     assert again.dst.stat().st_mtime_ns > taken
 
 
+@pytest.mark.parametrize("kind", ["JPEG", "HEIF"])
+def test_capture_dates_come_from_date_time_original(tmp_workdir, kind):
+    import os
+    from datetime import datetime, timezone
+    import imgconverter
+    from PIL import Image
+
+    exif = Image.Exif()
+    exif.get_ifd(0x8769).update({0x9003: "2019:07:04 15:30:00", 0x9011: "+02:00"})
+    photo = tmp_workdir / ("photo.jpg" if kind == "JPEG" else "photo.heic")
+    Image.new("RGB", (40, 30), "teal").save(photo, kind, exif=exif.tobytes())
+    plain = tmp_workdir / "plain.jpg"
+    Image.new("RGB", (40, 30), "teal").save(plain)
+    copied = 1_500_000_000_000_000_000
+    os.utime(plain, ns=(copied, copied))
+    if os.name == "nt":
+        imgconverter._set_creation_time(plain, copied)
+    taken = round(datetime(2019, 7, 4, 13, 30, tzinfo=timezone.utc).timestamp()) * 1_000_000_000
+
+    for source, expected in ((photo, taken), (plain, copied)):
+        result = imgconverter.convert_file(
+            source, tmp_workdir / "out", opts=imgconverter.ConvertOptions(fmt="png", capture_dates=True))
+        assert result.success, result.error
+        written = result.dst.stat()
+        assert written.st_mtime_ns == expected, source.name
+        if os.name == "nt":
+            assert getattr(written, "st_birthtime_ns", written.st_ctime_ns) == expected, source.name
+
+
 def test_htj2k_is_lossless_at_quality_100_and_smaller_below(tmp_workdir, monkeypatch, capsys):
     import imgconverter
     if imgconverter._htj2k_codec() is None:
