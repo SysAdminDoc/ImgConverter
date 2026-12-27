@@ -317,6 +317,7 @@ python imgconverter.py --history
 | `--watermark SPEC` | Text or PNG watermark. Spec: `TEXT\|position\|opacity` |
 | `--canvas WxH` | Pad output to canvas size with `--canvas-bg` fill |
 | `--canvas-bg COLOR` | Canvas fill: `transparent`, hex color, or named color |
+| `--canvas-fit pad\|crop` | `pad` (default) fits the whole picture on the canvas; `crop` fills the canvas and cuts off the edges that stick out |
 | `--background COLOR` | Color behind transparent areas in JPEG files, as `#RRGGBB` or a name (default: `white`) |
 | `--brightness N` | Brightness adjustment `-100..100` (0 = none) |
 | `--contrast N` | Contrast adjustment `-100..100` (0 = none) |
@@ -339,7 +340,8 @@ python imgconverter.py --history
 | `--tone-map CURVE` | Turn HDR (PQ or HLG) pictures into normal ones: `none`, `reinhard`, `hable`, `clip`. Other pictures aren't touched |
 | `--xmp-sidecar` | Emit `.xmp` sidecar alongside output |
 | `--recompress` | Lossless JPEG→JPEG via jpegoptim/jpegtran |
-| `--target-kb N` | Binary-search quality so the finished file, metadata included, fits N KB (1 KB = 1,000 bytes). The log line shows the quality, the file's size in bytes, the number of tries and, for a low-scoring JPEG, whether 4:2:0 color was used |
+| `--target-kb N` | Binary-search quality so the finished file, metadata included, fits N KB (1 KB = 1,000 bytes). The log line shows the quality, the file's size in bytes, the number of tries and, for a low-scoring JPEG, whether 4:2:0 color was used. When quality 50 is still too big and no `--canvas` is set, the picture is scaled down until it fits, and the log says so |
+| `--target-kb-min N` | With `--target-kb`: the smallest size allowed, for forms that ask for a range such as 10–20 KB. The log says so when even quality 100 stays under it |
 | `--target-psnr DB` | Binary-search quality to hit a minimum PSNR score |
 | `--target-ssimulacra2 SCORE` | Binary-search quality to hit a minimum SSIMULACRA2 perceptual score (requires `ssimulacra2`). Stops at the first try that scores up to 5 points above the target |
 | `--only-if-smaller PCT` | Discard output if not PCT% smaller than input |

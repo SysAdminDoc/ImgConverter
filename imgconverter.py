@@ -4669,8 +4669,10 @@ class ConvertOptions:
     emit_xmp_sidecar: bool = False
     recompress_lossless: bool = False
     quality_mode: tuple[str, float] | None = None
+    target_kb_min: float = 0.0  # with a target-kb quality mode: the smallest size allowed
     watermark: str | None = None
     canvas: tuple[int, int] | None = None
+    canvas_fit: str = "pad"  # "crop" fills the canvas and cuts off what sticks out
     canvas_bg: str = "transparent"
     background: str = "white"
     tone_map: str = "none"
@@ -7802,7 +7804,10 @@ def _transform_image(
         _warn(result, "edit: applied image adjustments")
 
     see_through = has_transparency(img)
-    if opts.canvas:
+    if opts.canvas and opts.canvas_fit == "crop":
+        img = ImageOps.fit(_editable(img, meta, result), opts.canvas, Image.Resampling.LANCZOS)
+        _warn(result, f"canvas: cropped to {opts.canvas[0]}x{opts.canvas[1]}")
+    elif opts.canvas:
         spec = opts.canvas_bg or "transparent"
         img, color = _match_color(_editable(img, meta, result), meta, _parse_color(spec), result)
         img = _apply_canvas(img, opts.canvas, color)
@@ -9151,6 +9156,29 @@ def convert_file(
                         chroma_note = ", chroma 4:2:0"
                     elif search.get("tried_420"):
                         chroma_note = ", chroma 4:4:4 (4:2:0 was no better)"
+                if mode_name == "target-kb":
+                    limit = target_val * 1000
+                    if 0 < best_sz < opts.target_kb_min * 1000 and best_q == 95:
+                        # The search stops at 95. Above it a file can still grow into range.
+                        higher = _binary_search_quality(
+                            img, out_fmt, target_val, mode_name, save_kwargs, qmin=96, qmax=100,
+                            stats=search)
+                        if best_sz < higher[1] <= limit:
+                            best_q, best_sz, best_metric = higher
+                    started = img.size
+                    # Exact pixels stay. Otherwise fewer pixels are the next thing to give.
+                    while best_sz > limit and not opts.canvas and min(img.size) > 16:
+                        factor = max(0.5, min(0.9, (limit / best_sz) ** 0.5))
+                        img = _plain_channels(img).resize(
+                            (max(1, int(img.width * factor)), max(1, int(img.height * factor))),
+                            Image.Resampling.LANCZOS)
+                        best_q, best_sz, best_metric = _binary_search_quality(
+                            img, out_fmt, target_val, mode_name, save_kwargs, stats=search)
+                    if img.size != started:
+                        expected_size = img.size
+                        result.warnings.append(
+                            f"quality-mode target-kb: quality 50 was still over {target_val:g} KB, "
+                            f"so it was scaled from {started[0]}x{started[1]} to {img.width}x{img.height}")
                 save_kwargs["quality"] = best_q
                 quality_search = (mode_name, target_val, search, chroma_note)
             plugin_save_options = None
@@ -9240,6 +9268,8 @@ def convert_file(
             )
             if not target_met:
                 msg += f" (target {target_val:g} not achieved at q={best_q})"
+            elif mode_name == "target-kb" and written < opts.target_kb_min * 1000:
+                msg += f" (under the {opts.target_kb_min:g} KB minimum even at q={best_q})"
             result.warnings.append(msg)
 
         # Decode the finished file completely, after everything that writes to it.
@@ -10389,6 +10419,7 @@ def normalize_preset(preset: dict) -> dict:
         "icc": str,
         "watermark": str,
         "canvas": str,
+        "canvas_fit": str,
         "canvas_bg": str,
         "background": _solid_color,
         "avif_speed": int,
@@ -10396,6 +10427,7 @@ def normalize_preset(preset: dict) -> dict:
         "max_frames": int,
         "max_decode_seconds": float,
         "target_kb": float,
+        "target_kb_min": float,
         "target_psnr": float,
         "target_ssimulacra2": float,
         "only_if_smaller": float,
@@ -10590,8 +10622,10 @@ def _convert_options_from_preset(preset: dict | None, base_dir: Path | None = No
         emit_xmp_sidecar=bool(norm.get("xmp_sidecar", False)),
         recompress_lossless=bool(norm.get("recompress", False)),
         quality_mode=quality_mode,
+        target_kb_min=float(norm.get("target_kb_min") or 0),
         watermark=str(norm["watermark"]) if norm.get("watermark") else None,
         canvas=canvas,
+        canvas_fit=str(norm.get("canvas_fit", "pad")),
         canvas_bg=str(norm.get("canvas_bg", "transparent")),
         background=str(norm.get("background", "white")),
         tone_map=str(norm.get("tone_map", "none")),
@@ -12068,6 +12102,10 @@ def _apply_preset_to_gui_controls(window, preset: dict):
         window.only_if_smaller_spin.setValue(int(norm["only_if_smaller"]))
     if "target_kb" in norm:
         window.target_kb_spin.setValue(int(norm["target_kb"]))
+    if "target_kb_min" in norm:
+        window.target_kb_min_spin.setValue(int(norm["target_kb_min"]))
+    if "canvas_fit" in norm:
+        window.canvas_fit_combo.setCurrentIndex(int(norm["canvas_fit"] == "crop"))
     if "target_psnr" in norm:
         window.target_psnr_spin.setValue(norm["target_psnr"])
     if "target_ssimulacra2" in norm:
@@ -13628,6 +13666,7 @@ MAIN_WINDOW_ACCESSIBILITY_LABELS = (
     ("icc_edit",            "ICC profile override",     "Embed a specific ICC profile or leave blank to keep source"),
     ("watermark_edit",      "Watermark specification",  "Watermark text or image with position and opacity"),
     ("canvas_edit",         "Canvas size",              "Pad output to WxH canvas with background fill"),
+    ("canvas_fit_combo",    "Canvas fit",               "Pad the picture to the canvas, or crop it to fill the canvas"),
     ("canvas_bg_edit",      "Canvas background",        "Canvas background color: transparent, hex, or named color"),
     ("background_edit",     "JPEG background",          "Color behind see-through areas in JPEG files, as #RRGGBB or a color name"),
     ("background_btn",      "Pick the JPEG background", "Open the color picker for the JPEG background"),
@@ -13659,6 +13698,7 @@ MAIN_WINDOW_ACCESSIBILITY_LABELS = (
     ("recompress_chk",      "Lossless JPEG recompress", "Pixel-lossless JPEG size reduction via jpegoptim/jpegtran"),
     ("only_if_smaller_chk", "Only if smaller",          "Discard output when not meaningfully smaller than input"),
     ("target_kb_spin",      "Target file size KB",      "Binary-search quality to hit a target output size in KB"),
+    ("target_kb_min_spin",  "Minimum file size KB",     "With a target size: the smallest file allowed, in KB"),
     ("target_psnr_spin",    "Target PSNR",              "Use the lowest quality whose PSNR reaches this many dB"),
     ("target_ssim2_spin",   "Target SSIMULACRA2",       "Use the lowest quality whose SSIMULACRA2 score reaches this"),
     ("verify_quality_chk",  "Check quality after saving", "Score each output against its original"),
@@ -16179,7 +16219,16 @@ class MainWindow(QMainWindow):
         self.canvas_edit.setMinimumWidth(100)
         self.canvas_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.canvas_edit.setToolTip(self.tr("Pad output to canvas size preserving aspect ratio"))
-        adv_grid.addWidget(self.canvas_edit, 5, 1)
+        self.canvas_fit_combo = QComboBox()
+        self.canvas_fit_combo.addItems([self.tr("Pad"), self.tr("Crop")])
+        self.canvas_fit_combo.setToolTip(self.tr(
+            "Pad: the whole picture fits on the canvas. Crop: the picture fills the canvas "
+            "and the edges that stick out are cut off"))
+        canvas_row = QHBoxLayout()
+        canvas_row.setContentsMargins(0, 0, 0, 0)
+        canvas_row.addWidget(self.canvas_edit, 1)
+        canvas_row.addWidget(self.canvas_fit_combo)
+        adv_grid.addLayout(canvas_row, 5, 1)
 
         canvas_bg_label = QLabel(self.tr("Canvas BG"))
         canvas_bg_label.setObjectName("fieldLabel")
@@ -16222,7 +16271,16 @@ class MainWindow(QMainWindow):
         self.target_kb_spin.setValue(0)
         self.target_kb_spin.setSpecialValueText(self.tr("(disabled)"))
         self.target_kb_spin.setToolTip(self.tr("Binary-search quality so the finished file, metadata included, fits this many KB (1 KB = 1,000 bytes; 0 = disabled)"))
-        adv_grid.addWidget(self.target_kb_spin, 7, 3)
+        self.target_kb_min_spin = QSpinBox()
+        self.target_kb_min_spin.setRange(0, 100000)
+        self.target_kb_min_spin.setSpecialValueText(self.tr("(no minimum)"))
+        self.target_kb_min_spin.setToolTip(self.tr(
+            "With a target size: the smallest file allowed, in KB, for forms that ask for a range"))
+        target_row = QHBoxLayout()
+        target_row.setContentsMargins(0, 0, 0, 0)
+        target_row.addWidget(self.target_kb_min_spin)
+        target_row.addWidget(self.target_kb_spin)
+        adv_grid.addLayout(target_row, 7, 3)
 
         self.png_lossy_chk = QCheckBox(self.tr("Lossy PNG (pngquant)"))
         self.png_lossy_chk.setToolTip(
@@ -17518,11 +17576,11 @@ class MainWindow(QMainWindow):
             "chroma_chk", "srgb_chk", "tiff_comp_combo", "png_level_spin",
             "filter_toggle", "adv_toggle", "template_edit", "dpi_spin", "avif_speed_spin",
             "avif_codec_combo", "frames_combo", "tone_map_combo", "icc_edit",
-            "watermark_edit", "canvas_edit", "canvas_bg_edit",
+            "watermark_edit", "canvas_edit", "canvas_fit_combo", "canvas_bg_edit",
             "background_edit", "background_btn",
             "exclude_edit", "max_file_size_edit",
             "xmp_sidecar_chk", "keep_dates_chk", "capture_dates_chk", "recompress_chk", "only_if_smaller_chk",
-            "only_if_smaller_spin", "target_kb_spin", "target_psnr_spin", "png_lossy_chk",
+            "only_if_smaller_spin", "target_kb_spin", "target_kb_min_spin", "target_psnr_spin", "png_lossy_chk",
             "paste_btn", "manage_plugins_btn", "watch_folders_btn", "history_btn",
             "shell_btn", "dedup_btn", "more_btn",
             "auto_open_chk", "when_done_combo",
@@ -18180,6 +18238,7 @@ class MainWindow(QMainWindow):
                 else None
             ),
             "target_kb": float(self.target_kb_spin.value()) if self.target_kb_spin.value() > 0 else None,
+            "target_kb_min": float(self.target_kb_min_spin.value()) if self.target_kb_min_spin.value() > 0 else None,
             "target_psnr": self.target_psnr_spin.value() or None,
             "target_ssimulacra2": self.target_ssim2_spin.value() or None,
             "verify_quality": self.verify_quality_chk.isChecked(),
@@ -18197,6 +18256,7 @@ class MainWindow(QMainWindow):
             "template_set": bool(self.template_edit.text()),
             "watermark": bool(self.watermark_edit.text()),
             "canvas": self.canvas_edit.text() or None,
+            "canvas_fit": ["pad", "crop"][self.canvas_fit_combo.currentIndex()],
             "icc": "sRGB" if self.icc_edit.text().strip().lower() == "srgb"
                    else ("custom" if self.icc_edit.text().strip() else None),
         })
@@ -18561,8 +18621,10 @@ class MainWindow(QMainWindow):
             capture_dates=self.capture_dates_chk.isChecked(),
             recompress_lossless=self.recompress_chk.isChecked(),
             quality_mode=self._gui_quality_mode(),
+            target_kb_min=float(self.target_kb_min_spin.value()),
             watermark=self.watermark_edit.text() or None,
             canvas=edit_values["canvas"],
+            canvas_fit=["pad", "crop"][self.canvas_fit_combo.currentIndex()],
             canvas_bg=self.canvas_bg_edit.text().strip() or "transparent",
             background=self.background_edit.text().strip() or "white",
             tone_map=["none", "reinhard", "hable", "clip"][self.tone_map_combo.currentIndex()],
@@ -19181,6 +19243,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("icc_override", self.icc_edit.text())
         self.settings.setValue("watermark", self.watermark_edit.text())
         self.settings.setValue("canvas", self.canvas_edit.text())
+        self.settings.setValue("canvas_fit", self.canvas_fit_combo.currentIndex())
         self.settings.setValue("canvas_bg", self.canvas_bg_edit.text())
         self.settings.setValue("background", self.background_edit.text())
         self.settings.setValue("exclude", self.exclude_edit.text())
@@ -19196,6 +19259,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("only_if_smaller_enabled", self.only_if_smaller_chk.isChecked())
         self.settings.setValue("only_if_smaller_pct", self.only_if_smaller_spin.value())
         self.settings.setValue("target_kb", self.target_kb_spin.value())
+        self.settings.setValue("target_kb_min", self.target_kb_min_spin.value())
         self.settings.setValue("target_psnr", self.target_psnr_spin.value())
         self.settings.setValue("target_ssimulacra2", self.target_ssim2_spin.value())
         self.settings.setValue("verify_quality", self.verify_quality_chk.isChecked())
@@ -19360,6 +19424,8 @@ class MainWindow(QMainWindow):
             self.watermark_edit.setText(v)
         if v := self.settings.value("canvas"):
             self.canvas_edit.setText(v)
+        if (n := self._safe_int(self.settings.value("canvas_fit"))) in (0, 1):
+            self.canvas_fit_combo.setCurrentIndex(n)
         if v := self.settings.value("canvas_bg"):
             self.canvas_bg_edit.setText(v)
         if v := self.settings.value("background"):
@@ -19394,6 +19460,8 @@ class MainWindow(QMainWindow):
             self.only_if_smaller_spin.setValue(n)
         if (n := self._safe_int(self.settings.value("target_kb"))) is not None:
             self.target_kb_spin.setValue(n)
+        if (n := self._safe_int(self.settings.value("target_kb_min"))) is not None:
+            self.target_kb_min_spin.setValue(n)
         for key, spin in (("target_psnr", self.target_psnr_spin), ("target_ssimulacra2", self.target_ssim2_spin)):
             try:
                 spin.setValue(float(self.settings.value(key) or 0))
@@ -19666,7 +19734,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--target-kb", type=float, default=None, metavar="N",
                    help="Binary-search quality so the finished file, metadata included, "
                         "fits N kilobytes (1 KB = 1,000 bytes). The log gives the picked "
-                        "quality and the file's size in bytes.")
+                        "quality and the file's size in bytes. When quality 50 is still too "
+                        "big and no --canvas is set, the picture is scaled down until it fits.")
+    p.add_argument("--target-kb-min", type=float, default=None, metavar="N",
+                   help="With --target-kb: the smallest size allowed, in KB, for forms that "
+                        "ask for a range. The log says so when even quality 100 stays under it.")
     p.add_argument("--target-psnr", type=float, default=None, metavar="DB",
                    help="Binary-search quality to hit a minimum PSNR (dB) vs source. "
                         "40+ dB is excellent; 30 dB is visibly degraded.")
@@ -19682,6 +19754,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--canvas", type=str, default=None, metavar="WxH",
                    help="Pad output to a canvas of WxH pixels with background fill, "
                         "preserving aspect ratio. Example: --canvas 1920x1080")
+    p.add_argument("--canvas-fit", choices=("pad", "crop"), default="pad",
+                   help="pad (default): the whole picture fits on the canvas. crop: the "
+                        "picture fills the canvas and the edges that stick out are cut off")
     p.add_argument("--canvas-bg", type=str, default="transparent", metavar="COLOR",
                    help="Canvas background: 'transparent' (default), '#RRGGBB', "
                         "'#RRGGBBAA', or named color")
@@ -19880,10 +19955,12 @@ CLI_FLAG_PARITY = {
     "--xmp-sidecar": {"surface": "gui", "gui": ("xmp_sidecar_chk",), "readme": True, "note": "XMP sidecar"},
     "--recompress": {"surface": "gui", "gui": ("recompress_chk",), "readme": True, "note": "Lossless JPEG recompress"},
     "--target-kb": {"surface": "gui", "gui": ("target_kb_spin",), "readme": True, "note": "Target file size"},
+    "--target-kb-min": {"surface": "gui", "gui": ("target_kb_min_spin",), "readme": True, "note": "Smallest file size"},
     "--target-psnr": {"surface": "gui", "gui": ("target_psnr_spin",), "readme": True, "note": "Quality metric automation"},
     "--target-ssimulacra2": {"surface": "gui", "gui": ("target_ssim2_spin",), "readme": True, "note": "Perceptual quality targeting"},
     "--watermark": {"surface": "gui", "gui": ("watermark_edit",), "readme": True, "note": "Watermark spec"},
     "--canvas": {"surface": "gui", "gui": ("canvas_edit",), "readme": True, "note": "Canvas size"},
+    "--canvas-fit": {"surface": "gui", "gui": ("canvas_fit_combo",), "readme": True, "note": "Pad or crop to the canvas"},
     "--canvas-bg": {"surface": "gui", "gui": ("canvas_bg_edit",), "readme": True, "note": "Canvas fill"},
     "--background": {"surface": "gui", "gui": ("background_edit", "background_btn"), "readme": True, "note": "Color behind transparency in JPEG"},
     "--brightness": {"surface": "gui", "gui": ("brightness_spin",), "readme": True, "note": "Editing: brightness adjustment"},
@@ -19998,7 +20075,8 @@ _PRESET_ARG_KEYS = (
     "strip_metadata", "in_place", "skip_existing", "resize",
     "no_structure", "workers", "no_exiftool", "no_keep_dates", "capture_dates", "exclude", "report",
     "only_if_smaller", "dpi", "icc", "xmp_sidecar", "recompress",
-    "target_kb", "target_psnr", "target_ssimulacra2", "watermark", "canvas", "canvas_bg",
+    "target_kb", "target_kb_min", "target_psnr", "target_ssimulacra2", "watermark", "canvas",
+    "canvas_fit", "canvas_bg",
     "background", "avif_speed", "avif_codec", "max_file_size", "max_pixels", "max_decoded_bytes",
     "max_frames", "max_decode_seconds", "recursive", "dry_run",
     "use_cache", "clear_cache", "resume", "frames", "watch",
@@ -21906,8 +21984,10 @@ def _build_convert_options(args, *, resize_mode: str = "none",
         emit_xmp_sidecar=getattr(args, "xmp_sidecar", False),
         recompress_lossless=getattr(args, "recompress", False),
         quality_mode=_build_quality_mode(args),
+        target_kb_min=getattr(args, "target_kb_min", None) or 0.0,
         watermark=getattr(args, "watermark", None),
         canvas=_canvas,
+        canvas_fit=getattr(args, "canvas_fit", "pad"),
         canvas_bg=getattr(args, "canvas_bg", "transparent"),
         background=getattr(args, "background", "white"),
         tone_map=getattr(args, "tone_map", "none"),
@@ -21997,6 +22077,9 @@ def _validate_cli_args(args) -> list[str]:
         errors.append("--avif-speed must be between 0 and 10")
     if getattr(args, "target_kb", None) is not None and args.target_kb <= 0:
         errors.append("--target-kb must be greater than 0")
+    if getattr(args, "target_kb_min", None) is not None and not (
+            0 < args.target_kb_min < (getattr(args, "target_kb", None) or 0)):
+        errors.append("--target-kb-min needs --target-kb and must be between 0 and it")
     if getattr(args, "target_psnr", None) is not None and args.target_psnr <= 0:
         errors.append("--target-psnr must be greater than 0")
     if getattr(args, "target_ssimulacra2", None) is not None and args.target_ssimulacra2 <= 0:

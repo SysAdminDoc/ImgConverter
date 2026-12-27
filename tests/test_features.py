@@ -2159,6 +2159,27 @@ class TestQualityTargeting:
         note = next(w for w in result.warnings if "quality-mode" in w)
         assert f"size={result.size_after}B" in note and "not achieved" not in note
 
+    def test_size_target_fits_an_upload_form(self, tmp_workdir):
+        """A form's range and pixels (12-20 KB at 140x60), and shrinking when quality can't."""
+        import numpy as np
+
+        noise = np.random.default_rng(7).integers(0, 256, (400, 600, 3), dtype=np.uint8)
+        src = tmp_workdir / "signature.png"
+        Image.fromarray(noise, "RGB").save(src)
+        result = convert_file(src, tmp_workdir / "form", fmt="jpeg", quality_mode=("target-kb", 20.0),
+                              target_kb_min=12.0, canvas=(140, 60), canvas_fit="crop")
+        assert result.success, result.error
+        with Image.open(result.dst) as image:
+            assert image.size == (140, 60)
+        assert 12_000 <= result.size_after <= 20_000, result.warnings
+
+        big = tmp_workdir / "big.png"
+        Image.fromarray(np.random.default_rng(8).integers(0, 256, (600, 800, 3), dtype=np.uint8), "RGB").save(big)
+        result = convert_file(big, tmp_workdir / "shrunk", fmt="jpeg", quality_mode=("target-kb", 100.0))
+        assert result.success, result.error
+        assert result.size_after <= 100_000, result.warnings
+        assert any("scaled from 800x600" in w for w in result.warnings), result.warnings
+
     def test_target_ssimulacra2_binary_search(self, tmp_workdir):
         """--target-ssimulacra2 should binary-search and produce a quality-mode warning."""
         img = Image.new("RGB", (128, 128))

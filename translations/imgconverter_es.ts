@@ -1975,6 +1975,31 @@ Quitar todo: elimina todos los metadatos EXIF, ICC y XMP</translation>
         <translation>Rellena la salida hasta el tamaño del lienzo conservando la proporción</translation>
     </message>
     <message>
+        <location filename="..\imgconverter.py" line="15557" />
+        <source>Pad</source>
+        <translation>Rellenar</translation>
+    </message>
+    <message>
+        <location filename="..\imgconverter.py" line="15557" />
+        <source>Crop</source>
+        <translation>Recortar</translation>
+    </message>
+    <message>
+        <location filename="..\imgconverter.py" line="15557" />
+        <source>Pad: the whole picture fits on the canvas. Crop: the picture fills the canvas and the edges that stick out are cut off</source>
+        <translation>Rellenar: la imagen entera cabe en el lienzo. Recortar: la imagen llena el lienzo y se cortan los bordes que sobresalen</translation>
+    </message>
+    <message>
+        <location filename="..\imgconverter.py" line="15557" />
+        <source>(no minimum)</source>
+        <translation>(sin mínimo)</translation>
+    </message>
+    <message>
+        <location filename="..\imgconverter.py" line="15557" />
+        <source>With a target size: the smallest file allowed, in KB, for forms that ask for a range</source>
+        <translation>Con un tamaño objetivo: el archivo más pequeño permitido, en KB, para formularios que piden un rango</translation>
+    </message>
+    <message>
         <location filename="..\imgconverter.py" line="15559" />
         <source>Canvas BG</source>
         <translation>Fondo del lienzo</translation>
