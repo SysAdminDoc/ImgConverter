@@ -1,0 +1,154 @@
+{
+    "id": "io.github.SysAdminDoc.ImgConverter",
+    "runtime": "org.kde.Platform",
+    "runtime-version": "6.11",
+    "sdk": "org.kde.Sdk",
+    "base": "com.riverbankcomputing.PyQt.BaseApp",
+    "base-version": "6.11",
+    "command": "imgconverter",
+    "cleanup-commands": [
+        "/app/cleanup-BaseApp.sh"
+    ],
+    "build-options": {
+        "env": {
+            "BASEAPP_REMOVE_WEBENGINE": "1"
+        }
+    },
+    "finish-args": [
+        "--share=ipc",
+        "--socket=x11",
+        "--device=dri",
+        "--filesystem=home",
+        "--filesystem=/media",
+        "--filesystem=/run/media"
+    ],
+    "modules": [
+        {
+            "name": "libde265",
+            "buildsystem": "cmake-ninja",
+            "config-opts": [
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DENABLE_SDL=OFF",
+                "-DENABLE_DECODER=OFF",
+                "-DENABLE_ENCODER=OFF"
+            ],
+            "cleanup": [
+                "/bin"
+            ],
+            "sources": [
+                {
+                    "type": "archive",
+                    "url": "https://github.com/strukturag/libde265/releases/download/v1.1.3/libde265-1.1.3.tar.gz",
+                    "sha256": "554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905"
+                }
+            ]
+        },
+        {
+            "name": "libheif",
+            "buildsystem": "cmake-ninja",
+            "config-opts": [
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DENABLE_PLUGIN_LOADING=OFF",
+                "-DWITH_LIBDE265=ON",
+                "-DWITH_X265=OFF",
+                "-DWITH_X264=OFF",
+                "-DWITH_OpenH264_DECODER=OFF",
+                "-DWITH_OpenH264_ENCODER=OFF",
+                "-DWITH_AOM_DECODER=OFF",
+                "-DWITH_AOM_ENCODER=OFF",
+                "-DWITH_LIBSHARPYUV=OFF",
+                "-DWITH_EXAMPLES=OFF",
+                "-DWITH_GDK_PIXBUF=OFF",
+                "-DBUILD_TESTING=OFF",
+                "-DBUILD_DOCUMENTATION=OFF"
+            ],
+            "sources": [
+                {
+                    "type": "archive",
+                    "url": "https://github.com/strukturag/libheif/releases/download/v1.23.7/libheif-1.23.7.tar.gz",
+                    "sha256": "f7483e818503ea6224c8863e4a56ac02c7089021a98472c811c12aa19faf2475"
+                }
+            ]
+        },
+        {
+            "name": "python3-setuptools",
+            "buildsystem": "simple",
+            "build-commands": [
+                "pip3 install --verbose --exists-action=i --no-index --find-links=\"file://${PWD}\" --prefix=${FLATPAK_DEST} --no-build-isolation setuptools"
+            ],
+            "sources": [
+                {
+                    "type": "file",
+                    "url": "https://files.pythonhosted.org/packages/70/b3/c19426f783614d625699a4b247faf628ea9ab1db228674491767b417f9e1/setuptools-84.2.1.tar.gz",
+                    "sha256": "3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc"
+                }
+            ]
+        },
+        {
+            "name": "python3-pybind11",
+            "buildsystem": "simple",
+            "build-commands": [
+                "pip3 install --verbose --exists-action=i --no-index --find-links=\"file://${PWD}\" --prefix=${FLATPAK_DEST} --no-build-isolation pybind11"
+            ],
+            "sources": [
+                {
+                    "type": "file",
+                    "url": "https://files.pythonhosted.org/packages/33/fd/8762f7ee3e4e4be6d1d846cffb4916dd9bb02b2f800d3603718a0efe494c/pybind11-3.1.0-py3-none-any.whl",
+                    "sha256": "b8488090f8acffbcb6b5d6a85571a6827a0a2981ffb75e5a0b27b87c4a6b7dd0"
+                }
+            ]
+        },
+        {
+            "name": "python3-pillow",
+            "buildsystem": "simple",
+            "build-commands": [
+                "pip3 install --verbose --exists-action=i --no-index --find-links=\"file://${PWD}\" --prefix=${FLATPAK_DEST} --no-build-isolation pillow"
+            ],
+            "sources": [
+                {
+                    "type": "file",
+                    "url": "https://files.pythonhosted.org/packages/ce/a4/9cc30690a394a8305e8be4c9036aa16d0dfddadd09079860b582f562496d/pillow-13.0.0.tar.gz",
+                    "sha256": "cdcd1ba258178f7356d74170c9a81ba4eab6a5d55748bc402a5a2a6fe6be3510"
+                }
+            ]
+        },
+        {
+            "name": "python3-pillow-heif",
+            "buildsystem": "simple",
+            "build-commands": [
+                "pip3 install --verbose --exists-action=i --no-index --find-links=\"file://${PWD}\" --prefix=${FLATPAK_DEST} --no-build-isolation pillow-heif"
+            ],
+            "sources": [
+                {
+                    "type": "file",
+                    "url": "https://files.pythonhosted.org/packages/46/b8/bef426073bdb089d30e053bcc6b2800d2be756ff2cf93eea34fa68bc92f0/pillow_heif-1.9.0.tar.gz",
+                    "sha256": "8a13d15106c9dbbd66a65966edee2ee0de3950c18dc3ea42912442cda803ea4c"
+                }
+            ]
+        },
+        {
+            "name": "imgconverter",
+            "buildsystem": "simple",
+            "build-commands": [
+                "pip3 install --verbose --no-deps --no-index --no-build-isolation --prefix=${FLATPAK_DEST} .",
+                "python3 packaging/linux/desktop_entry.py ${FLATPAK_ID}.desktop",
+                "desktop-file-edit --set-icon=${FLATPAK_ID} ${FLATPAK_ID}.desktop",
+                "install -Dm644 ${FLATPAK_ID}.desktop ${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop",
+                "for size in 256 512; do python3 -c \"import sys; from PIL import Image; Image.open('icon.png').resize((int(sys.argv[2]),) * 2, Image.Resampling.LANCZOS).save(sys.argv[1])\" icon-$size.png $size && install -Dm644 icon-$size.png ${FLATPAK_DEST}/share/icons/hicolor/${size}x${size}/apps/${FLATPAK_ID}.png; done",
+                "install -Dm644 packaging/linux/${FLATPAK_ID}.metainfo.xml ${FLATPAK_DEST}/share/metainfo/${FLATPAK_ID}.metainfo.xml"
+            ],
+            "sources": [
+                {
+                    "type": "dir",
+                    "path": "../../..",
+                    "skip": [
+                        "build",
+                        "dist",
+                        ".git",
+                        ".venv"
+                    ]
+                }
+            ]
+        }
+    ]
+}

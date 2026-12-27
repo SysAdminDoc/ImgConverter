@@ -1,6 +1,6 @@
 """Build the Linux binary, .deb and Flatpak inside a throwaway Debian 12 guest under QEMU.
 
-    python packaging/linux/build_in_vm.py [--qemu PATH] [--try-on ubuntu-22.04] [--no-build]
+    python packaging/linux/build_in_vm.py [--qemu PATH] [--try-on ubuntu-22.04] [--flathub] [--no-build]
                                           [--memory MB] [--cpus N] [--keep]
 
 Downloads the distro's cloud image once and checks it against the distro's
@@ -10,7 +10,10 @@ reaches as 10.0.2.2. The build guest fetches the source (tracked files, with
 uncommitted edits), runs packaging/linux/build.sh and sends the binary, the
 .deb, the Flatpak, screenshots and its log back to dist/linux/. With
 --try-on, a fresh guest of another distro then installs the binary and .deb
-from there with packaging/linux/try_packages.sh. No SSH, containers or WSL.
+from there with packaging/linux/try_packages.sh. With --flathub, another
+Debian 12 guest builds the Flatpak from source with Flathub's runtime, the way
+Flathub would (packaging/linux/build_flathub.sh); the runtimes it fetches stay
+in flatpak.qcow2 in the image cache. No SSH, containers or WSL.
 
 Needs git and QEMU (qemu-system-x86_64 and qemu-img), and about 6 GB of disk
 for the image cache. A build takes about 40 minutes with a hypervisor (KVM,
@@ -41,6 +44,8 @@ IMAGES = {
                      "ubuntu-22.04-server-cloudimg-amd64.img", "SHA256SUMS"),
 }
 BUILD_ON = "debian-12"
+# Jobs that run a script of their own on BUILD_ON; any other job name is a distro to try the build on.
+JOB_SCRIPTS = {"build": "build.sh", "flathub": "build_flathub.sh"}
 BINARY = "ImgConverter-Linux-x86_64"
 GUEST_HOST = "10.0.2.2"  # QEMU's user network maps this address to the host's 127.0.0.1
 UPLOAD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -68,10 +73,10 @@ def meta_data(name: str = "build") -> str:
 def user_data(port: int, name: str = "build") -> str:
     """cloud-config that runs the job once, sends its log and exit code back, and powers off.
 
-    The "build" job runs build.sh; any other name is a distro to try the build on.
+    Jobs in JOB_SCRIPTS run their script; any other name is a distro to try the build on.
     """
     url = f"http://{GUEST_HOST}:{port}"
-    command = f"build.sh {url}" if name == "build" else f"try_packages.sh {url} {name}"
+    command = f"{JOB_SCRIPTS[name]} {url}" if name in JOB_SCRIPTS else f"try_packages.sh {url} {name}"
     script = f"""\
 set -o pipefail
 # The build's output goes to the serial console, which the host shows, so
@@ -157,11 +162,13 @@ class Job:
     """What one guest is served, and what it has sent back.
 
     ``served`` maps URL paths (without the leading slash) to files; ``name``
-    is "build" or the distro the build is tried on.
+    is "build", "flathub" or the distro the build is tried on. ``disks`` are
+    extra qcow2 disks the guest gets after its own.
     """
 
-    def __init__(self, port_holder: dict, served: dict[str, Path], out: Path, name: str = "build"):
-        self.port_holder, self.served, self.out, self.name = port_holder, served, out, name
+    def __init__(self, port_holder: dict, served: dict[str, Path], out: Path, name: str = "build",
+                 disks: tuple[Path, ...] = ()):
+        self.port_holder, self.served, self.out, self.name, self.disks = port_holder, served, out, name, disks
         self.status: int | None = None
         self.finished = threading.Event()
 
@@ -225,10 +232,10 @@ def qemu_tool(qemu: str | None, name: str) -> str:
     raise SystemExit(f"{name} not found: install QEMU, or pass --qemu /path/to/qemu-system-x86_64")
 
 
-def boot(qemu: str, accel: str, disk: Path, port: int, memory: int, cpus: int, console: Path, errors: Path):
+def boot(qemu: str, accel: str, disks: list[Path], port: int, memory: int, cpus: int, console: Path, errors: Path):
     command = [
         qemu, "-machine", "q35", "-accel", accel, "-cpu", "max", "-m", str(memory), "-smp", str(cpus),
-        "-drive", f"file={disk.as_posix()},if=virtio,format=qcow2",
+        *[arg for disk in disks for arg in ("-drive", f"file={disk.as_posix()},if=virtio,format=qcow2")],
         "-nic", "user,model=virtio-net-pci",
         "-smbios", f"type=1,serial=ds=nocloud-net;s=http://{GUEST_HOST}:{port}/",
         "-chardev", f"file,id=console,path={console.as_posix()}", "-serial", "chardev:console",
@@ -264,7 +271,7 @@ def run_guest(job: Job, image: Path, qemu: str, qemu_img: str, cache: Path, args
             console.unlink(missing_ok=True)
             subprocess.run([qemu_img, "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", image.as_posix(),
                             disk.as_posix(), "20G"], check=True)
-            process = boot(qemu, accel, disk, job.port_holder["port"], args.memory, args.cpus, console, errors)
+            process = boot(qemu, accel, [disk, *job.disks], job.port_holder["port"], args.memory, args.cpus, console, errors)
             try:
                 process.wait(15)
             except subprocess.TimeoutExpired:
@@ -302,7 +309,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--qemu", help="path to qemu-system-x86_64 (default: on PATH)")
     parser.add_argument("--try-on", action="append", default=[], choices=[name for name in IMAGES if name != BUILD_ON],
                         help="then install and try the binary and .deb on this distro too (repeatable)")
-    parser.add_argument("--no-build", action="store_true", help="try what's already in dist/linux instead of building")
+    parser.add_argument("--flathub", action="store_true",
+                        help="also build the Flatpak from source in its own guest, the way Flathub would")
+    parser.add_argument("--no-build", action="store_true", help="skip the binary build and use what's in dist/linux")
     parser.add_argument("--memory", type=int, default=3072, help="guest memory in MB (default 3072)")
     parser.add_argument("--cpus", type=int, default=2, help="guest CPUs (default 2)")
     parser.add_argument("--timeout", type=int, default=180, help="minutes before giving up on a guest (default 180)")
@@ -323,6 +332,14 @@ def main(argv: list[str]) -> int:
         shutil.rmtree(OUT, ignore_errors=True)
         OUT.mkdir(parents=True)
         status = run_guest(Job({}, {"source.tar.gz": archive}, OUT), image, qemu, qemu_img, cache, args)
+    if args.flathub:
+        OUT.mkdir(parents=True, exist_ok=True)
+        # The runtimes and SDKs stay on their own disk between runs, so they download once.
+        flatpak_cache = cache / "flatpak.qcow2"
+        if not flatpak_cache.exists():
+            subprocess.run([qemu_img, "create", "-q", "-f", "qcow2", flatpak_cache.as_posix(), "40G"], check=True)
+        flathub = Job({}, {"source.tar.gz": archive}, OUT, "flathub", (flatpak_cache,))
+        status = run_guest(flathub, base_image(cache, BUILD_ON), qemu, qemu_img, cache, args) or status
     if status == 0 and args.try_on:
         debs = sorted(OUT.glob("imgconverter_*_amd64.deb"))
         if not (OUT / BINARY).exists() or len(debs) != 1:

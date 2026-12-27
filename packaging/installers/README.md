@@ -87,6 +87,18 @@ dependencies against Ubuntu's own packages, and the guest converts a test
 picture with each and saves `ubuntu-22.04-window.png`. `--no-build` tries what
 is already in `dist/linux/` instead of building again.
 
+Add `--flathub` to build the app the way Flathub does, in its own Debian 12
+guest with `build_flathub.sh`. `flathub/io.github.SysAdminDoc.ImgConverter.json`
+puts it on KDE's runtime with Riverbank's PyQt base app and compiles libde265,
+libheif, Pillow and pillow-heif from their pinned source releases, so nothing
+comes from the PyInstaller binary. The guest builds it with Flathub's own
+builder, org.flatpak.Builder, and the options Flathub uses, converts a JPEG and
+a HEIC to PNG, WebP and AVIF, opens the window under Xvfb, and runs
+`flatpak-builder-lint` on the metainfo, the manifest and the built repository.
+Its results are the `flathub-*` files in `dist/linux/`. The guest keeps Flatpak's runtimes on a second disk,
+`flatpak.qcow2` beside the cached Debian image, so only the first run
+downloads them. This build has the required packages only, so far.
+
 ## Unsigned release trust artifacts
 
 Every PyInstaller release asset is accompanied by:

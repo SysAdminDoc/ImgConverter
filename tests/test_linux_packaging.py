@@ -83,6 +83,40 @@ def test_a_try_on_guest_runs_the_try_script_and_reports_under_its_own_name():
     assert set(build_in_vm.IMAGES) >= {build_in_vm.BUILD_ON, "ubuntu-22.04"}
 
 
+def test_the_flathub_guest_builds_the_source_manifest_on_the_build_distro():
+    config = build_in_vm.user_data(4321, "flathub")
+
+    assert "packaging/linux/build_flathub.sh http://10.0.2.2:4321 2>&1 | tee" in config
+    assert "http://10.0.2.2:4321/out/flathub-status" in config
+    assert "try_packages.sh" not in config
+    # Flathub's own builder, with its flags: Debian 12's flatpak-builder is too old for them.
+    script = (LINUX / "build_flathub.sh").read_text(encoding="utf-8")
+    build = script[script.index("flatpak run --env=FLATPAK_BINARY"):].split("\n\n")[0]
+    for flag in ("org.flatpak.Builder", "--sandbox", "--compose-url-policy=full", "--mirror-screenshots-url="):
+        assert flag in build, flag
+    assert 'crashes=$HOME/.cache/imgconverter/crashes' in script and "flathub-crash-" in script
+
+
+def test_the_flathub_manifest_builds_everything_from_pinned_sources():
+    import json
+
+    manifest = json.loads((LINUX / "flathub" / "io.github.SysAdminDoc.ImgConverter.json").read_text(encoding="utf-8"))
+
+    assert manifest["id"] == "io.github.SysAdminDoc.ImgConverter" and manifest["command"] == "imgconverter"
+    assert manifest["base"] == "com.riverbankcomputing.PyQt.BaseApp"
+    assert manifest["base-version"] == manifest["runtime-version"]
+    assert "--share=network" not in json.dumps(manifest)
+    names = [module["name"] for module in manifest["modules"]]
+    assert names.index("libde265") < names.index("libheif") < names.index("python3-pillow-heif")
+    assert names[-1] == "imgconverter"
+    for module in manifest["modules"]:
+        for source in module["sources"]:
+            if "url" in source:
+                assert source["url"].startswith("https://") and len(source.get("sha256", "")) == 64, module["name"]
+    app = manifest["modules"][-1]["sources"]
+    assert app == [{"type": "dir", "path": "../../..", "skip": ["build", "dist", ".git", ".venv"]}]
+
+
 def test_debian_and_ubuntu_checksum_lists_are_read_by_file_name():
     digest = "a" * 128
     sums = build_in_vm.checksums(f"{digest}  debian-12-genericcloud-amd64.qcow2\n"
