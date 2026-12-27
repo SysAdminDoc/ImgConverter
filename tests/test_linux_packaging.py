@@ -134,6 +134,8 @@ def test_the_guest_can_only_send_plain_file_names_back(tmp_path):
         assert (out / "imgconverter_3.9.3_amd64.deb").read_bytes() == b"deb"
         for bad in ("/out/../escape.txt", "/out/.hidden", "/out/a/b", "/elsewhere.txt", "/out/"):
             assert put(bad, b"x") == 400, bad
+        # A refused upload is still read, or Windows resets the connection before the client sees the 400.
+        assert put("/out/../escape.txt", b"x" * 4_000_000) == 400
         assert not (tmp_path / "escape.txt").exists()
         assert not job.finished.is_set()
         assert put("/out/ubuntu-22.04-status", b"1\n") == 201

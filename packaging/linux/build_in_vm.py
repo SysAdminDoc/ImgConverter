@@ -196,7 +196,13 @@ def make_handler(job: Job):
         def do_PUT(self):  # noqa: N802 - http.server's name
             name = self.path.removeprefix("/out/")
             length = int(self.headers.get("Content-Length") or -1)
-            if not self.path.startswith("/out/") or not UPLOAD_NAME.fullmatch(name) or not 0 <= length <= UPLOAD_LIMIT:
+            if not 0 <= length <= UPLOAD_LIMIT:
+                return self._reply(400)
+            if not self.path.startswith("/out/") or not UPLOAD_NAME.fullmatch(name):
+                # Read the refused body anyway: closing with it unread resets the
+                # connection on Windows before the client sees the 400.
+                while length > 0 and (chunk := self.rfile.read(min(length, 1 << 20))):
+                    length -= len(chunk)
                 return self._reply(400)
             data = self.rfile.read(length)
             (job.out / name).write_bytes(data)
