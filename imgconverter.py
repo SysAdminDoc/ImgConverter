@@ -6326,7 +6326,7 @@ def _binary_search_quality(
 ) -> tuple[int, int, float]:
     """Binary-search the quality knob to hit a target.
 
-    mode == 'target-kb' -> target = output size in kilobytes
+    mode == 'target-kb' -> target = output size in kilobytes of 1,000 bytes
     mode == 'target-psnr' -> target = minimum PSNR (dB) vs source
     mode == 'target-ssimulacra2' -> target = minimum SSIMULACRA2 score
 
@@ -6358,7 +6358,7 @@ def _binary_search_quality(
         if stats is not None:
             stats["tries"] = stats.get("tries", 0) + 1
         cur_size = int(buf.tell())
-        size_kb = cur_size / 1024.0
+        size_kb = cur_size / 1000.0
         if mode == "target-kb":
             if size_kb <= target:
                 if not met or q > best_q:
@@ -6451,7 +6451,7 @@ def _search_at_420(
             else:
                 better = again[2] > metric
         else:
-            fits, fits_again = size <= target * 1024, again[1] <= target * 1024
+            fits, fits_again = size <= target * 1000, again[1] <= target * 1000
             if fits != fits_again:
                 better = fits_again
             elif not fits:
@@ -8070,6 +8070,14 @@ def _convert_animated_or_sequence(
                     keep_reason = _missing_frames(temp, frames)
                 result.warnings.append(f"multi-frame: animated {fmt_pil} with {len(frames)} frames")
 
+        # Each frame's search measured that frame only; an animation holds them all.
+        if opts.quality_mode and opts.quality_mode[0] == "target-kb" and fmt_pil in ("JPEG", "WEBP", "AVIF", "JXL"):
+            limit = round(opts.quality_mode[1] * 1000)
+            for temp, frame_dst in frames_ready:
+                if (size := temp.stat().st_size) > limit:
+                    result.warnings.append(
+                        f"quality-mode target-kb: {frame_dst.name} is {size} bytes, over the {limit}-byte target")
+
         # The source is closed from here on, so Windows can move it.
         result.size_after = sum(
             path.stat().st_size for path in [temp for temp, _dst in frames_ready] + already_there
@@ -8918,6 +8926,7 @@ def convert_file(
         # Lossless recompress: JPEG to JPEG with the same pixels, through
         # jpegoptim or jpegtran. Only possible while nothing changed the image.
         encoded = repacked = False
+        quality_search = None  # (mode, target, stats, chroma note) once a quality search ran
         expected_size = img.size
         if (out_fmt == "JXL" and img.mode in ("L", "RGB") and src_ext in JPEG_EXTS
                 and not (pixels_changed or icc_override or quality_mode)):
@@ -9064,21 +9073,7 @@ def convert_file(
                     elif search.get("tried_420"):
                         chroma_note = ", chroma 4:4:4 (4:2:0 was no better)"
                 save_kwargs["quality"] = best_q
-                target_met = True
-                if mode_name == "target-kb" and best_sz > 0:
-                    if best_sz / 1024.0 > target_val:
-                        target_met = False
-                elif mode_name in ("target-psnr", "target-ssimulacra2"):
-                    if best_metric < target_val:
-                        target_met = False
-                msg = (
-                    f"quality-mode {mode_name}: q={best_q}, "
-                    f"size={best_sz}B, metric={best_metric:.2f}, "
-                    f"tries={search.get('tries', 0)}{chroma_note}"
-                )
-                if not target_met:
-                    msg += f" (target {target_val} not achieved at q={best_q})"
-                result.warnings.append(msg)
+                quality_search = (mode_name, target_val, search, chroma_note)
             plugin_save_options = None
             if plugin_encoder is not None:
                 plugin_save_options = dict(save_kwargs)
@@ -9125,6 +9120,42 @@ def convert_file(
             tagged = _add_tags(
                 src, temp_path, meta, result, strip_fields,
                 copy=copy_tags and not encoded, dpi=dpi)
+
+        # A size target counts the finished file. ExifTool's tags and an HDR gain
+        # map come on top of what the search measured, so search again for the
+        # room they leave.
+        if quality_search:
+            mode_name, target_val, search, chroma_note = quality_search
+            written = temp_path.stat().st_size
+            target_met = best_metric >= target_val
+            if mode_name == "target-kb":
+                limit = round(target_val * 1000)
+                room = limit - (written - best_sz)
+                if written > limit and 0 < best_sz <= limit and room > 0 and plugin_encoder is None:
+                    best_q, best_sz, best_metric = _binary_search_quality(
+                        img, out_fmt, room / 1000.0, mode_name, save_kwargs, stats=search,
+                    )
+                    save_kwargs["quality"] = best_q
+                    temp_path.with_name(temp_path.name + "_original").unlink(missing_ok=True)
+                    if gain_map_kept:
+                        gain_map_kept = not _save_jpeg_with_gain_map(
+                            img, temp_path, save_kwargs, src, orientation)
+                    if not gain_map_kept:
+                        _save_image(img, temp_path, out_fmt, save_kwargs, result)
+                    if tagged:
+                        tagged = _add_tags(
+                            src, temp_path, meta, result, strip_fields,
+                            copy=copy_tags and not encoded, dpi=dpi)
+                    written = temp_path.stat().st_size
+                target_met = written <= limit
+            msg = (
+                f"quality-mode {mode_name}: q={best_q}, "
+                f"size={written}B, metric={best_metric:.2f}, "
+                f"tries={search.get('tries', 0)}{chroma_note}"
+            )
+            if not target_met:
+                msg += f" (target {target_val:g} not achieved at q={best_q})"
+            result.warnings.append(msg)
 
         # Decode the finished file completely, after everything that writes to it.
         if plugin_encoder is not None:
@@ -16100,7 +16131,7 @@ class MainWindow(QMainWindow):
         self.target_kb_spin.setRange(0, 100000)
         self.target_kb_spin.setValue(0)
         self.target_kb_spin.setSpecialValueText(self.tr("(disabled)"))
-        self.target_kb_spin.setToolTip(self.tr("Binary-search quality to hit a target output size in KB (0 = disabled)"))
+        self.target_kb_spin.setToolTip(self.tr("Binary-search quality so the finished file, metadata included, fits this many KB (1 KB = 1,000 bytes; 0 = disabled)"))
         adv_grid.addWidget(self.target_kb_spin, 7, 3)
 
         self.png_lossy_chk = QCheckBox(self.tr("Lossy PNG (pngquant)"))
@@ -19529,8 +19560,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="For JPEG->JPEG: run jpegoptim / jpegtran for pixel-lossless size reduction "
                         "instead of decode-re-encode. Requires jpegoptim or jpegtran on PATH.")
     p.add_argument("--target-kb", type=float, default=None, metavar="N",
-                   help="Binary-search quality to hit a target output size (kilobytes). "
-                        "Up to 8 iterations; result.warnings logs the picked quality.")
+                   help="Binary-search quality so the finished file, metadata included, "
+                        "fits N kilobytes (1 KB = 1,000 bytes). The log gives the picked "
+                        "quality and the file's size in bytes.")
     p.add_argument("--target-psnr", type=float, default=None, metavar="DB",
                    help="Binary-search quality to hit a minimum PSNR (dB) vs source. "
                         "40+ dB is excellent; 30 dB is visibly degraded.")

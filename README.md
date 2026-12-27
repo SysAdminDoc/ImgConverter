@@ -338,7 +338,7 @@ python imgconverter.py --history
 | `--tone-map CURVE` | Turn HDR (PQ or HLG) pictures into normal ones: `none`, `reinhard`, `hable`, `clip`. Other pictures aren't touched |
 | `--xmp-sidecar` | Emit `.xmp` sidecar alongside output |
 | `--recompress` | Lossless JPEG→JPEG via jpegoptim/jpegtran |
-| `--target-kb N` | Binary-search quality to hit target output size (KB). The log line shows the quality, the number of tries and, for a low-scoring JPEG, whether 4:2:0 color was used |
+| `--target-kb N` | Binary-search quality so the finished file, metadata included, fits N KB (1 KB = 1,000 bytes). The log line shows the quality, the file's size in bytes, the number of tries and, for a low-scoring JPEG, whether 4:2:0 color was used |
 | `--target-psnr DB` | Binary-search quality to hit a minimum PSNR score |
 | `--target-ssimulacra2 SCORE` | Binary-search quality to hit a minimum SSIMULACRA2 perceptual score (requires `ssimulacra2`). Stops at the first try that scores up to 5 points above the target |
 | `--only-if-smaller PCT` | Discard output if not PCT% smaller than input |

@@ -2029,8 +2029,8 @@ Quitar todo: elimina todos los metadatos EXIF, ICC y XMP</translation>
     </message>
     <message>
         <location filename="..\imgconverter.py" line="15599" />
-        <source>Binary-search quality to hit a target output size in KB (0 = disabled)</source>
-        <translation>Busca la calidad que alcanza un tamaño de salida en KB (0 = desactivado)</translation>
+        <source>Binary-search quality so the finished file, metadata included, fits this many KB (1 KB = 1,000 bytes; 0 = disabled)</source>
+        <translation>Busca la calidad con la que el archivo terminado, metadatos incluidos, cabe en estos KB (1 KB = 1000 bytes; 0 = desactivado)</translation>
     </message>
     <message>
         <location filename="..\imgconverter.py" line="15602" />

@@ -2141,6 +2141,24 @@ class TestQualityTargeting:
         note = next(w for w in result.warnings if "quality-mode" in w)
         assert f"size={result.size_after}B" in note
 
+    def test_target_kb_counts_the_tags_exiftool_copies(self, tmp_workdir):
+        """A KB is 1,000 bytes, and IPTC keywords ExifTool adds after the search count."""
+        import numpy as np
+        import imgconverter
+
+        if not imgconverter.HAS_EXIFTOOL:
+            pytest.skip("ExifTool isn't installed")
+        noise = np.random.default_rng(5).integers(0, 256, (240, 320, 3), dtype=np.uint8)
+        src = tmp_workdir / "tagged.jpg"
+        Image.fromarray(noise, "RGB").save(src, quality=95)
+        keywords = [f"-IPTC:Keywords={i:03d}" + "k" * 60 for i in range(150)]  # about 10 KB
+        assert imgconverter._run_exiftool(["-overwrite_original", *keywords, str(src)]).returncode == 0
+        result = convert_file(src, tmp_workdir / "out", fmt="jpeg", quality_mode=("target-kb", 60.0))
+        assert result.success, result.error
+        assert result.size_after <= 60_000, result.warnings
+        note = next(w for w in result.warnings if "quality-mode" in w)
+        assert f"size={result.size_after}B" in note and "not achieved" not in note
+
     def test_target_ssimulacra2_binary_search(self, tmp_workdir):
         """--target-ssimulacra2 should binary-search and produce a quality-mode warning."""
         img = Image.new("RGB", (128, 128))
@@ -2213,10 +2231,10 @@ class TestQualityTargeting:
             return buf.tell()
 
         assert size_at(72) > size_at(60)
-        limit_kb = size_at(60) / 1024
+        limit_kb = size_at(60) / 1000
         quality, size, _kb = imgconverter._binary_search_quality(
             noisy, "JPEG", limit_kb, "target-kb", {"subsampling": 0})
-        assert size <= limit_kb * 1024 and quality == 60
+        assert size <= limit_kb * 1000 and quality == 60
 
     def test_search_stops_once_the_score_is_close_enough(self, rgb_image, monkeypatch):
         """A score inside [target, target + 5] ends the search; more tries buy nothing."""
