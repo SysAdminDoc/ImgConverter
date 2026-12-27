@@ -415,7 +415,7 @@ def _run_gate(args: argparse.Namespace) -> Path:
             [str(python), "-m", "pytest", "-q", "--basetemp",
              str(temporary_root / "pytest-tmp")],
             cwd=repo_root,
-            env=env,
+            env={**env, "IMGCONVERTER_SOAK": "1"},  # plus the 300-file RAW batch
             log_path=logs / "pytest.log",
             timeout=gate_timeout,
         )
