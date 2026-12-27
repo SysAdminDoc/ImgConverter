@@ -75,7 +75,7 @@ Most image converters get the details wrong — they strip metadata, mangle colo
 
 | Tool | Purpose | Install |
 |---|---|---|
-| `pillow-jxl-plugin` | JPEG XL input + output | `pip install pillow-jxl-plugin` |
+| `pillow-jxl-plugin` | JPEG XL input + output. No Python 3.15 wheel yet, so `.[jxl]` and `.[all]` leave it out there and installing it by hand needs Rust | `pip install pillow-jxl-plugin` |
 | `rawpy` | Camera RAW | `pip install rawpy` |
 | `exiftool` 13.68 or newer | Recovers MakerNotes / GPS sub-IFDs / IPTC / sidecar XMP that Pillow drops silently. Older versions aren't used, because 13.20 to 13.67 can run code hidden in a photo's tags | [exiftool.org](https://exiftool.org/) |
 | `watchdog` | Lower-latency filesystem events for `--watch` mode; polling remains the fallback | `pip install watchdog` |
@@ -188,7 +188,7 @@ That runs about 980 tests, the window tests included, in a few minutes. Set `QT_
 
 GitHub release binaries are unsigned until platform signing infrastructure is available. Each release includes `SHA256SUMS`, per-binary `.sha256`, `.dependencies.txt`, `.sbom.json`, and `.provenance.json` files so downloads can be verified before use.
 
-Before publishing a local release candidate, run `python packaging/release_gate.py`. The gate uses a temporary virtual environment with the runtime, all optional, and development packages, runs the full suite, runs it again in a second environment with every package in `DEP_FLOORS` at its declared minimum and opens the window there, builds the unsigned PyInstaller artifact, smoke-tests `--version`, `--format-matrix`, `--backend-info`, and a representative conversion, then writes `dist/release-gate/release-manifest.json`, `SHA256SUMS`, dependency/SBOM/provenance evidence, and step logs. The suite also has to pass on the oldest and newest Python the package claims, so pass those interpreters too: `python packaging/release_gate.py --test-python <python3.11> --test-python <python3.14>`. The gate fails when either end wasn't tested, and the manifest lists every version it ran on. Its temporary environment and build directories are removed automatically.
+Before publishing a local release candidate, run `python packaging/release_gate.py`. The gate uses a temporary virtual environment with the runtime, all optional, and development packages, runs the full suite, runs it again in a second environment with every package in `DEP_FLOORS` at its declared minimum and opens the window there, builds the unsigned PyInstaller artifact, smoke-tests `--version`, `--format-matrix`, `--backend-info`, and a representative conversion, then writes `dist/release-gate/release-manifest.json`, `SHA256SUMS`, dependency/SBOM/provenance evidence, and step logs. The suite also has to pass on the oldest and newest Python the package claims, so pass those interpreters too: `python packaging/release_gate.py --test-python <python3.11> --test-python <python3.15>`. Run the gate itself from Python 3.14: it refuses to build the exe on 3.15 until a PyInstaller release puts `python3t.dll` in it. The gate fails when either end wasn't tested, and the manifest lists every version it ran on. Its temporary environment and build directories are removed automatically.
 
 ## Usage
 

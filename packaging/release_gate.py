@@ -138,6 +138,21 @@ def _suite(interpreter: Path, venv_dir: Path, *, repo_root: Path, env: dict[str,
     return version
 
 
+# PyInstaller up to this release leaves python3t.dll out of an exe built on Python 3.15,
+# and 3.15's abi3.abi3t extensions need it (pyinstaller#9562, fixed after 6.22.3).
+PYTHON3T_MISSING_UP_TO = (6, 22, 3)
+
+
+def _check_exe_python(version: tuple[int, int], packages: list[dict[str, str]]) -> None:
+    """Refuse to build the exe on Python 3.15 or newer with a PyInstaller that breaks it."""
+    found = next((p["version"] for p in packages if p["name"].lower() == "pyinstaller"), "0")
+    if version >= (3, 15) and tuple(map(int, re.findall(r"\d+", found)[:3])) <= PYTHON3T_MISSING_UP_TO:
+        raise GateError(
+            f"PyInstaller {found} leaves python3t.dll out of an exe built on Python 3.15, so "
+            "its abi3t extensions don't load. Run the gate from Python 3.14 and pass 3.15 "
+            "with --test-python.")
+
+
 # Files the packaged app must not carry.
 UNWANTED_IN_BUNDLE = {
     "opengl32sw.dll": "Qt's software OpenGL renderer; the app never uses OpenGL",
@@ -399,6 +414,7 @@ def _run_gate(args: argparse.Namespace) -> Path:
         packages = _pip_list(
             python, repo_root=repo_root, env=env, logs=logs, timeout=gate_timeout,
         )
+        _check_exe_python(sys.version_info[:2], packages)
         dependencies = _run(
             [str(python), "-m", "pip", "freeze", "--all"],
             cwd=repo_root,

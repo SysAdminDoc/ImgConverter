@@ -83,7 +83,8 @@ def test_the_claimed_python_versions_are_the_tested_range():
     project = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert claimed[0] == project["requires-python"].removeprefix(">=")
     assert claimed == sorted(claimed, key=lambda v: tuple(map(int, v.split("."))))
-    assert "3.15" not in claimed  # pillow-jxl-plugin can't be installed there, so .[all] fails
+    jxl = [dep for dep in project["optional-dependencies"]["all"] if dep.startswith("pillow-jxl-plugin")]
+    assert jxl and "python_version < '3.15'" in jxl[0]  # no cp315 wheel, so .[all] skips it there
 
     assert gate._untested_ends(claimed, {"3.12"}) == [claimed[0], claimed[-1]]
     assert gate._untested_ends(claimed, {claimed[0], claimed[-1]}) == []
@@ -95,6 +96,14 @@ def test_the_gate_takes_more_interpreters_to_test_with():
     gate._run_gate = lambda args: seen.setdefault("args", args) and Path(".")
     gate.main(["--test-python", "py311.exe", "--test-python", "py314.exe"])
     assert seen["args"].test_python == [Path("py311.exe"), Path("py314.exe")]
+
+
+def test_the_exe_is_not_built_on_python_315_with_pyinstaller_6_22_3():
+    gate = _release_gate_module()
+    gate._check_exe_python((3, 14), [{"name": "pyinstaller", "version": "6.22.3"}])
+    gate._check_exe_python((3, 15), [{"name": "pyinstaller", "version": "6.23.0"}])
+    with pytest.raises(gate.GateError, match="python3t.dll"):
+        gate._check_exe_python((3, 15), [{"name": "pyinstaller", "version": "6.22.3"}])
 
 
 def test_the_gate_refuses_an_exe_with_qt_software_opengl():
