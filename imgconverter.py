@@ -10650,6 +10650,20 @@ def _high_contrast(app) -> bool:
 _SYSTEM_STYLE: list[str] = []
 
 
+def _follow_contrast_preference(app) -> bool:
+    """Apply the theme again whenever the system's contrast preference changes.
+
+    PyQt 6.11 exposes that change as a plain method rather than a signal, so
+    there the theme stays as the app started with it.
+    """
+    accessibility = getattr(app.styleHints(), "accessibility", None)
+    changed = getattr(accessibility(), "contrastPreferenceChanged", None) if accessibility is not None else None
+    if not hasattr(changed, "connect"):
+        return False
+    changed.connect(lambda *_args: _apply_app_theme(app))
+    return True
+
+
 def _apply_app_theme(app) -> None:
     """The dark theme, or the system's own colors under high contrast."""
     if not _SYSTEM_STYLE:
@@ -23127,9 +23141,7 @@ def main():
 
     app.setWindowIcon(branding_icon)
     _apply_app_theme(app)
-    hints = getattr(app.styleHints(), "accessibility", None)
-    if hints is not None:
-        hints().contrastPreferenceChanged.connect(lambda *_args: _apply_app_theme(app))
+    _follow_contrast_preference(app)
 
     window = MainWindow()
     window.setWindowIcon(branding_icon)

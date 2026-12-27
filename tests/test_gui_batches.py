@@ -780,6 +780,33 @@ def test_every_control_has_a_name_and_high_contrast_uses_system_colors(window, m
     app.setStyleSheet("")
 
 
+def test_the_theme_follows_contrast_changes_only_where_qt_signals_them(monkeypatch):
+    applied = []
+    monkeypatch.setattr(imgconverter, "_apply_app_theme", applied.append)
+
+    class Signal:
+        def __init__(self):
+            self.slots = []
+
+        def connect(self, slot):
+            self.slots.append(slot)
+
+    def app_with(**hints):
+        accessibility = type("AccessibilityHints", (), hints)()
+        style_hints = type("StyleHints", (), {"accessibility": lambda self: accessibility})()
+        return type("App", (), {"styleHints": lambda self: style_hints})()
+
+    # PyQt 6.11 exposes the change as a plain method, and older Qt has no accessibility hints.
+    assert imgconverter._follow_contrast_preference(app_with(contrastPreferenceChanged=lambda self: None)) is False
+    no_hints = type("App", (), {"styleHints": lambda self: object()})()
+    assert imgconverter._follow_contrast_preference(no_hints) is False
+    signal = Signal()
+    app = app_with(contrastPreferenceChanged=signal)
+    assert imgconverter._follow_contrast_preference(app) is True
+    signal.slots[0](1)
+    assert applied == [app]
+
+
 def test_the_convert_page_fits_at_the_default_and_minimum_sizes(window, qtbot):
     from PyQt6.QtWidgets import QApplication
 

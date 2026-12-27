@@ -48,6 +48,7 @@ All notable changes to ImgConverter will be documented in this file.
 
 ### Fixed
 
+- **The window opens on PyQt 6.11.** There the system's contrast-preference change is a plain method rather than a signal, and connecting to it stopped the app before its window appeared. The theme now follows contrast changes only where Qt signals them.
 - A stuck ExifTool started through a wrapper script (a `.cmd` file or a shell script) now ends when its time is up, along with everything it started. Before, the conversion waited on it for good, and so did Stop.
 - **The whole app is in Spanish now.** Every screen, dialog, tooltip and message has a Spanish translation, and the labels were trimmed so nothing scrolls sideways at the smallest window size. Before, about 9% was translated and most pages came out half in English. Any future language shows up in the picker only once at least 95% of its text is translated.
 - **Big folders no longer freeze the window.** With 10,000 files, loading previews locked the app for about half a minute. The scan table now fills in small steps, makes previews only for the rows you can see, and sorts the Size and Est. Output columns by size instead of alphabetically.
