@@ -4688,6 +4688,7 @@ class ConvertOptions:
     render_dpi: float = 0.0  # SVG and PDF; 0 means each one's default
     keep_dates: bool = True  # the original's modified (and on Windows, created) time
     capture_dates: bool = False  # the photo's DateTimeOriginal instead, when it has one
+    drop_gain_maps: bool = False  # plain SDR output: no HDR gain map, even where one fits
     journal_batch_id: str | None = field(default=None, repr=False, compare=False)
     journal_output_root: Path | None = field(default=None, repr=False, compare=False)
     # Called with the finished temp file right before it gets its real name.
@@ -8857,6 +8858,7 @@ def convert_file(
         result.dimensions_in = tuple(map(int, img.size))
         left_out = _pictures_left_out(img, src)
         hdr_layer = _has_hdr_layer(img, src)
+        dropping_gain_map = hdr_layer and opts.drop_gain_maps
         gain_map_kept = False
         orientation = img.getexif().get(0x0112, 1) if hdr_layer else 1
         if hdr_layer and meta.get("xmp"):
@@ -8961,6 +8963,7 @@ def convert_file(
             and quality_mode is None
             and not _has_edits(opts)
             and not (png_lossy and out_fmt == "PNG")
+            and not dropping_gain_map
         )
         if same_fmt and no_processing and not recompress_lossless:
             result.skipped = True
@@ -9026,7 +9029,7 @@ def convert_file(
                 if encoded:
                     expected_size = result.dimensions_in
         if recompress_lossless and out_fmt == "JPEG" and src_ext in JPEG_EXTS:
-            if pixels_changed or dpi or icc_override or quality_mode:
+            if pixels_changed or dpi or icc_override or quality_mode or dropping_gain_map:
                 result.warnings.append(
                     "recompress: not used, because other settings change the image"
                 )
@@ -9195,7 +9198,8 @@ def convert_file(
             if plugin_encoder is not None:
                 plugin_encoder.save(img, temp_path, dict(plugin_save_options or {}))
                 result.warnings.append(f"plugin encoder: {out_fmt}")
-            elif hdr_layer and UHDR_READY and out_fmt == "JPEG" and canvas is None and not opts.border_width:
+            elif (hdr_layer and not dropping_gain_map and UHDR_READY and out_fmt == "JPEG"
+                  and canvas is None and not opts.border_width):
                 # Turns, resizes and color edits leave the gain map lined up.
                 why = _save_jpeg_with_gain_map(img, temp_path, save_kwargs, src, orientation)
                 gain_map_kept = not why
@@ -9204,6 +9208,8 @@ def convert_file(
                     _save_image(img, temp_path, out_fmt, save_kwargs, result)
             else:
                 _save_image(img, temp_path, out_fmt, save_kwargs, result)
+            if dropping_gain_map:
+                _warn(result, "hdr-gainmap: left out, as asked, so the output is plain SDR")
 
             # pngquant lossy optimization — 50-80% size reduction via quantization.
             if png_lossy and out_fmt == "PNG" and PNGQUANT_PATH:
@@ -9373,7 +9379,7 @@ def convert_file(
         _run_sidecar_hooks(
             src, out_path, meta, result, emit_xmp_sidecar, in_place,
             stripping=bool(strip_fields),
-            hdr_layer=hdr_layer and not gain_map_kept and not (
+            hdr_layer=hdr_layer and not dropping_gain_map and not gain_map_kept and not (
                 encoded and not repacked and preserve_metadata and not strip_fields),
         )
 
@@ -10500,6 +10506,7 @@ def normalize_preset(preset: dict) -> dict:
         "no_exiftool": ("no_exiftool",),
         "no_keep_dates": ("no_keep_dates",),
         "capture_dates": ("capture_dates",),
+        "drop_gain_maps": ("drop_gain_maps",),
         "xmp_sidecar": ("xmp_sidecar", "emit_xmp_sidecar"),
         "recompress": ("recompress", "recompress_lossless"),
         "png_lossy": ("png_lossy",),
@@ -10615,6 +10622,7 @@ def _convert_options_from_preset(preset: dict | None, base_dir: Path | None = No
         use_exiftool=not bool(norm.get("no_exiftool", False)),
         keep_dates=not bool(norm.get("no_keep_dates", False)),
         capture_dates=bool(norm.get("capture_dates", False)),
+        drop_gain_maps=bool(norm.get("drop_gain_maps", False)),
         name_template=str(norm["template"]) if norm.get("template") else None,
         only_if_smaller_pct=float(norm["only_if_smaller"]) if norm.get("only_if_smaller") is not None else None,
         dpi=(dpi_value, dpi_value) if dpi_value > 0 else None,
@@ -12026,6 +12034,7 @@ def _apply_preset_to_gui_controls(window, preset: dict):
         ("skip_existing", "skip_existing_chk"),
         ("xmp_sidecar", "xmp_sidecar_chk"),
         ("capture_dates", "capture_dates_chk"),
+        ("drop_gain_maps", "drop_gain_maps_chk"),
         ("recompress", "recompress_chk"),
         ("png_lossy", "png_lossy_chk"),
     ):
@@ -13702,6 +13711,7 @@ MAIN_WINDOW_ACCESSIBILITY_LABELS = (
     ("target_psnr_spin",    "Target PSNR",              "Use the lowest quality whose PSNR reaches this many dB"),
     ("target_ssim2_spin",   "Target SSIMULACRA2",       "Use the lowest quality whose SSIMULACRA2 score reaches this"),
     ("verify_quality_chk",  "Check quality after saving", "Score each output against its original"),
+    ("drop_gain_maps_chk",  "Drop HDR gain maps",       "Save plain SDR pictures without the HDR gain map"),
     ("avif_codec_combo",    "AVIF codec",               "AVIF encoder: auto or aom; rav1e and svt need a Pillow built with them"),
     ("png_lossy_chk",       "Lossy PNG",                "Run pngquant for lossy PNG size reduction"),
     ("chroma_chk",          "Chroma subsampling",       "Use 4:2:0 chroma for smaller JPEG files"),
@@ -16541,7 +16551,12 @@ class MainWindow(QMainWindow):
             if self._verify_ready
             else self.tr("Needs butteraugli or ffmpeg-quality-metrics on PATH")
         )
-        adv_grid.addWidget(self.verify_quality_chk, 13, 0, 1, 4)
+        adv_grid.addWidget(self.verify_quality_chk, 13, 0, 1, 2)
+        self.drop_gain_maps_chk = QCheckBox(self.tr("Drop HDR gain maps"))
+        self.drop_gain_maps_chk.setToolTip(self.tr(
+            "Save plain SDR pictures. HDR photos keep the same look on ordinary screens but "
+            "no longer brighten on HDR ones, where some sites and prints show them washed out"))
+        adv_grid.addWidget(self.drop_gain_maps_chk, 13, 2, 1, 2)
 
         adv_grid.addWidget(self.keep_dates_chk, 14, 0, 1, 2)
         adv_grid.addWidget(self.capture_dates_chk, 14, 2, 1, 2)
@@ -17579,7 +17594,8 @@ class MainWindow(QMainWindow):
             "watermark_edit", "canvas_edit", "canvas_fit_combo", "canvas_bg_edit",
             "background_edit", "background_btn",
             "exclude_edit", "max_file_size_edit",
-            "xmp_sidecar_chk", "keep_dates_chk", "capture_dates_chk", "recompress_chk", "only_if_smaller_chk",
+            "xmp_sidecar_chk", "keep_dates_chk", "capture_dates_chk", "drop_gain_maps_chk",
+            "recompress_chk", "only_if_smaller_chk",
             "only_if_smaller_spin", "target_kb_spin", "target_kb_min_spin", "target_psnr_spin", "png_lossy_chk",
             "paste_btn", "manage_plugins_btn", "watch_folders_btn", "history_btn",
             "shell_btn", "dedup_btn", "more_btn",
@@ -18230,6 +18246,7 @@ class MainWindow(QMainWindow):
             "xmp_sidecar": self.xmp_sidecar_chk.isChecked(),
             "no_keep_dates": not self.keep_dates_chk.isChecked(),
             "capture_dates": self.capture_dates_chk.isChecked(),
+            "drop_gain_maps": self.drop_gain_maps_chk.isChecked(),
             "recompress": self.recompress_chk.isChecked(),
             "png_lossy": self.png_lossy_chk.isChecked(),
             "only_if_smaller": (
@@ -18619,6 +18636,7 @@ class MainWindow(QMainWindow):
             emit_xmp_sidecar=self.xmp_sidecar_chk.isChecked(),
             keep_dates=self.keep_dates_chk.isChecked(),
             capture_dates=self.capture_dates_chk.isChecked(),
+            drop_gain_maps=self.drop_gain_maps_chk.isChecked(),
             recompress_lossless=self.recompress_chk.isChecked(),
             quality_mode=self._gui_quality_mode(),
             target_kb_min=float(self.target_kb_min_spin.value()),
@@ -19255,6 +19273,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("xmp_sidecar", self.xmp_sidecar_chk.isChecked())
         self.settings.setValue("keep_dates", self.keep_dates_chk.isChecked())
         self.settings.setValue("capture_dates", self.capture_dates_chk.isChecked())
+        self.settings.setValue("drop_gain_maps", self.drop_gain_maps_chk.isChecked())
         self.settings.setValue("recompress", self.recompress_chk.isChecked())
         self.settings.setValue("only_if_smaller_enabled", self.only_if_smaller_chk.isChecked())
         self.settings.setValue("only_if_smaller_pct", self.only_if_smaller_spin.value())
@@ -19452,6 +19471,8 @@ class MainWindow(QMainWindow):
             self.keep_dates_chk.setChecked(v == "true" or v is True)
         if (v := self.settings.value("capture_dates")) is not None:
             self.capture_dates_chk.setChecked(v == "true" or v is True)
+        if (v := self.settings.value("drop_gain_maps")) is not None:
+            self.drop_gain_maps_chk.setChecked(v == "true" or v is True)
         if (v := self.settings.value("recompress")) is not None:
             self.recompress_chk.setChecked(v == "true" or v is True)
         if (v := self.settings.value("only_if_smaller_enabled")) is not None:
@@ -19876,6 +19897,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="With --backend-info, benchmark each available backend against one image")
     p.add_argument("--format-matrix", action="store_true",
                    help="Print input/output format capability matrix as JSON, then exit")
+    p.add_argument("--drop-gain-maps", action="store_true",
+                   help="Save plain SDR pictures: leave out HDR gain maps (and their hdrgm XMP) "
+                        "even where the output could keep them")
     p.add_argument("--verify-quality", action="store_true",
                    help="After each conversion, run butteraugli (preferred) or "
                         "ffmpeg-quality-metrics if available, logging PSNR/SSIM "
@@ -20004,6 +20028,7 @@ CLI_FLAG_PARITY = {
     "--backend-benchmark": {"surface": "admin-only", "gui": (), "readme": True, "note": "Optional backend benchmark input"},
     "--format-matrix": {"surface": "admin-only", "gui": (), "readme": True, "note": "Input/output format capability matrix"},
     "--verify-quality": {"surface": "gui", "gui": ("verify_quality_chk",), "readme": True, "note": "External quality metric checks"},
+    "--drop-gain-maps": {"surface": "gui", "gui": ("drop_gain_maps_chk",), "readme": True, "note": "Plain SDR output"},
     "--progress": {"surface": "cli-only", "gui": (), "readme": True, "note": "JSON Lines machine-readable progress events"},
     "--when-done": {"surface": "gui", "gui": ("when_done_combo",), "readme": True, "note": "Post-batch action"},
     "--max-memory": {"surface": "cli-only", "gui": (), "readme": True, "note": "RAM pressure warning threshold"},
@@ -20073,7 +20098,8 @@ _PRESET_ARG_KEYS = (
     "format", "quality", "progressive", "jpegli", "chroma_420", "lossless", "srgb",
     "tiff_compression", "png_level", "prefix", "suffix", "template",
     "strip_metadata", "in_place", "skip_existing", "resize",
-    "no_structure", "workers", "no_exiftool", "no_keep_dates", "capture_dates", "exclude", "report",
+    "no_structure", "workers", "no_exiftool", "no_keep_dates", "capture_dates", "drop_gain_maps", "exclude",
+    "report",
     "only_if_smaller", "dpi", "icc", "xmp_sidecar", "recompress",
     "target_kb", "target_kb_min", "target_psnr", "target_ssimulacra2", "watermark", "canvas",
     "canvas_fit", "canvas_bg",
@@ -21977,6 +22003,7 @@ def _build_convert_options(args, *, resize_mode: str = "none",
         use_exiftool=not getattr(args, "no_exiftool", False),
         keep_dates=not getattr(args, "no_keep_dates", False),
         capture_dates=getattr(args, "capture_dates", False),
+        drop_gain_maps=getattr(args, "drop_gain_maps", False),
         name_template=getattr(args, "template", None),
         only_if_smaller_pct=getattr(args, "only_if_smaller", None),
         dpi=(args.dpi, args.dpi) if getattr(args, "dpi", None) else None,

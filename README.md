@@ -362,6 +362,7 @@ python imgconverter.py --history
 | `--backend-benchmark PATH` | With `--backend-info`, benchmark each available backend against one image |
 | `--format-matrix` | Print input/output format capability matrix as JSON (support, metadata caveats, install hints), then exit |
 | `--verify-quality` | Run optional external quality metrics after conversion |
+| `--drop-gain-maps` | Save plain SDR pictures: HDR photos lose their gain map and `hdrgm` XMP and keep the same base picture, for sites and prints that show HDR washed out |
 | `--progress` | Emit JSON Lines per-file events to stderr for machine consumption |
 | `--when-done ACTION` | Action after a clean batch: `nothing` (default), `close`, `sleep`, `shutdown`; skipped when any file fails so exit codes stay truthful |
 | `--stdin-files` | Read file paths from stdin (one per line), mutually exclusive with `--input`/`--files` |

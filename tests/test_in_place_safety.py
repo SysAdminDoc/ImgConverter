@@ -961,6 +961,23 @@ def test_a_lost_hdr_layer_is_reported(tmp_path, rgb_image, optimizer, mark):
     assert not says_so(convert_file(plain, tmp_path / "out", opts=ConvertOptions(fmt="webp")))
 
 
+def test_gain_maps_can_be_dropped(tmp_path, rgb_image):
+    from PIL import ImageChops
+    src = tmp_path / "hdr.jpg"
+    layer = Image.new("RGB", (75, 50), "gray")
+    layer.encoderinfo = {"xmp": b'<x:xmpmeta xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"/>'}
+    rgb_image.save(src, "MPO", save_all=True, append_images=[layer], quality=95)
+
+    result = convert_file(src, tmp_path / "out", opts=ConvertOptions(fmt="jpeg", drop_gain_maps=True))
+    assert result.success and not result.skipped, (result.error, result.warnings)
+    assert not any("HDR layer" in warning for warning in result.warnings), result.warnings
+    data = result.dst.read_bytes()
+    assert data.count(b"\xff\xd8\xff") == 1 and b"hdrgm" not in data  # one picture, no gain map XMP
+    with Image.open(result.dst) as out, Image.open(src) as base:
+        difference = ImageChops.difference(out.convert("RGB"), base.convert("RGB"))
+        assert max(sum(band) / len(band) for band in zip(*difference.getdata())) < 3
+
+
 @pytest.mark.skipif(not imgconverter.UHDR_READY, reason="needs libvips 8.18 with Ultra HDR")
 def test_an_ultra_hdr_jpeg_keeps_its_gain_map_when_resized(tmp_path, monkeypatch):
     pyvips = imgconverter.pyvips

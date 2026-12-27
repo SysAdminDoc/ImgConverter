@@ -2284,6 +2284,16 @@ Quitar todo: elimina todos los metadatos EXIF, ICC y XMP</translation>
         <translation>Usar la fecha en que se hizo la foto</translation>
     </message>
     <message>
+        <location filename="..\imgconverter.py" line="15812" />
+        <source>Drop HDR gain maps</source>
+        <translation>Quitar los mapas de ganancia HDR</translation>
+    </message>
+    <message>
+        <location filename="..\imgconverter.py" line="15812" />
+        <source>Save plain SDR pictures. HDR photos keep the same look on ordinary screens but no longer brighten on HDR ones, where some sites and prints show them washed out</source>
+        <translation>Guarda imágenes SDR normales. Las fotos HDR se ven igual en pantallas normales pero ya no se iluminan en las HDR, donde algunos sitios e impresiones las muestran deslavadas</translation>
+    </message>
+    <message>
         <location filename="..\imgconverter.py" line="15813" />
         <source>Converted files get the date the photo was taken (EXIF DateTimeOriginal, in the camera's time zone when it saved one). Pictures without it get the original's dates</source>
         <translation>Los archivos convertidos reciben la fecha en que se hizo la foto (EXIF DateTimeOriginal, en la zona horaria de la cámara si la guardó). Las imágenes sin ella reciben las fechas del original</translation>
