@@ -97,7 +97,8 @@ a HEIC to PNG, WebP and AVIF, opens the window under Xvfb, and runs
 `flatpak-builder-lint` on the metainfo, the manifest and the built repository.
 Its results are the `flathub-*` files in `dist/linux/`. The guest keeps Flatpak's runtimes on a second disk,
 `flatpak.qcow2` beside the cached Debian image, so only the first run
-downloads them. This build has the required packages only, so far.
+downloads them. The build also compiles LibRaw and rawpy for camera RAW files
+and adds gimpformats for GIMP files. The guest converts a small DNG and an XCF.
 
 ## Unsigned release trust artifacts
 

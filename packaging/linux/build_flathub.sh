@@ -159,6 +159,20 @@ for format in png webp avif; do
     test -s "$HOME/flathub-test/$format/iphone13pro-hdr.$format"
 done
 echo "the Flatpak built from source converted a JPEG and a HEIC to PNG, WebP and AVIF"
+# The optional formats, which need add-ons the manifest builds.
+mkdir -p "$HOME/flathub-test/optional"
+python3 "$TREE/packaging/linux/tiny_dng.py" "$HOME/flathub-test/optional/camera.dng"
+cp "$TREE/tests/data/gimp-64x64.xcf" "$HOME/flathub-test/optional/"
+flatpak run "$APP_ID" -i "$HOME/flathub-test/optional" -o "$HOME/flathub-test/optional-png" -f png \
+    | tee "$HOME/flathub-test/optional.txt" | tee -a "$OUT/flathub-convert.txt"
+if grep -Eq "needs? an add-on" "$HOME/flathub-test/optional.txt"; then
+    echo "the Flatpak built from source is missing an add-on"
+    exit 1
+fi
+for name in camera gimp-64x64; do
+    test -s "$HOME/flathub-test/optional-png/$name.png"
+done
+echo "the Flatpak built from source converted a camera RAW and a GIMP file"
 PYTHON=python3 bash "$TREE/packaging/linux/screenshot.sh" "$OUT/flathub-window.png" \
     dbus-run-session -- flatpak run "$APP_ID" "$HOME/flathub-test/in/red.jpg"
 if [ -n "$(ls -A "$crashes" 2> /dev/null)" ]; then
