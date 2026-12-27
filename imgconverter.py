@@ -526,9 +526,31 @@ BUTTERAUGLI_PATH = shutil.which("butteraugli")
 C2PATOOL_PATH = shutil.which("c2patool")
 FFPROBE_PATH = shutil.which("ffprobe")
 
+def _import_c2pa():
+    """Import c2pa from an empty folder of our own.
+
+    c2pa-python loads its native library when it's imported, and looks for it in
+    the working directory (and its artifacts/ and libs/) before its own folder, so
+    a file with that name where the app was started would be loaded instead.
+    """
+    if importlib.util.find_spec("c2pa") is None:
+        raise ImportError("c2pa is not installed")
+    with tempfile.TemporaryDirectory(prefix="imgconverter-c2pa-") as empty:
+        try:
+            here = os.getcwd()
+            os.chdir(empty)
+        except OSError as exc:
+            raise ImportError(f"can't leave the working directory to load c2pa: {exc}") from exc
+        try:
+            import c2pa
+        finally:
+            os.chdir(here)
+    return c2pa
+
+
 HAS_C2PA_PYTHON = False
 try:
-    import c2pa as _c2pa_mod
+    _c2pa_mod = _import_c2pa()
     HAS_C2PA_PYTHON = True
 except ImportError:
     _c2pa_mod = None

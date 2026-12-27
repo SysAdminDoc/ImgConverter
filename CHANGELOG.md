@@ -160,6 +160,7 @@ All notable changes to ImgConverter will be documented in this file.
 
 ### Security
 
+- **c2pa's native library can't be swapped from the working directory.** c2pa-python looks for `c2pa_c.dll` / `libc2pa_c.so` in the folder the app was started from before its own, and loads it as soon as it's imported, so a file with that name in the folder ImgConverter was started from was loaded into it. ImgConverter now imports c2pa from an empty folder of its own, so only c2pa's own library loads.
 - ExifTool older than 13.68 is no longer used. Versions 13.20 to 13.67 can run code hidden in a photo's tags while copying them (CVE-2026-151084). With an older ExifTool, metadata is copied without it and each file says that 13.68 or newer is needed.
 - An imported preset can no longer save itself outside the preset folder or turn on in-place mode. Its name is cut down to safe characters, and a preset made for in-place mode is imported with it off and a note saying so.
 - An oversized JPEG XL or WebP file is refused from the size in its header, before any memory is spent on it. Both decoders used to allocate the whole picture first, so a 121-megapixel JPEG XL took about 728 MB before the limit turned it away.

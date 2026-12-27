@@ -203,6 +203,32 @@ def test_verify_quality_uses_distorted_then_reference_and_nested_metrics(tmp_wor
     assert calls[0][-3:] == ["-m", "psnr", "ssim"]
 
 
+def test_c2pa_loads_its_own_library_not_one_in_the_working_directory(tmp_path):
+    """A loadable file named like c2pa's native library where the app starts is never loaded."""
+    import _ctypes
+    import importlib.util
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    spec = importlib.util.find_spec("c2pa")
+    if spec is None:
+        pytest.skip("c2pa-python isn't installed")
+    for name in ("c2pa_c.dll", "libc2pa_c.so", "libc2pa_c.dylib"):
+        shutil.copy(_ctypes.__file__, tmp_path / name)
+    code = ("import os, sys, imgconverter; "
+            "print(imgconverter.HAS_C2PA_PYTHON, os.getcwd() == sys.argv[1], sys.modules['c2pa.c2pa']._lib._name)")
+    env = {**os.environ, "PYTHONPATH": str(Path(imgconverter.__file__).parent), "QT_QPA_PLATFORM": "offscreen"}
+    run = subprocess.run([sys.executable, "-c", code, str(tmp_path)], cwd=tmp_path,
+                         env=env, capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0, run.stderr[-2000:]
+    loaded, same_cwd, library = run.stdout.strip().split(" ", 2)
+    assert loaded == "True" and same_cwd == "True"
+    assert Path(library).resolve().is_relative_to(Path(spec.origin).resolve().parent)
+
+
 def test_c2pa_verification_skips_when_no_verifier(tmp_workdir, monkeypatch):
     src = tmp_workdir / "unverified.jpg"
     src.write_bytes(b"fake-image-with-c2pa-marker")
