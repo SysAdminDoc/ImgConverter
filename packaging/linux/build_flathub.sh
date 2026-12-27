@@ -163,16 +163,21 @@ echo "the Flatpak built from source converted a JPEG and a HEIC to PNG, WebP and
 mkdir -p "$HOME/flathub-test/optional"
 python3 "$TREE/packaging/linux/tiny_dng.py" "$HOME/flathub-test/optional/camera.dng"
 cp "$TREE/tests/data/gimp-64x64.xcf" "$HOME/flathub-test/optional/"
+printf '%s\n' '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48">' \
+    '<rect width="64" height="48" fill="#3a7"/><circle cx="32" cy="24" r="16" fill="#fc0"/></svg>' \
+    > "$HOME/flathub-test/optional/shapes.svg"
+flatpak run "$APP_ID" -i "$HOME/flathub-test/in/red.jpg" -o "$HOME/flathub-test/jxl" -f jxl | tee -a "$OUT/flathub-convert.txt"
+cp "$HOME/flathub-test/jxl/red.jxl" "$HOME/flathub-test/optional/"
 flatpak run "$APP_ID" -i "$HOME/flathub-test/optional" -o "$HOME/flathub-test/optional-png" -f png \
     | tee "$HOME/flathub-test/optional.txt" | tee -a "$OUT/flathub-convert.txt"
 if grep -Eq "needs? an add-on" "$HOME/flathub-test/optional.txt"; then
     echo "the Flatpak built from source is missing an add-on"
     exit 1
 fi
-for name in camera gimp-64x64; do
+for name in camera gimp-64x64 shapes red; do
     test -s "$HOME/flathub-test/optional-png/$name.png"
 done
-echo "the Flatpak built from source converted a camera RAW and a GIMP file"
+echo "the Flatpak built from source converted a camera RAW, a GIMP file, an SVG and a JPEG XL"
 PYTHON=python3 bash "$TREE/packaging/linux/screenshot.sh" "$OUT/flathub-window.png" \
     dbus-run-session -- flatpak run "$APP_ID" "$HOME/flathub-test/in/red.jpg"
 if [ -n "$(ls -A "$crashes" 2> /dev/null)" ]; then

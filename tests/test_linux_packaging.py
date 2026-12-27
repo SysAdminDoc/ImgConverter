@@ -109,10 +109,13 @@ def test_the_flathub_manifest_builds_everything_from_pinned_sources():
     names = [module["name"] for module in manifest["modules"]]
     assert names.index("libde265") < names.index("libheif") < names.index("python3-pillow-heif")
     assert names.index("python3-numpy") < names.index("libraw") < names.index("python3-rawpy")
+    assert names.index("python3-maturin") < names.index("python3-pillow-jxl-plugin")
     assert names[-1] == "imgconverter"
     for module in manifest["modules"]:
         for source in module["sources"]:
-            if "url" in source:
+            if isinstance(source, str):  # a generated list of cargo sources next to the manifest
+                assert (LINUX / "flathub" / source).is_file(), source
+            elif "url" in source:
                 assert source["url"].startswith("https://") and len(source.get("sha256", "")) == 64, module["name"]
     app = manifest["modules"][-1]["sources"]
     assert app == [{"type": "dir", "path": "../../..", "skip": ["build", "dist", ".git", ".venv"]}]

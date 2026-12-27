@@ -98,7 +98,12 @@ a HEIC to PNG, WebP and AVIF, opens the window under Xvfb, and runs
 Its results are the `flathub-*` files in `dist/linux/`. The guest keeps Flatpak's runtimes on a second disk,
 `flatpak.qcow2` beside the cached Debian image, so only the first run
 downloads them. The build also compiles LibRaw and rawpy for camera RAW files
-and adds gimpformats for GIMP files. The guest converts a small DNG and an XCF.
+and adds gimpformats for GIMP files. The JPEG XL plugin and resvg-py are Rust,
+so the manifest adds the Rust SDK extension and builds maturin itself, with every
+crate listed in `flathub/cargo-sources-*.json` for the offline build. Those lists
+come from flatpak-builder-tools' `cargo/flatpak-cargo-generator.py` run on each
+sdist's `Cargo.lock`, so make them again whenever one of these versions changes.
+The guest converts a small DNG, an XCF and an SVG, and writes and reads a JPEG XL.
 
 ## Unsigned release trust artifacts
 
