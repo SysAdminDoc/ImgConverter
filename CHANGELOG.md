@@ -55,6 +55,7 @@ All notable changes to ImgConverter will be documented in this file.
 
 ### Fixed
 
+- Reports name the program that made a picture's Content Credentials when the manifest follows C2PA 2.x, which lists it under `claim_generator_info` instead of `claim_generator`. The report's claim generator was empty for those, and c2pa-python writes them now.
 - **The window opens on PyQt 6.11.** There the system's contrast-preference change is a plain method rather than a signal, and connecting to it stopped the app before its window appeared. The theme now follows contrast changes only where Qt signals them.
 - A stuck ExifTool started through a wrapper script (a `.cmd` file or a shell script) now ends when its time is up, along with everything it started. Before, the conversion waited on it for good, and so did Stop.
 - **The whole app is in Spanish now.** Every screen, dialog, tooltip and message has a Spanish translation, and the labels were trimmed so nothing scrolls sideways at the smallest window size. Before, about 9% was translated and most pages came out half in English. Any future language shows up in the picker only once at least 95% of its text is translated.

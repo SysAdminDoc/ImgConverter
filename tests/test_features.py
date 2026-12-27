@@ -1629,6 +1629,29 @@ class TestC2PAVerification:
         assert result["status"] == "not-verified"
         assert state["closed"] is True
 
+    def test_sdk_report_names_a_c2pa_2_claim_generator(self, tmp_workdir, monkeypatch):
+        import imgconverter
+
+        manifest = {"active_manifest": "m", "manifests": {"m": {"claim_generator_info": [
+            {"name": "Camera App", "version": "2.1"}, {"name": "c2pa-rs"}]}}}
+
+        class Reader:
+            @staticmethod
+            def try_create(_path):
+                return Reader()
+
+            def json(self):
+                return json.dumps(manifest)
+
+            def get_validation_state(self):
+                return "Valid"
+
+        monkeypatch.setattr(imgconverter, "_c2pa_mod", types.SimpleNamespace(Reader=Reader))
+
+        result = imgconverter._verify_c2pa_sdk(tmp_workdir / "marked.jpg")
+
+        assert result == {"status": "verified", "claim_generator": "Camera App/2.1 c2pa-rs", "manifest_count": 1}
+
 
 def _advanced_preset_payload():
     return {

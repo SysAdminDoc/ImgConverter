@@ -592,6 +592,11 @@ def _verify_c2pa_sdk(path: Path) -> dict[str, object] | None:
             if active and isinstance(manifests, dict):
                 am = manifests.get(active, {})
                 claim_gen = am.get("claim_generator")
+                if not claim_gen and isinstance(am.get("claim_generator_info"), list):
+                    # C2PA 2.x claims name their generators here instead.
+                    claim_gen = " ".join(
+                        f"{info['name']}/{info['version']}" if info.get("version") else str(info["name"])
+                        for info in am["claim_generator_info"] if isinstance(info, dict) and info.get("name"))
         state = reader.get_validation_state()
         if state is None:
             status = "not-verified"
